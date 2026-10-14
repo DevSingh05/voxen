@@ -5,3 +5,7 @@
 
 # Private working notes for the human + AI agents. Never commit.
 notes.md
+
+# Local archive of superseded files (history is in git anyway)
+/archive/*
+!/archive/README.md

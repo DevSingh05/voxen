@@ -37,3 +37,10 @@ A Minecraft-inspired voxel sandbox in Rust. Custom engine on `wgpu` + `winit` + 
 - Small, focused commits with imperative subjects ("Add chunk meshing").
 - **Do not add AI author/co-author trailers** to commits or PRs.
 - `notes.md` is private and gitignored. Never commit it.
+
+## Never delete; archive instead
+- Don't delete files or run destructive commands (`rm -rf`, `git reset --hard`, `git checkout -- .`, force push).
+- Anything obsolete or superseded is **moved** to `archive/` (keeping its relative path where sensible), with a line in `archive/README.md`: date, original path, reason. `archive/` is local-only except its README.
+
+## Art direction
+Pixel-art 16×16 blocks with modern lighting: smooth light, AO, sky/block light, fog, shadows, water, HDR and bloom. Expensive effects must have a quality toggle; performance is the headline goal.
