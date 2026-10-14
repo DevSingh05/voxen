@@ -1,25 +1,40 @@
-//! `--bench`: headless world build, meshing, upload and rendering benchmark.
+//! `--bench`: headless world build, meshing, upload, rendering and
+//! streaming benchmark.
+//!
+//! Static part: the `big` region (or `phase1`) is generated, meshed and
+//! uploaded up front, then rendered from fixed cameras. Streaming part (big
+//! only): paced fly-throughs at 50 and 200 blocks/s along +X and at 600
+//! blocks/s (Ctrl+Tab) diagonally, running the game's own per-frame loop; a
+//! render-distance jump 12 → 24 timed until it is filled; then a
+//! render-distance probe at R = 24 (and 32). `VOXEN_WORKERS=2` reruns it all
+//! as a small machine would.
 //!
 //! Prints `key: value` lines, then one `BENCH_JSON {...}` line with the same
 //! data so runs can be diffed by scripts. Only `--release` numbers mean
-//! anything. See AGENTS.md and `docs/design/phase2-chunks.md` §12.
+//! anything. See AGENTS.md and `docs/design/phase3-streaming.md` §10.3.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
-use glam::IVec3;
+use glam::{DVec3, IVec3};
 
+use crate::atmosphere::{fog_range, follow_fog_end};
 use crate::block::Block;
 use crate::camera::{CamPose, Camera};
-use crate::cli::Scene;
-use crate::headless::{FORMAT, Gpu, OffscreenTarget, build_scene, default_pose, upload_world};
+use crate::chunk::{CHUNK_VOLUME, Chunk};
+use crate::cli::{Scene, WorldOpts};
+use crate::headless::{
+    FORMAT, Gpu, OffscreenTarget, StreamSession, build_scene, default_pose, static_fog,
+    upload_world,
+};
 use crate::mesh::{MeshScratch, remesh};
 use crate::noise::hash32;
 use crate::parallel::thread_count;
 use crate::renderer::Renderer;
+use crate::workers::WorkerPool;
 use crate::world::World;
-use crate::worldgen::bench_cameras;
+use crate::worldgen::{self, Generator, bench_cameras};
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -27,6 +42,16 @@ const WARMUP_FRAMES: u32 = 30;
 const EDITS: u32 = 200;
 /// Bytes per face in the Phase 1 format: 4 × 28-byte vertices + 6 u32 indices.
 const PHASE1_BYTES_PER_FACE: u64 = 4 * 28 + 6 * 4;
+/// The fly-through runs at the display rate the game targets.
+const FLY_HZ: f64 = 60.0;
+/// A frame over this misses a 60 Hz vsync.
+const FRAME_BUDGET: Duration = Duration::from_micros(16_667);
+/// Fly-throughs: speed in blocks per second, and whether to fly diagonally
+/// (+X+Z, so new columns arrive on two sides). 600 is the in-game Ctrl+Tab
+/// speed.
+const FLY_RUNS: [(f64, bool); 3] = [(50.0, false), (200.0, false), (600.0, true)];
+/// The render-distance jump timed by [`jump_radius`].
+const JUMP: (u32, u32) = (12, 24);
 
 /// Ordered report: printed as `key: value` lines and as one JSON object.
 #[derive(Default)]
@@ -56,6 +81,7 @@ impl Report {
             .push((format!("{key}_ms"), format!("{ms:.3}"), format!("{ms:.4}")));
     }
 
+    /// avg/p50/p99 of a sample set (or `n/a` when empty).
     fn stats(&mut self, key: &str, samples: &mut [Duration]) {
         if samples.is_empty() {
             self.text(key, "n/a");
@@ -65,6 +91,14 @@ impl Report {
         self.ms(&format!("{key}.avg"), s.avg);
         self.ms(&format!("{key}.p50"), s.p50);
         self.ms(&format!("{key}.p99"), s.p99);
+    }
+
+    /// [`Report::stats`] plus the maximum.
+    fn stats_max(&mut self, key: &str, samples: &mut [Duration]) {
+        self.stats(key, samples);
+        if let Some(max) = samples.iter().max() {
+            self.ms(&format!("{key}.max"), *max);
+        }
     }
 
     fn print(&self) {
@@ -100,7 +134,19 @@ impl Summary {
     }
 }
 
-pub fn run(frames: u32, scene: Scene) -> anyhow::Result<()> {
+/// Block storage of a world: dense arrays, chunk headers and map entries.
+fn block_bytes(world: &World) -> (u64, u64) {
+    let dense = world
+        .chunks()
+        .filter(|(_, c)| c.as_dense().is_some())
+        .count() as u64;
+    let bytes = dense * CHUNK_VOLUME as u64
+        + world.len() as u64 * size_of::<Chunk>() as u64
+        + world.capacity() as u64 * 24;
+    (dense, bytes)
+}
+
+pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyhow::Result<()> {
     if cfg!(debug_assertions) {
         eprintln!("WARNING: debug build; benchmark numbers are meaningless. Use --release.");
     }
@@ -116,6 +162,7 @@ pub fn run(frames: u32, scene: Scene) -> anyhow::Result<()> {
     r.text("resolution", &format!("{WIDTH}x{HEIGHT}"));
     r.text("timestamps", if timestamps { "yes" } else { "no" });
     r.int("threads", thread_count() as u64);
+    r.int("workers", WorkerPool::default_workers() as u64);
     r.text(
         "build",
         if cfg!(debug_assertions) {
@@ -125,11 +172,25 @@ pub fn run(frames: u32, scene: Scene) -> anyhow::Result<()> {
         },
     );
     r.text("scene", &format!("{scene:?}").to_lowercase());
+    r.text("seed", &format!("{:#x}", opts.seed));
 
     // World generation.
+    let generator = Generator::new(opts.seed);
     let t = Instant::now();
-    let mut world = build_scene(scene);
-    r.ms("world.gen", t.elapsed());
+    let mut world = match scene {
+        Scene::Big | Scene::Stream => {
+            let (world, mut per_column) = worldgen::big_region_timed(&generator);
+            r.ms("world.gen", t.elapsed());
+            r.int("gen.columns", per_column.len() as u64);
+            r.stats_max("gen.per_column", &mut per_column);
+            world
+        }
+        Scene::Phase1 => {
+            let world = build_scene(scene, &generator);
+            r.ms("world.gen", t.elapsed());
+            world
+        }
+    };
     let (mut air, mut solid, mut dense) = (0, 0, 0);
     for (_, c) in world.chunks() {
         match c.uniform_block() {
@@ -142,17 +203,20 @@ pub fn run(frames: u32, scene: Scene) -> anyhow::Result<()> {
     r.int("world.uniform_air", air);
     r.int("world.uniform_solid", solid);
     r.int("world.dense", dense);
+    r.int("mem.static.block_bytes", block_bytes(&world).1);
 
     // Meshing and upload.
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, WIDTH, HEIGHT);
+    renderer.set_atmosphere(static_fog(scene));
     let (mut stats, upload) = upload_world(&mut renderer, &gpu.device, &gpu.queue, &world);
     let q = stats.quads;
     r.ms("mesh.wall", stats.wall);
     r.ms("mesh.cpu_sum", stats.chunk_times.iter().sum());
     r.int("mesh.snapshotted_chunks", stats.chunk_times.len() as u64);
-    r.stats("mesh.per_chunk", &mut stats.chunk_times);
+    r.stats_max("mesh.per_chunk", &mut stats.chunk_times);
     r.int("mesh.meshed_chunks", stats.meshed_chunks as u64);
     r.int("mesh.quads", q);
+    r.int("mesh.translucent_quads", stats.translucent_quads);
     r.int("mesh.vertices", 4 * q);
     r.int("mesh.indices", 6 * q);
     let store = renderer.chunk_store();
@@ -170,23 +234,49 @@ pub fn run(frames: u32, scene: Scene) -> anyhow::Result<()> {
 
     let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT);
     let cameras: Vec<(&str, CamPose)> = match scene {
-        Scene::Big => bench_cameras().to_vec(),
-        Scene::Phase1 => vec![("default", default_pose(scene))],
+        Scene::Big | Scene::Stream => bench_cameras(&generator),
+        Scene::Phase1 => vec![("default", default_pose(scene, &generator))],
     };
-    for (name, pose) in cameras {
+    for (name, pose) in &cameras {
         bench_camera(
             &gpu,
             &mut renderer,
             &target,
             name,
-            pose,
+            *pose,
             frames,
             timestamps,
             &mut r,
         )?;
     }
-
     bench_edits(&gpu, &mut renderer, &mut world, &mut r);
+    drop(renderer);
+    drop(world);
+
+    if scene != Scene::Phase1 {
+        for (speed, diagonal) in FLY_RUNS {
+            fly(
+                &gpu,
+                &target,
+                opts,
+                speed,
+                diagonal,
+                fly_seconds,
+                timestamps,
+                &mut r,
+            )?;
+        }
+        jump_radius(&gpu, &target, opts, JUMP, &mut r)?;
+        let mut probes = vec![24];
+        if opts.radius > 24 {
+            probes.push(32.max(opts.radius).min(64));
+        }
+        for radius in probes {
+            probe_radius(
+                &gpu, &target, opts, radius, &cameras, frames, timestamps, &mut r,
+            )?;
+        }
+    }
     r.print();
     Ok(())
 }
@@ -374,8 +464,368 @@ fn bench_edits(gpu: &Gpu, renderer: &mut Renderer, world: &mut World, r: &mut Re
         times.push(t.elapsed());
         dirty_total += dirty.as_slice().len();
     }
-    gpu.queue.submit([]);
+    renderer.flush_uploads(&gpu.queue);
     r.int("edit.count", EDITS as u64);
     r.stats("edit.remesh", &mut times);
     r.float("edit.avg_dirty_chunks", dirty_total as f64 / EDITS as f64);
+}
+
+/// Where the fly-throughs start: above the spawn column, looking along +X
+/// (the direction of flight), slightly down.
+fn fly_start(g: &Generator) -> CamPose {
+    let p = worldgen::spawn_column(g);
+    CamPose {
+        pos: DVec3::new(p.x as f64 + 0.5, 180.0, p.y as f64 + 0.5),
+        yaw_deg: 0.0,
+        pitch_deg: -10.0,
+    }
+}
+
+/// Memory of a streaming session, as `{prefix}mem.*` keys.
+fn report_memory(s: &StreamSession, prefix: &str, r: &mut Report) {
+    let st = s.streamer.stats();
+    let store = s.renderer.chunk_store();
+    r.int(
+        &format!("{prefix}mem.loaded_columns"),
+        st.loaded_columns as u64,
+    );
+    r.int(
+        &format!("{prefix}mem.loaded_chunks"),
+        st.loaded_chunks as u64,
+    );
+    r.int(&format!("{prefix}mem.dense_chunks"), st.dense_chunks as u64);
+    r.int(&format!("{prefix}mem.block_bytes"), st.block_bytes);
+    r.int(
+        &format!("{prefix}mem.gpu_quad_bytes"),
+        16 * store.quad_count(),
+    );
+    r.int(
+        &format!("{prefix}mem.gpu_allocated_bytes"),
+        store.gpu_bytes(),
+    );
+    r.int(&format!("{prefix}mem.resident_meshes"), store.len() as u64);
+    let per_col = store.quad_count() as f64 / st.loaded_columns.max(1) as f64;
+    r.float(&format!("{prefix}mem.quads_per_column"), per_col);
+    r.int(
+        &format!("{prefix}mem.total_bytes"),
+        st.block_bytes + store.gpu_bytes(),
+    );
+}
+
+/// A paced streaming fly-through at `speed` blocks/s for `seconds` of
+/// simulated time, from a fresh session. Each frame does what the game does:
+/// stream tick (FRAME budget), render, submit, then waits for the GPU so its
+/// cost is inside the frame. Frames are paced to 60 Hz wall clock (like
+/// vsync), so the camera moves at real speed relative to the workers; an
+/// overrunning frame starts the next one immediately with no catch-up.
+///
+/// `frame`/`frames_over_16_6` include a blocking wait for the GPU, which the
+/// game (2 frames in flight) never does; `frame_cpu` is what blocks the
+/// game's main thread and `gpu_pass` what the GPU spends, so compare those
+/// against the 16.6 ms budget.
+#[allow(clippy::too_many_arguments)]
+fn fly(
+    gpu: &Gpu,
+    target: &OffscreenTarget,
+    opts: WorldOpts,
+    speed: f64,
+    diagonal: bool,
+    seconds: f64,
+    timestamps: bool,
+    r: &mut Report,
+) -> anyhow::Result<()> {
+    let k = |s: &str| format!("fly{}.{s}", speed as u32);
+    let mut session = StreamSession::new(gpu, WIDTH, HEIGHT, opts);
+    let mut start_pose = fly_start(&Generator::new(opts.seed));
+    let dir = if diagonal {
+        start_pose.yaw_deg = 45.0;
+        DVec3::new(1.0, 0.0, 1.0).normalize()
+    } else {
+        DVec3::X
+    };
+    let mut camera = Camera::from_pose(start_pose);
+    let (fog_start, fog_end) = fog_range(session.streamer.config().radius);
+
+    let t = Instant::now();
+    let view = session.view(&camera);
+    session.settle(gpu, &view);
+    r.ms(&k("settle"), t.elapsed());
+    r.int(&k("radius"), session.streamer.config().radius as u64);
+    r.float(&k("speed_blocks_per_s"), speed);
+
+    let frames = (seconds * FLY_HZ).round() as usize;
+    let period = Duration::from_secs_f64(1.0 / FLY_HZ);
+    let mut frame_times = Vec::with_capacity(frames);
+    let mut tick_times = Vec::with_capacity(frames);
+    let mut apply_times = Vec::with_capacity(frames);
+    let mut lags = Vec::with_capacity(frames);
+    let mut render_times = Vec::with_capacity(frames);
+    let mut cpu_times = Vec::with_capacity(frames);
+    let mut sweep_times = Vec::new();
+    let mut schedule_times = Vec::with_capacity(frames);
+    let mut cpu_over_budget = 0u64;
+    let mut gpu_waits = Vec::with_capacity(frames);
+    let (mut over_budget, mut holes_in_view, mut pending_sum, mut pending_max, mut flight_sum) =
+        (0u64, 0u64, 0u64, 0usize, 0u64);
+    let before = session.streamer.stats();
+    let wall = Instant::now();
+    let mut deadline = wall;
+    // GPU pass timestamps separate GPU execution from wake-up and clock
+    // ramp latency in `gpu_wait`.
+    let queries = if timestamps {
+        (frames as u32).min(wgpu::QUERY_SET_MAX_QUERIES / 2)
+    } else {
+        0
+    };
+    let query_set = (queries > 0).then(|| {
+        gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("fly timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: queries * 2,
+        })
+    });
+    for i in 0..frames as u32 {
+        let start = Instant::now();
+        camera.pos += dir * (speed / FLY_HZ);
+        let view = session.view(&camera);
+        session.tick(gpu, &view);
+        let tick = start.elapsed();
+        let st = session.streamer.stats();
+        let ts =
+            query_set
+                .as_ref()
+                .filter(|_| i < queries)
+                .map(|qs| wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: Some(2 * i),
+                    end_of_pass_write_index: Some(2 * i + 1),
+                });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        session
+            .renderer
+            .render(&gpu.queue, &mut encoder, &target.view, &camera, ts);
+        gpu.queue.submit([encoder.finish()]);
+        let submitted = start.elapsed();
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let work = start.elapsed();
+        render_times.push(submitted - tick);
+        cpu_times.push(submitted);
+        cpu_over_budget += (submitted > FRAME_BUDGET) as u64;
+        schedule_times.push(st.schedule_time);
+        if !st.sweep_time.is_zero() {
+            sweep_times.push(st.sweep_time);
+        }
+        gpu_waits.push(work - submitted);
+
+        frame_times.push(work);
+        apply_times.push(st.apply_time);
+        tick_times.push(tick.saturating_sub(st.apply_time));
+        over_budget += (work > FRAME_BUDGET) as u64;
+        pending_sum += st.pending as u64;
+        pending_max = pending_max.max(st.pending);
+        flight_sum += st.in_flight as u64;
+        // How far loading lags: 0 while every hole is beyond the fog end.
+        let hole = session.streamer.nearest_hole(&view);
+        lags.push(hole.map_or(0.0, |h| (fog_end - h).max(0.0)) as f64);
+        holes_in_view += hole.is_some_and(|h| h < fog_start) as u64;
+
+        // Pace to the next 60 Hz boundary, like vsync.
+        deadline += period;
+        let now = Instant::now();
+        if deadline > now {
+            std::thread::sleep(deadline - now);
+        } else {
+            deadline = now; // overran: no catch-up
+        }
+    }
+    let wall = wall.elapsed().as_secs_f64();
+    let after = session.streamer.stats();
+
+    r.int(&k("frames"), frames as u64);
+    r.float(&k("wall_s"), wall);
+    r.stats_max(&k("frame"), &mut frame_times);
+    r.int(&k("frames_over_16_6"), over_budget);
+    r.stats_max(&k("stream.tick"), &mut tick_times);
+    r.stats_max(&k("stream.apply"), &mut apply_times);
+    r.stats_max(&k("stream.schedule"), &mut schedule_times);
+    r.stats_max(&k("stream.sweep"), &mut sweep_times);
+    // What blocks the main thread when frames are pipelined (the game keeps
+    // 2 in flight and never waits for the GPU).
+    r.stats_max(&k("frame_cpu"), &mut cpu_times);
+    r.int(&k("frames_cpu_over_16_6"), cpu_over_budget);
+    r.stats_max(&k("render_submit"), &mut render_times);
+    r.stats_max(&k("gpu_wait"), &mut gpu_waits);
+    let mut gpu_pass = match &query_set {
+        Some(qs) => read_timestamps(&gpu.device, &gpu.queue, qs, queries)?,
+        None => Vec::new(),
+    };
+    r.int(
+        &k("gpu_pass_over_16_6"),
+        gpu_pass.iter().filter(|d| **d > FRAME_BUDGET).count() as u64,
+    );
+    r.stats_max(&k("gpu_pass"), &mut gpu_pass);
+    let per_s = |a: u64, b: u64| (a - b) as f64 / wall;
+    r.float(
+        &k("columns_generated_per_s"),
+        per_s(after.columns_generated, before.columns_generated),
+    );
+    r.float(
+        &k("chunks_generated_per_s"),
+        8.0 * per_s(after.columns_generated, before.columns_generated),
+    );
+    r.float(
+        &k("chunks_meshed_per_s"),
+        per_s(after.chunks_meshed, before.chunks_meshed),
+    );
+    r.float(
+        &k("empty_meshes_per_s"),
+        per_s(after.empty_meshes, before.empty_meshes),
+    );
+    let workers = session.streamer.workers() as f64;
+    r.float(
+        &k("worker_util"),
+        (after.busy_ns - before.busy_ns) as f64 / (workers * wall * 1e9),
+    );
+    if after.columns_generated > 0 {
+        r.float(
+            &k("gen.per_column_avg_ms"),
+            after.gen_ns as f64 / after.columns_generated as f64 / 1e6,
+        );
+    }
+    lags.sort_by(f64::total_cmp);
+    let pick = |pct: usize| lags[(lags.len() * pct / 100).min(lags.len() - 1)];
+    r.float(&k("lag_blocks.p50"), pick(50));
+    r.float(&k("lag_blocks.max"), *lags.last().unwrap_or(&0.0));
+    r.int(&k("hole_inside_fog_start_frames"), holes_in_view);
+    r.float(&k("pending.avg"), pending_sum as f64 / frames as f64);
+    r.int(&k("pending.max"), pending_max as u64);
+    r.float(&k("in_flight.avg"), flight_sum as f64 / frames as f64);
+    r.int(&k("stale_dropped"), after.stale_dropped);
+    r.int(&k("rejected"), after.rejected);
+    report_memory(&session, &k(""), r);
+    Ok(())
+}
+
+/// Settles at radius `from`, raises it to `to` the way the `=` key does,
+/// then runs paced 60 Hz frames (stream tick + render) until the new disc
+/// is settled. Reports how long the fill takes, when the in-game fog
+/// (which trails the holes, see `follow_fog_end`) reaches its new end, and
+/// the frame cost meanwhile.
+fn jump_radius(
+    gpu: &Gpu,
+    target: &OffscreenTarget,
+    opts: WorldOpts,
+    (from, to): (u32, u32),
+    r: &mut Report,
+) -> anyhow::Result<()> {
+    let k = |s: &str| format!("jump{from}_{to}.{s}");
+    let mut session = StreamSession::new(
+        gpu,
+        WIDTH,
+        HEIGHT,
+        WorldOpts {
+            radius: from,
+            ..opts
+        },
+    );
+    let camera = Camera::from_pose(fly_start(&Generator::new(opts.seed)));
+    let view = session.view(&camera);
+    session.settle(gpu, &view);
+    session.set_radius(gpu, to);
+    let target_end = fog_range(to).1;
+    let mut fog_end = fog_range(from).1;
+    let period = Duration::from_secs_f64(1.0 / FLY_HZ);
+    let (mut ticks, mut cpu) = (Vec::new(), Vec::new());
+    let mut fog_done = None;
+    let start = Instant::now();
+    let mut deadline = start;
+    // Bounded so a regression that never settles still ends the bench.
+    while start.elapsed() < Duration::from_secs(60) {
+        let t = Instant::now();
+        session.tick(gpu, &view);
+        ticks.push(t.elapsed());
+        fog_end = follow_fog_end(
+            fog_end,
+            target_end,
+            session.streamer.nearest_hole_all_around(&view),
+        );
+        if fog_done.is_none() && fog_end >= target_end {
+            fog_done = Some(start.elapsed());
+        }
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        session
+            .renderer
+            .render(&gpu.queue, &mut encoder, &target.view, &camera, None);
+        gpu.queue.submit([encoder.finish()]);
+        cpu.push(t.elapsed());
+        if session.streamer.is_settled() {
+            break;
+        }
+        deadline += period;
+        let now = Instant::now();
+        if deadline > now {
+            std::thread::sleep(deadline - now);
+        } else {
+            deadline = now;
+        }
+        // Keep the GPU from queueing unboundedly far behind.
+        gpu.device.poll(wgpu::PollType::Poll)?;
+    }
+    r.ms(&k("fill"), start.elapsed());
+    r.int(&k("frames"), ticks.len() as u64);
+    if let Some(d) = fog_done {
+        r.ms(&k("fog_out"), d);
+    }
+    r.stats_max(&k("stream.tick"), &mut ticks);
+    r.stats_max(&k("frame_cpu"), &mut cpu);
+    r.int(&k("rejected"), session.streamer.stats().rejected);
+    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+    Ok(())
+}
+
+/// Settles a fresh session at render distance `radius` around the fly
+/// start, then times static frames from the bench cameras that lie near it.
+#[allow(clippy::too_many_arguments)]
+fn probe_radius(
+    gpu: &Gpu,
+    target: &OffscreenTarget,
+    opts: WorldOpts,
+    radius: u32,
+    cameras: &[(&str, CamPose)],
+    frames: u32,
+    timestamps: bool,
+    r: &mut Report,
+) -> anyhow::Result<()> {
+    let prefix = format!("r{radius}.");
+    let opts = WorldOpts { radius, ..opts };
+    let mut session = StreamSession::new(gpu, WIDTH, HEIGHT, opts);
+    let spawn = cameras
+        .iter()
+        .find(|(n, _)| *n == "spawn")
+        .map_or_else(|| fly_start(&Generator::new(opts.seed)), |c| c.1);
+    let t = Instant::now();
+    let view = session.view(&Camera::from_pose(spawn));
+    session.settle(gpu, &view);
+    r.ms(&format!("{prefix}settle"), t.elapsed());
+    report_memory(&session, &prefix, r);
+    for (name, pose) in cameras
+        .iter()
+        .filter(|(n, _)| matches!(*n, "spawn" | "horizon"))
+    {
+        // The horizon camera stands on the spawn column, so the settled set
+        // covers it; settle again anyway in case its chunk y differs.
+        let view = session.view(&Camera::from_pose(*pose));
+        session.settle(gpu, &view);
+        bench_camera(
+            gpu,
+            &mut session.renderer,
+            target,
+            &format!("{prefix}{name}"),
+            *pose,
+            frames,
+            timestamps,
+            r,
+        )?;
+    }
+    Ok(())
 }

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use glam::UVec3;
 
-use crate::block::{Block, Face};
-use crate::chunk::{CHUNK_SIZE, CHUNK_VOLUME, ChunkPos};
+use crate::block::{Block, Face, RenderLayer};
+use crate::chunk::{CHUNK_SIZE, ChunkPos};
 use crate::parallel::par_map;
 use crate::world::World;
 
@@ -66,7 +66,16 @@ pub struct QuadDesc {
     pub ao: [u8; 4],
     /// Per-corner light, `sky << 4 | block`.
     pub light: [u8; 4],
+    /// Water surface: the shader lowers the quad's top edge by 2/16
+    /// ([`FLAG_LOWERED_TOP`]).
+    pub lowered: bool,
 }
+
+/// Quad word 1 bit 16: lower every `y = 1` corner of this quad by 2/16 of a
+/// block. Set on all quads of a water block with no water above it, so the
+/// surface sits below the shore and the side faces meet it. Bits 17-31 of
+/// word 1 stay reserved.
+pub const FLAG_LOWERED_TOP: u32 = 1 << 16;
 
 /// AO value for a fully unoccluded corner.
 pub const AO_NONE: u8 = 3;
@@ -90,8 +99,9 @@ impl Quad {
             d.ao.iter()
                 .enumerate()
                 .fold(0, |acc, (i, &a)| acc | (a as u32) << (2 * i));
+        let w1 = d.layer | if d.lowered { FLAG_LOWERED_TOP } else { 0 };
         let w3 = u32::from_le_bytes(d.light);
-        Quad([w0, d.layer, w2, w3])
+        Quad([w0, w1, w2, w3])
     }
 
     #[allow(dead_code, reason = "decoder for tests and debugging")]
@@ -107,6 +117,7 @@ impl Quad {
             layer: bits(w1, 0, 16),
             ao: std::array::from_fn(|i| bits(w2, 2 * i as u32, 2) as u8),
             light: w3.to_le_bytes(),
+            lowered: w1 & FLAG_LOWERED_TOP != 0,
         }
     }
 
@@ -116,15 +127,21 @@ impl Quad {
     }
 }
 
-/// Upper bound on quads per chunk: a 3D checkerboard exposes all 6 faces of
-/// half the voxels. Sizes the shared index buffer.
+/// Upper bound on quads per chunk; sizes the shared index buffer.
 ///
-/// Holds only while faces exist solely between an opaque block and a
-/// non-opaque one (see [`face_visible`]). Phase 5 translucent blocks can face
-/// each other (water against glass), allowing up to 6 × 32,768 quads, so
-/// that phase must raise this bound or split long draws. `ChunkStore::upsert`
-/// refuses larger meshes instead of drawing past the index buffer.
-pub const MAX_QUADS_PER_CHUNK: u32 = (CHUNK_VOLUME as u32 / 2) * 6;
+/// A chunk has 3 axes × 33 face planes × 32² cells, and under
+/// [`face_visible`] each cell between two voxels emits at most one quad:
+/// opaque|opaque none, opaque|non-opaque only the opaque face, water|water
+/// none, water|air only the water face. A stone/water 3D checkerboard
+/// surrounded by air reaches it (tested). A second translucent block type
+/// (glass) could face water from both sides and must revisit this.
+/// `ChunkStore::upsert` refuses larger meshes instead of drawing past the
+/// index buffer.
+pub const MAX_QUADS_PER_CHUNK: u32 = 3 * (CHUNK_SIZE as u32 + 1) * (CHUNK_SIZE * CHUNK_SIZE) as u32;
+
+/// Index into [`ChunkMesh::face_ranges`] where the translucent quads start;
+/// they end at `face_ranges[TRANSLUCENT + 1]`.
+pub const TRANSLUCENT: usize = 6;
 
 /// Index pattern for quad `q`: two CCW triangles over corners BL, BR, TR, TL.
 pub const QUAD_INDEX_PATTERN: [u32; 6] = [0, 1, 2, 0, 2, 3];
@@ -136,10 +153,12 @@ pub struct ChunkMesh {
     /// World epoch of the snapshot it was built from. `ChunkStore` drops a
     /// mesh older than what it already shows for that position.
     pub epoch: u64,
-    /// Quads sorted by face, so each face direction is a contiguous range.
+    /// Opaque quads sorted by face, so each face direction is a contiguous
+    /// range, followed by all translucent quads (any direction).
     pub quads: Vec<Quad>,
-    /// Quads of face `f` are `quads[face_ranges[f]..face_ranges[f + 1]]`.
-    pub face_ranges: [u32; 7],
+    /// Opaque quads of face `f` are `quads[face_ranges[f]..face_ranges[f + 1]]`
+    /// for f in 0..6; translucent quads are `face_ranges[6]..face_ranges[7]`.
+    pub face_ranges: [u32; 8],
 }
 
 impl ChunkMesh {
@@ -149,8 +168,12 @@ impl ChunkMesh {
             pos,
             epoch,
             quads: Vec::new(),
-            face_ranges: [0; 7],
+            face_ranges: [0; 8],
         }
+    }
+
+    pub fn translucent_quads(&self) -> u32 {
+        self.face_ranges[TRANSLUCENT + 1] - self.face_ranges[TRANSLUCENT]
     }
 }
 
@@ -159,13 +182,23 @@ impl ChunkMesh {
 #[derive(Default)]
 pub struct MeshScratch {
     per_face: [Vec<Quad>; 6],
+    translucent: Vec<Quad>,
 }
 
 /// Whether a face of `block` touching `neighbour` should be drawn. The single
-/// place culling is decided: Phase 5 extends it for translucent blocks.
+/// place culling is decided.
+///
+/// Opaque blocks show a face against anything non-opaque (air, water).
+/// Translucent blocks show one only against a *different* non-opaque block,
+/// so the inside of a body of water has no faces and water never draws a
+/// face against the seabed (the seabed's own face is drawn instead).
 #[inline]
 pub fn face_visible(block: Block, neighbour: Block) -> bool {
-    block != Block::Air && !neighbour.is_opaque()
+    match block.layer() {
+        RenderLayer::Invisible => false,
+        RenderLayer::Opaque => !neighbour.is_opaque(),
+        RenderLayer::Translucent => neighbour != block && !neighbour.is_opaque(),
+    }
 }
 
 /// Padded-array offset to the neighbour across each face.
@@ -187,6 +220,8 @@ pub fn mesh_chunk(input: &MeshInput, scratch: &mut MeshScratch) -> ChunkMesh {
     for v in &mut scratch.per_face {
         v.clear();
     }
+    scratch.translucent.clear();
+    let up = FACE_DELTA[Face::PosY.index()];
     let blocks = &*input.blocks;
     let n = CHUNK_SIZE as u32;
     for y in 0..n {
@@ -198,6 +233,9 @@ pub fn mesh_chunk(input: &MeshInput, scratch: &mut MeshScratch) -> ChunkMesh {
                 if b == Block::Air {
                     continue;
                 }
+                let translucent = b.layer() == RenderLayer::Translucent;
+                // Water with no water above is a surface: lower its top.
+                let lowered = translucent && blocks[i.wrapping_add_signed(up)] != b;
                 for face in Face::ALL {
                     let f = face.index();
                     let neighbour = blocks[i.wrapping_add_signed(FACE_DELTA[f])];
@@ -205,7 +243,7 @@ pub fn mesh_chunk(input: &MeshInput, scratch: &mut MeshScratch) -> ChunkMesh {
                         continue;
                     }
                     let Some(tex) = b.texture(face) else { continue };
-                    scratch.per_face[f].push(Quad::pack(&QuadDesc {
+                    let quad = Quad::pack(&QuadDesc {
                         pos: UVec3::new(x, y, z),
                         w: 1,
                         h: 1,
@@ -214,19 +252,27 @@ pub fn mesh_chunk(input: &MeshInput, scratch: &mut MeshScratch) -> ChunkMesh {
                         layer: tex as u32,
                         ao: [AO_NONE; 4],
                         light: [LIGHT_FULL_SKY; 4],
-                    }));
+                        lowered,
+                    });
+                    if translucent {
+                        scratch.translucent.push(quad);
+                    } else {
+                        scratch.per_face[f].push(quad);
+                    }
                 }
             }
         }
     }
 
-    let total = scratch.per_face.iter().map(Vec::len).sum();
+    let total = scratch.per_face.iter().map(Vec::len).sum::<usize>() + scratch.translucent.len();
     let mut quads = Vec::with_capacity(total);
-    let mut face_ranges = [0u32; 7];
+    let mut face_ranges = [0u32; 8];
     for (f, v) in scratch.per_face.iter().enumerate() {
         quads.extend_from_slice(v);
         face_ranges[f + 1] = quads.len() as u32;
     }
+    quads.extend_from_slice(&scratch.translucent);
+    face_ranges[TRANSLUCENT + 1] = quads.len() as u32;
     ChunkMesh {
         pos: input.pos,
         epoch: input.epoch,
@@ -245,6 +291,8 @@ pub struct MeshStats {
     /// Chunks that produced at least one quad.
     pub meshed_chunks: usize,
     pub quads: u64,
+    /// Of `quads`, those in the translucent (water) ranges.
+    pub translucent_quads: u64,
 }
 
 /// Snapshots and meshes every chunk of `world` in parallel. Chunks that
@@ -267,6 +315,7 @@ pub fn build_meshes(world: &World) -> (Vec<ChunkMesh>, MeshStats) {
         stats.chunk_times.push(time);
         if !mesh.quads.is_empty() {
             stats.quads += mesh.quads.len() as u64;
+            stats.translucent_quads += mesh.translucent_quads() as u64;
             meshes.push(mesh);
         }
     }
@@ -288,6 +337,7 @@ pub fn remesh(world: &World, pos: ChunkPos, scratch: &mut MeshScratch) -> ChunkM
 mod tests {
     use super::*;
     use crate::chunk::Chunk;
+    use crate::texture::Tex;
     use glam::IVec3;
 
     fn mesh_of(world: &World, pos: ChunkPos) -> ChunkMesh {
@@ -316,6 +366,7 @@ mod tests {
                 layer,
                 ao: [0, 1, 2, 3],
                 light: [0x00, 0xF0, 0x0F, 0xFF],
+                lowered: layer == 3,
             };
             assert_eq!(Quad::pack(&d).unpack(), d);
             assert_eq!(Quad::pack(&d).face(), face);
@@ -403,6 +454,7 @@ mod tests {
         let m = mesh_of(&w, ChunkPos::new(0, 0, 0));
         assert_eq!(m.face_ranges[0], 0);
         assert_eq!(m.face_ranges[6] as usize, m.quads.len());
+        assert_eq!(m.face_ranges[7] as usize, m.quads.len(), "no water");
         for f in 0..6 {
             assert!(m.face_ranges[f] <= m.face_ranges[f + 1]);
             for q in &m.quads[m.face_ranges[f] as usize..m.face_ranges[f + 1] as usize] {
@@ -411,9 +463,11 @@ mod tests {
         }
     }
 
+    /// A stone/water checkerboard surrounded by air emits one quad on every
+    /// face-plane cell: the bound is tight.
     #[test]
     fn checkerboard_hits_max_quads() {
-        let mut blocks = crate::chunk::dense_filled(Block::Air);
+        let mut blocks = crate::chunk::dense_filled(Block::Water);
         for y in 0..32u32 {
             for z in 0..32u32 {
                 for x in 0..32u32 {
@@ -471,6 +525,86 @@ mod tests {
         d.pos + unit_corner(d.face, corner as usize) * size
     }
 
+    /// CPU mirror of the shader's lowered-top decode:
+    /// `local.y -= lowered * 2/16 * CORNERS[..].y`.
+    fn decode_corner_f(q: Quad, vertex: u32) -> glam::Vec3 {
+        let d = q.unpack();
+        let corner = ((vertex & 3) + d.flip as u32) & 3;
+        let unit = glam::Vec3::from(d.face.corners()[corner as usize]);
+        let mut p = decode_corner(q, vertex).as_vec3();
+        p.y -= d.lowered as u32 as f32 * (2.0 / 16.0) * unit.y;
+        p
+    }
+
+    #[test]
+    fn lowered_flag_moves_only_top_corners() {
+        for face in Face::ALL {
+            let q = Quad::pack(&QuadDesc {
+                pos: UVec3::new(2, 3, 4),
+                w: 1,
+                h: 1,
+                face,
+                flip: false,
+                layer: Tex::Water as u32,
+                ao: [3; 4],
+                light: [0xF0; 4],
+                lowered: true,
+            });
+            for v in 0..4 {
+                let raw = decode_corner(q, v).as_vec3();
+                let low = decode_corner_f(q, v);
+                if raw.y == 4.0 {
+                    assert_eq!(low.y, 4.0 - 0.125, "{face:?}");
+                } else {
+                    assert_eq!(low, raw, "{face:?}");
+                }
+            }
+        }
+        // The shader decodes the same bit.
+        let src = include_str!("shader.wgsl");
+        assert!(src.contains("extractBits(q.y, 16u, 1u)"));
+    }
+
+    fn water_world(cells: &[(IVec3, Block)]) -> ChunkMesh {
+        let mut w = World::new();
+        for &(p, b) in cells {
+            w.set_block_or_load(p, b);
+        }
+        mesh_of(&w, ChunkPos::new(0, 1, 0))
+    }
+
+    #[test]
+    fn water_face_rules() {
+        let o = IVec3::new(5, 40, 5);
+        assert!(!face_visible(Block::Water, Block::Water));
+        assert!(face_visible(Block::Water, Block::Air));
+        assert!(!face_visible(Block::Water, Block::Stone));
+        assert!(face_visible(Block::Stone, Block::Water));
+        assert!(!face_visible(Block::Air, Block::Water));
+
+        // A single water block in air: 6 translucent faces, all lowered.
+        let m = water_world(&[(o, Block::Water)]);
+        assert_eq!(m.face_ranges[6], 0);
+        assert_eq!(m.translucent_quads(), 6);
+        assert!(m.quads.iter().all(|q| q.unpack().lowered));
+
+        // A 2-high water column on stone: the lower block's faces aren't
+        // lowered, the upper ones are; no face between the two waters, and
+        // the stone's top face is drawn (opaque range).
+        let m = water_world(&[
+            (o, Block::Stone),
+            (o + IVec3::Y, Block::Water),
+            (o + IVec3::Y * 2, Block::Water),
+        ]);
+        let water = &m.quads[m.face_ranges[6] as usize..];
+        assert_eq!(water.len(), 4 + 5, "4 sides below, 4 sides + top above");
+        for q in water {
+            let d = q.unpack();
+            assert_eq!(d.lowered, d.pos.y == 10, "{d:?}");
+        }
+        assert_eq!(m.face_ranges[6], 6, "stone: water doesn't hide its top");
+    }
+
     #[test]
     fn shader_decode_reproduces_phase1_corners() {
         let pos = UVec3::new(3, 9, 30);
@@ -484,6 +618,7 @@ mod tests {
                 layer: 0,
                 ao: [3; 4],
                 light: [0xF0; 4],
+                lowered: false,
             });
             for v in 0..4 {
                 let expected = glam::Vec3::from(face.corners()[v as usize]) + pos.as_vec3();
@@ -531,6 +666,7 @@ mod tests {
             layer: 0,
             ao: [3; 4],
             light: [0xF0; 4],
+            lowered: false,
         });
         let corners: Vec<UVec3> = (0..4).map(|v| decode_corner(q, v)).collect();
         assert!(corners.contains(&UVec3::new(4, 1, 2)));

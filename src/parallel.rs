@@ -1,8 +1,8 @@
 //! Minimal data parallelism on scoped threads.
 //!
-//! Used for the one-off bulk work at startup (world generation and the first
-//! meshing pass). Phase 3 replaces this with a persistent, prioritised worker
-//! pool for streaming; this module deliberately stays tiny until then.
+//! Used only for one-off bulk work: building the static `big` region
+//! (`--scene big`, the static bench) and `mesh::build_meshes`. Streaming uses
+//! the persistent, prioritised pool in `workers.rs`; this stays tiny.
 
 use std::thread;
 

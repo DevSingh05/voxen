@@ -5,7 +5,7 @@
 //! coordinates fit 5 bits in the packed quad format, and the 512×128×512 test
 //! world is only 1,024 chunks.
 
-use glam::{IVec3, UVec3};
+use glam::{IVec2, IVec3, UVec3};
 
 use crate::block::{Block, Face};
 
@@ -50,6 +50,50 @@ impl ChunkPos {
 
     pub fn offset(self, d: IVec3) -> Self {
         Self(self.0 + d)
+    }
+}
+
+/// Horizontal chunk coordinate `(cx, cz)`: a column of chunks. Streaming
+/// generates, loads and unloads whole columns.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ColumnPos(pub IVec2);
+
+impl ColumnPos {
+    #[allow(dead_code, reason = "constructor for tests and tools")]
+    pub const fn new(cx: i32, cz: i32) -> Self {
+        Self(IVec2::new(cx, cz))
+    }
+
+    pub fn of_chunk(p: ChunkPos) -> Self {
+        Self(IVec2::new(p.0.x, p.0.z))
+    }
+
+    /// The column containing world block (x, z).
+    pub fn of_block(x: i32, z: i32) -> Self {
+        Self(IVec2::new(x, z) >> CHUNK_BITS as i32)
+    }
+
+    /// The chunk of this column at chunk height `cy`.
+    pub fn chunk(self, cy: i32) -> ChunkPos {
+        ChunkPos::new(self.0.x, cy, self.0.y)
+    }
+
+    /// World x/z of the column's (0, 0) block.
+    pub fn origin(self) -> IVec2 {
+        self.0 << CHUNK_BITS as i32
+    }
+}
+
+/// Lexicographic (cx, cz) order, for deterministic lists.
+impl Ord for ColumnPos {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.to_array().cmp(&other.0.to_array())
+    }
+}
+
+impl PartialOrd for ColumnPos {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

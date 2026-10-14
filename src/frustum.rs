@@ -62,8 +62,8 @@ mod tests {
     /// Camera at the origin looking down +X (yaw 0), via the same relative
     /// matrix the renderer uses.
     fn frustum(yaw_deg: f32) -> Frustum {
-        let cam = Camera::new(Vec3::new(0.5, 0.5, 0.5), yaw_deg.to_radians(), 0.0);
-        let (vp, block) = cam.relative_view_proj(16.0 / 9.0);
+        let cam = Camera::new(glam::DVec3::splat(0.5), yaw_deg.to_radians(), 0.0);
+        let (vp, block, _) = cam.relative_view_proj(16.0 / 9.0);
         assert_eq!(block, glam::IVec3::ZERO);
         Frustum::from_view_proj(vp)
     }

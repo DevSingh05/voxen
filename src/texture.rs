@@ -19,17 +19,37 @@ pub enum Tex {
     Dirt,
     Stone,
     Sand,
+    Water,
+    LogSide,
+    LogTop,
+    Leaves,
+    Snow,
+    SnowyGrassSide,
+    Gravel,
+    Clay,
 }
 
 impl Tex {
-    pub const ALL: [Tex; 5] = [
+    pub const ALL: [Tex; 13] = [
         Tex::GrassTop,
         Tex::GrassSide,
         Tex::Dirt,
         Tex::Stone,
         Tex::Sand,
+        Tex::Water,
+        Tex::LogSide,
+        Tex::LogTop,
+        Tex::Leaves,
+        Tex::Snow,
+        Tex::SnowyGrassSide,
+        Tex::Gravel,
+        Tex::Clay,
     ];
 }
+
+/// Alpha of every water pixel: translucent enough to see the seabed a few
+/// blocks down, opaque enough to read as water at a distance.
+pub const WATER_ALPHA: u8 = 180;
 
 /// Deterministic per-pixel noise in [0, 1), from the shared integer hash.
 fn noise(x: u32, y: u32, seed: u32) -> f32 {
@@ -49,6 +69,46 @@ fn dirt_pixel(x: u32, y: u32) -> [u8; 4] {
     let n = noise(x, y, 2);
     let speck = if noise(x, y, 3) > 0.9 { 0.75 } else { 1.0 };
     tint([134, 96, 67], (0.85 + 0.25 * n) * speck)
+}
+
+fn snow_pixel(x: u32, y: u32) -> [u8; 4] {
+    tint([240, 246, 250], 0.97 + 0.06 * noise(x, y, 20))
+}
+
+fn water_pixel(x: u32, y: u32) -> [u8; 4] {
+    // A few lighter horizontal streaks (2-3 pixels long) hint at ripples.
+    let streak = noise(x / 3, y, 11) > 0.93;
+    let f = if streak {
+        1.25
+    } else {
+        0.92 + 0.16 * noise(x, y, 10)
+    };
+    let mut p = tint([30, 82, 200], f);
+    p[3] = WATER_ALPHA;
+    p
+}
+
+fn log_side_pixel(x: u32, y: u32) -> [u8; 4] {
+    // Vertical bark: a darker groove every 3-4 columns, jittered per column,
+    // with grooves that wander a little along y.
+    let groove = (x + (noise(x, 0, 12) > 0.6) as u32).is_multiple_of(4);
+    let dark = if groove && noise(x, y / 3, 13) > 0.2 {
+        0.68
+    } else {
+        1.0
+    };
+    tint([102, 76, 46], (0.88 + 0.2 * noise(x, y, 14)) * dark)
+}
+
+fn log_top_pixel(x: u32, y: u32) -> [u8; 4] {
+    // Chebyshev distance from the centre gives square-ish growth rings.
+    let d = (x as i32 * 2 - 15).abs().max((y as i32 * 2 - 15).abs()) / 2; // 0..=7
+    if d == 7 {
+        return log_side_pixel(x, y); // bark border
+    }
+    let ring = d == 2 || d == 5;
+    let f = if ring { 0.78 } else { 1.0 };
+    tint([160, 130, 84], f * (0.93 + 0.1 * noise(x, y, 15)))
 }
 
 /// RGBA8 sRGB pixels for one tile.
@@ -75,6 +135,36 @@ pub fn generate_tile(tex: Tex) -> Vec<u8> {
                     tint([128, 128, 128], 0.78 + 0.18 * blotch + 0.14 * fine)
                 }
                 Tex::Sand => tint([219, 206, 160], 0.92 + 0.12 * noise(x, y, 7)),
+                Tex::Water => water_pixel(x, y),
+                Tex::LogSide => log_side_pixel(x, y),
+                Tex::LogTop => log_top_pixel(x, y),
+                Tex::Leaves => {
+                    // Opaque "fast leaves": ~20% darker pixels read as gaps.
+                    let gap = noise(x, y, 16) < 0.2;
+                    let f = if gap {
+                        0.6
+                    } else {
+                        0.85 + 0.25 * noise(x, y, 17)
+                    };
+                    tint([58, 120, 40], f)
+                }
+                Tex::Snow => snow_pixel(x, y),
+                Tex::SnowyGrassSide => {
+                    // Snow overhang 3-4 pixels deep with a ragged edge.
+                    let depth = 3 + (noise(x, 0, 18) > 0.5) as u32;
+                    if y < depth {
+                        snow_pixel(x, y)
+                    } else {
+                        dirt_pixel(x, y)
+                    }
+                }
+                Tex::Gravel => {
+                    // Pebbles: 3 tones chosen per 2×2 cluster, plus fine grain.
+                    const TONES: [[u8; 3]; 3] = [[128, 122, 118], [100, 94, 90], [150, 140, 128]];
+                    let tone = TONES[(hash32(x / 2, y / 2, 19) % 3) as usize];
+                    tint(tone, 0.9 + 0.15 * noise(x, y, 21))
+                }
+                Tex::Clay => tint([160, 166, 178], 0.96 + 0.08 * noise(x, y, 22)),
             };
             out.extend_from_slice(&px);
         }
@@ -205,13 +295,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiles_are_full_size_and_opaque() {
+    fn tiles_are_full_size_and_only_water_is_translucent() {
         for tex in Tex::ALL {
             let px = generate_tile(tex);
             assert_eq!(px.len(), (TILE * TILE * 4) as usize);
-            assert!(px.chunks(4).all(|p| p[3] == 255));
+            if tex == Tex::Water {
+                assert!(px.chunks(4).all(|p| (150..=190).contains(&p[3])));
+            } else {
+                assert!(px.chunks(4).all(|p| p[3] == 255), "{tex:?}");
+            }
         }
     }
+
+    /// One pixel per Phase 3 tile, so recipe changes are deliberate.
+    #[test]
+    fn new_tiles_match_snapshot() {
+        let px = |tex: Tex, x: u32, y: u32| {
+            let t = generate_tile(tex);
+            let i = ((y * TILE + x) * 4) as usize;
+            [t[i], t[i + 1], t[i + 2], t[i + 3]]
+        };
+        let snap: Vec<[u8; 4]> = [
+            Tex::Water,
+            Tex::LogSide,
+            Tex::LogTop,
+            Tex::Leaves,
+            Tex::Snow,
+            Tex::SnowyGrassSide,
+            Tex::Gravel,
+            Tex::Clay,
+        ]
+        .iter()
+        .map(|&t| px(t, 5, 9))
+        .collect();
+        assert_eq!(snap, SNAPSHOT);
+    }
+
+    const SNAPSHOT: [[u8; 4]; 8] = [
+        [28, 78, 191, 180],
+        [96, 71, 43, 255],
+        [122, 99, 64, 255],
+        [50, 104, 34, 255],
+        [241, 247, 252, 255],
+        [146, 105, 73, 255],
+        [116, 111, 107, 255],
+        [160, 166, 178, 255],
+    ];
 
     #[test]
     fn downsample_of_flat_color_is_unchanged() {

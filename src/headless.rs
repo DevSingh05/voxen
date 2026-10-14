@@ -1,16 +1,20 @@
 //! Headless GPU setup and offscreen rendering. Lets us check visuals (and
 //! later run visual regression tests) and benchmark without a window.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
+use crate::atmosphere::fog_range;
 use crate::camera::{CamPose, Camera};
-use crate::cli::Scene;
+use crate::cli::{Scene, WorldOpts};
 use crate::mesh::{MeshStats, build_meshes};
-use crate::renderer::{Renderer, device_descriptor};
+use crate::renderer::{FrameInfo, Renderer, RendererSink, device_descriptor};
+use crate::stream::{StreamConfig, StreamView, Streamer, reserve_quads_for};
+use crate::workers::WorkerPool;
 use crate::world::World;
-use crate::worldgen;
+use crate::worldgen::{self, BIG_REGION_COLUMNS, Generator};
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -118,19 +122,30 @@ impl OffscreenTarget {
     }
 }
 
-/// Builds a scene's world.
-pub fn build_scene(scene: Scene) -> World {
+/// Builds a static scene's world (`big` or `phase1`).
+pub fn build_scene(scene: Scene, g: &Generator) -> World {
     match scene {
-        Scene::Big => worldgen::big_world(),
+        Scene::Big | Scene::Stream => worldgen::big_region(g),
         Scene::Phase1 => worldgen::phase1_scene(),
     }
 }
 
 /// The camera a scene starts with when none is given.
-pub fn default_pose(scene: Scene) -> CamPose {
+pub fn default_pose(scene: Scene, g: &Generator) -> CamPose {
     match scene {
-        Scene::Big => worldgen::spawn_pose(),
+        Scene::Big | Scene::Stream => worldgen::spawn_pose(g),
         Scene::Phase1 => worldgen::phase1_pose(),
+    }
+}
+
+/// Fog for a static scene: the `big` region extends at least
+/// `BIG_REGION_COLUMNS / 2 − 1` full columns on every side of the spawn
+/// column, so fog ends there and its edges are never seen. The tiny Phase 1
+/// scene uses the default.
+pub fn static_fog(scene: Scene) -> (f32, f32) {
+    match scene {
+        Scene::Big | Scene::Stream => fog_range((BIG_REGION_COLUMNS / 2 - 1) as u32),
+        Scene::Phase1 => fog_range(crate::stream::DEFAULT_RADIUS),
     }
 }
 
@@ -150,33 +165,151 @@ pub fn upload_world(
     (stats, start.elapsed())
 }
 
+/// A streamed world with its renderer: what the game runs each frame,
+/// without a window. Shared by `--screenshot` and the bench fly-through.
+pub struct StreamSession {
+    pub world: World,
+    pub streamer: Streamer,
+    pub renderer: Renderer,
+}
+
+impl StreamSession {
+    pub fn new(gpu: &Gpu, width: u32, height: u32, opts: WorldOpts) -> Self {
+        let workers = WorkerPool::default_workers();
+        let source = Arc::new(Generator::new(opts.seed));
+        let streamer = Streamer::new(StreamConfig::new(opts.radius, workers), source, workers);
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
+        renderer.set_atmosphere(fog_range(opts.radius));
+        renderer.reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(opts.radius));
+        Self {
+            world: World::new(),
+            streamer,
+            renderer,
+        }
+    }
+
+    pub fn view(&self, camera: &Camera) -> StreamView {
+        StreamView::new(camera, self.renderer.aspect())
+    }
+
+    /// One frame of streaming work (no rendering).
+    pub fn tick(&mut self, gpu: &Gpu, view: &StreamView) {
+        let mut sink = RendererSink {
+            renderer: &mut self.renderer,
+            device: &gpu.device,
+            queue: &gpu.queue,
+        };
+        self.streamer.tick(&mut self.world, view, &mut sink);
+    }
+
+    /// Changes the render distance like the game's `-`/`=` keys (minus the
+    /// fog, which the caller drives).
+    pub fn set_radius(&mut self, gpu: &Gpu, radius: u32) {
+        self.streamer.set_radius(radius);
+        self.renderer
+            .reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(radius));
+    }
+
+    /// Blocks until everything around `view` is meshed and uploaded.
+    pub fn settle(&mut self, gpu: &Gpu, view: &StreamView) {
+        let mut sink = RendererSink {
+            renderer: &mut self.renderer,
+            device: &gpu.device,
+            queue: &gpu.queue,
+        };
+        self.streamer.settle(&mut self.world, view, &mut sink);
+    }
+}
+
 /// Renders one 1280×720 frame of `scene` from `pose` (or the scene's default
-/// camera) and saves it as a PNG.
-pub fn screenshot(path: &str, pose: Option<CamPose>, scene: Scene) -> anyhow::Result<()> {
+/// camera) and saves it as a PNG. A streamed scene first settles: every
+/// chunk around the camera is generated, meshed and uploaded, so the output
+/// is deterministic.
+pub fn screenshot(
+    path: &str,
+    pose: Option<CamPose>,
+    scene: Scene,
+    opts: WorldOpts,
+) -> anyhow::Result<()> {
     const WIDTH: u32 = 1280;
     const HEIGHT: u32 = 720;
     let gpu = Gpu::new(false)?;
-    let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, WIDTH, HEIGHT);
-    let world = build_scene(scene);
-    upload_world(&mut renderer, &gpu.device, &gpu.queue, &world);
-    let camera = Camera::from_pose(pose.unwrap_or_else(|| default_pose(scene)));
+    let generator = Generator::new(opts.seed);
+    let camera = Camera::from_pose(pose.unwrap_or_else(|| default_pose(scene, &generator)));
+
+    let mut session;
+    let mut static_renderer;
+    let renderer: &mut Renderer = match scene {
+        Scene::Stream => {
+            session = StreamSession::new(&gpu, WIDTH, HEIGHT, opts);
+            let view = session.view(&camera);
+            let t = Instant::now();
+            session.settle(&gpu, &view);
+            let st = session.streamer.stats();
+            log::info!(
+                "settled in {:.0} ms: {} columns ({} chunks, {} dense) loaded, {} chunks meshed, {} empty",
+                t.elapsed().as_secs_f64() * 1e3,
+                st.loaded_columns,
+                st.loaded_chunks,
+                st.dense_chunks,
+                st.chunks_meshed,
+                st.empty_meshes,
+            );
+            if st.rejected > 0 {
+                log::warn!(
+                    "{} meshes refused by the GPU store: terrain is missing",
+                    st.rejected
+                );
+            }
+            &mut session.renderer
+        }
+        Scene::Big | Scene::Phase1 => {
+            static_renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, WIDTH, HEIGHT);
+            static_renderer.set_atmosphere(static_fog(scene));
+            let world = build_scene(scene, &generator);
+            upload_world(&mut static_renderer, &gpu.device, &gpu.queue, &world);
+            &mut static_renderer
+        }
+    };
 
     let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT);
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    let info = renderer.render(&gpu.queue, &mut encoder, &target.view, &camera, None);
-    gpu.queue.submit([encoder.finish()]);
+    let info = render_once(&gpu, renderer, &target, &camera);
     let pixels = target.read_pixels(&gpu.device, &gpu.queue)?;
-
     image::save_buffer(path, &pixels, WIDTH, HEIGHT, image::ColorType::Rgba8)?;
     log::info!(
-        "saved screenshot to {path} ({} of {} chunks, {} draws, {} quads)",
+        "saved screenshot to {path} ({} of {} chunks, {} draws, {} quads, {} water quads)",
         info.visible_chunks,
         renderer.chunk_store().len(),
         info.draw_calls,
-        info.quads
+        info.quads,
+        info.translucent_quads,
     );
-    if info.visible_chunks == 0 {
+    if info.visible_chunks == 0 && info.translucent_draws == 0 {
         log::warn!("no chunks in view: the image is only sky; check the --cam pose");
     }
     Ok(())
+}
+
+/// Records and submits one frame into `target`.
+pub fn render_once(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    target: &OffscreenTarget,
+    camera: &Camera,
+) -> FrameInfo {
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let info = renderer.render(&gpu.queue, &mut encoder, &target.view, camera, None);
+    gpu.queue.submit([encoder.finish()]);
+    info
+}
+
+/// `--poses`: prints the named poses as `name: x,y,z,yaw,pitch` lines.
+pub fn print_poses(seed: u64) {
+    let g = Generator::new(seed);
+    for (name, p) in worldgen::named_poses(&g) {
+        println!(
+            "{name}: {:.2},{:.2},{:.2},{},{}",
+            p.pos.x, p.pos.y, p.pos.z, p.yaw_deg, p.pitch_deg
+        );
+    }
 }

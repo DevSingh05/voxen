@@ -1,6 +1,7 @@
 use crate::texture::Tex;
 
 /// A block type. Stored as one byte per voxel, so keep this `u8`-sized.
+/// Ids are append-only (saves in Phase 5 will store them).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 #[repr(u8)]
 pub enum Block {
@@ -10,6 +11,26 @@ pub enum Block {
     Dirt,
     Stone,
     Sand,
+    Water,
+    Log,
+    /// Opaque for now ("fast leaves"); cutout leaves need an alpha-tested
+    /// pipeline and a non-opaque face rule (Phase 5/6).
+    Leaves,
+    Snow,
+    SnowyGrass,
+    Gravel,
+    Clay,
+}
+
+/// Which pass draws a block, and how it culls its neighbours.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RenderLayer {
+    /// Never drawn (air).
+    Invisible,
+    /// Drawn in the opaque pass; hides faces behind it.
+    Opaque,
+    /// Drawn in the alpha-blended pass after the opaque one (water).
+    Translucent,
 }
 
 /// The six faces of a block, named by the axis direction they point toward.
@@ -94,8 +115,18 @@ impl Face {
 }
 
 impl Block {
-    pub fn is_opaque(self) -> bool {
-        self != Block::Air
+    pub const fn layer(self) -> RenderLayer {
+        match self {
+            Block::Air => RenderLayer::Invisible,
+            Block::Water => RenderLayer::Translucent,
+            _ => RenderLayer::Opaque,
+        }
+    }
+
+    /// Hides the faces of neighbours behind it. Water doesn't: the seabed
+    /// shows through it.
+    pub const fn is_opaque(self) -> bool {
+        matches!(self.layer(), RenderLayer::Opaque)
     }
 
     /// Texture layer to use for the given face. `None` for invisible blocks.
@@ -110,6 +141,20 @@ impl Block {
             Block::Dirt => Tex::Dirt,
             Block::Stone => Tex::Stone,
             Block::Sand => Tex::Sand,
+            Block::Water => Tex::Water,
+            Block::Log => match face {
+                Face::PosY | Face::NegY => Tex::LogTop,
+                _ => Tex::LogSide,
+            },
+            Block::Leaves => Tex::Leaves,
+            Block::Snow => Tex::Snow,
+            Block::SnowyGrass => match face {
+                Face::PosY => Tex::Snow,
+                Face::NegY => Tex::Dirt,
+                _ => Tex::SnowyGrassSide,
+            },
+            Block::Gravel => Tex::Gravel,
+            Block::Clay => Tex::Clay,
         })
     }
 }
@@ -117,6 +162,26 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layers_and_opacity() {
+        assert_eq!(Block::Air.layer(), RenderLayer::Invisible);
+        assert_eq!(Block::Water.layer(), RenderLayer::Translucent);
+        assert!(!Block::Water.is_opaque() && !Block::Air.is_opaque());
+        for b in [
+            Block::Stone,
+            Block::Leaves,
+            Block::Log,
+            Block::Snow,
+            Block::Clay,
+        ] {
+            assert!(b.is_opaque(), "{b:?}");
+        }
+        // Ids are append-only: the Phase 2 ids must not move.
+        assert_eq!(Block::Sand as u8, 4);
+        assert_eq!(Block::Water as u8, 5);
+        assert_eq!(Block::Clay as u8, 11);
+    }
 
     #[test]
     fn opposite_negates_the_normal() {

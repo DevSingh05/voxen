@@ -1,23 +1,41 @@
+//! The world pass: opaque chunks, then the sky, then translucent water.
+//!
+//! Pass order and depth states (see `docs/design/phase3-streaming.md` §9.3):
+//! - opaque: depth `Greater`, write on, back-face culling;
+//! - sky: a fullscreen triangle at depth 0 with `GreaterEqual` and no depth
+//!   write, so it fills only pixels no terrain covered (depth still at the
+//!   0.0 clear value; `Greater` would reject it everywhere);
+//! - water: alpha blended, depth test on, write off, no culling (the surface
+//!   is visible from below), chunks sorted back to front. It comes after the
+//!   sky because it writes no depth: a later sky would paint over it.
+
 use std::time::{Duration, Instant};
 
+use glam::Vec3;
+
+use crate::atmosphere::{self, SKY_HORIZON_SRGB, SKY_ZENITH_SRGB};
 use crate::camera::Camera;
 use crate::chunk::ChunkPos;
-use crate::chunk_store::{ChunkStore, Draw};
+use crate::chunk_store::{ChunkStore, SortedDraw};
 use crate::frustum::Frustum;
 use crate::mesh::ChunkMesh;
+use crate::stream::MeshSink;
 use crate::texture;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// Sky color in sRGB; converted to linear because the render target is sRGB.
-const SKY_SRGB: [f64; 3] = [0.53, 0.75, 0.96];
-
-/// Camera uniform; must match `struct Camera` in shader.wgsl.
+/// Camera uniform; must match `struct Camera` in shader.wgsl (a test parses
+/// the WGSL field list and checks the order and size).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct CameraUniform {
     view_proj: [f32; 16],
+    inv_view_proj: [f32; 16],
     cam_block: [i32; 4],
+    eye_frac: [f32; 4],
+    sky_horizon: [f32; 4],
+    sky_zenith: [f32; 4],
+    fog: [f32; 4],
 }
 
 /// What one `render` call drew, for stats and benchmarks.
@@ -26,7 +44,10 @@ pub struct FrameInfo {
     pub visible_chunks: u32,
     pub draw_calls: u32,
     pub quads: u64,
-    /// CPU time spent frustum/face culling and building the draw list.
+    /// Water draws (one per chunk with water in view) and their quads.
+    pub translucent_draws: u32,
+    pub translucent_quads: u64,
+    /// CPU time spent frustum/face culling and building the draw lists.
     pub cull_time: Duration,
 }
 
@@ -59,13 +80,18 @@ pub fn device_descriptor(
 /// so the same code renders on screen, in headless screenshots and benches.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
+    /// Fog start and end in blocks; follows the render distance.
+    fog: (f32, f32),
     texture_bind_group: wgpu::BindGroup,
     depth_view: wgpu::TextureView,
     size: (u32, u32),
     chunks: ChunkStore,
     /// Reused every frame to avoid a per-frame allocation.
-    draws: Vec<Draw>,
+    draws: Vec<SortedDraw>,
+    translucent: Vec<SortedDraw>,
 }
 
 impl Renderer {
@@ -97,7 +123,8 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    // The fragment stages read the sky and fog fields.
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -154,54 +181,105 @@ impl Renderer {
             bind_group_layouts: &[Some(&chunk_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("blocks"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                // Vertex pulling: quads are read from a storage buffer.
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                // Reversed-Z: nearer fragments have *greater* depth.
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make = |label: &str,
+                    vs: &str,
+                    fs: &str,
+                    cull: Option<wgpu::Face>,
+                    depth_write: bool,
+                    compare: wgpu::CompareFunction,
+                    blend: Option<wgpu::BlendState>| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    // Vertex pulling: quads are read from a storage buffer.
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: cull,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        // Reversed-Z: nearer fragments have *greater* depth.
+        use wgpu::CompareFunction::{Greater, GreaterEqual};
+        let pipeline = make(
+            "blocks",
+            "vs_main",
+            "fs_main",
+            Some(wgpu::Face::Back),
+            true,
+            Greater,
+            None,
+        );
+        let sky_pipeline = make("sky", "vs_sky", "fs_sky", None, false, GreaterEqual, None);
+        // ALPHA_BLENDING's alpha is One/OneMinusSrcAlpha, so the target's
+        // alpha stays 1 and screenshots read back opaque.
+        let water_pipeline = make(
+            "water",
+            "vs_main",
+            "fs_water",
+            None,
+            false,
+            Greater,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
 
         Self {
             pipeline,
+            sky_pipeline,
+            water_pipeline,
             camera_buffer,
+            fog: atmosphere::fog_range(crate::stream::DEFAULT_RADIUS),
             texture_bind_group,
             depth_view: create_depth_view(device, width, height),
             size: (width, height),
             chunks,
             draws: Vec::new(),
+            translucent: Vec::new(),
         }
+    }
+
+    /// Sets the fog distances (blocks); call with
+    /// [`atmosphere::fog_range`] whenever the render distance changes.
+    pub fn set_atmosphere(&mut self, fog: (f32, f32)) {
+        self.fog = fog;
+    }
+
+    /// Submits pending chunk uploads without drawing (e.g. after edits in a
+    /// benchmark); `render` does this itself.
+    pub fn flush_uploads(&mut self, queue: &wgpu::Queue) {
+        self.chunks.flush(queue);
+    }
+
+    /// Pre-sizes the quad pool; see [`ChunkStore::reserve_quads`].
+    pub fn reserve_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: u64) {
+        self.chunks.reserve_quads(device, queue, quads);
     }
 
     pub fn aspect(&self) -> f32 {
@@ -224,7 +302,6 @@ impl Renderer {
     }
 
     /// Unloads a chunk's mesh. See [`ChunkStore::remove`].
-    #[allow(dead_code, reason = "Phase 3 unloads chunks")]
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> bool {
         self.chunks.remove(pos)
     }
@@ -243,31 +320,60 @@ impl Renderer {
         camera: &Camera,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> FrameInfo {
+        // This frame's quad uploads and slot-table entries.
+        self.chunks.flush(queue);
+
         let cull_start = Instant::now();
-        let (view_proj, cam_block) = camera.relative_view_proj(self.aspect());
+        let (view_proj, cam_block, cam_frac) = camera.relative_view_proj(self.aspect());
         let frustum = Frustum::from_view_proj(view_proj);
-        let cam_frac = camera.pos - cam_block.as_vec3();
         self.draws.clear();
-        self.chunks
-            .collect_draws(&frustum, cam_block, cam_frac, &mut self.draws);
+        self.translucent.clear();
+        self.chunks.collect_draws(
+            &frustum,
+            cam_block,
+            cam_frac,
+            &mut self.draws,
+            &mut self.translucent,
+        );
+        // Opaque front to back (stable: a chunk's face draws stay adjacent and
+        // in order), water back to front; ties by position, so the output
+        // doesn't depend on the order meshes arrived from the workers.
+        self.draws
+            .sort_by(|a, b| a.key.total_cmp(&b.key).then(a.pos.cmp(&b.pos)));
+        self.translucent
+            .sort_unstable_by(|a, b| b.key.total_cmp(&a.key).then(a.pos.cmp(&b.pos)));
+        let quads_of = |d: &SortedDraw| (d.draw.indices.len() / 6) as u64;
+        let translucent_quads: u64 = self.translucent.iter().map(quads_of).sum();
         let info = FrameInfo {
-            draw_calls: self.draws.len() as u32,
-            quads: self
-                .draws
-                .iter()
-                .map(|d| (d.indices.len() / 6) as u64)
-                .sum(),
+            draw_calls: (self.draws.len() + self.translucent.len()) as u32,
+            quads: self.draws.iter().map(quads_of).sum::<u64>() + translucent_quads,
             visible_chunks: count_slots(&self.draws),
+            translucent_draws: self.translucent.len() as u32,
+            translucent_quads,
             cull_time: cull_start.elapsed(),
         };
 
+        let (fog_start, fog_end) = self.fog;
+        let horizon = atmosphere::linear(SKY_HORIZON_SRGB);
         let uniform = CameraUniform {
             view_proj: view_proj.to_cols_array(),
+            inv_view_proj: view_proj.inverse().to_cols_array(),
             cam_block: cam_block.extend(0).to_array(),
+            eye_frac: cam_frac.extend(0.0).to_array(),
+            sky_horizon: horizon.extend(1.0).to_array(),
+            sky_zenith: atmosphere::linear(SKY_ZENITH_SRGB).extend(1.0).to_array(),
+            fog: [
+                fog_start,
+                fog_end,
+                1.0 / (fog_end - fog_start).max(1e-3),
+                0.0,
+            ],
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
 
-        let [r, g, b] = SKY_SRGB.map(srgb_to_linear);
+        // The sky covers every empty pixel; the clear colour is a fallback.
+        let Vec3 { x: r, y: g, z: b } = horizon;
+        let (r, g, b) = (r as f64, g as f64, b as f64);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -292,17 +398,24 @@ impl Renderer {
             multiview_mask: None,
         });
 
-        if !self.draws.is_empty() {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, self.chunks.bind_group(), &[]);
-            pass.set_bind_group(1, &self.texture_bind_group, &[]);
-            pass.set_index_buffer(
-                self.chunks.index_buffer().slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
-            for d in &self.draws {
-                // base_vertex stays 0: the shader adds the chunk's pool offset
-                // itself, so this maps 1:1 onto indirect draws later.
+        pass.set_bind_group(0, self.chunks.bind_group(), &[]);
+        pass.set_bind_group(1, &self.texture_bind_group, &[]);
+        pass.set_index_buffer(
+            self.chunks.index_buffer().slice(..),
+            wgpu::IndexFormat::Uint32,
+        );
+        pass.set_pipeline(&self.pipeline);
+        for SortedDraw { draw: d, .. } in &self.draws {
+            // base_vertex stays 0: the shader adds the chunk's pool offset
+            // itself, so this maps 1:1 onto indirect draws later.
+            pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
+        }
+        pass.set_pipeline(&self.sky_pipeline);
+        pass.draw(0..3, 0..1);
+        if !self.translucent.is_empty() {
+            pass.set_pipeline(&self.water_pipeline);
+            for t in &self.translucent {
+                let d = &t.draw;
                 pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
             }
         }
@@ -311,13 +424,13 @@ impl Renderer {
 }
 
 /// Distinct chunks in a draw list (draws of one chunk are adjacent).
-fn count_slots(draws: &[Draw]) -> u32 {
+fn count_slots(draws: &[SortedDraw]) -> u32 {
     let mut n = 0;
     let mut last = None;
     for d in draws {
-        if last != Some(d.slot) {
+        if last != Some(d.draw.slot) {
             n += 1;
-            last = Some(d.slot);
+            last = Some(d.draw.slot);
         }
     }
     n
@@ -342,10 +455,54 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         .create_view(&Default::default())
 }
 
-fn srgb_to_linear(c: f64) -> f64 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+/// The renderer as the streamer's GPU side: applies meshes to the
+/// [`ChunkStore`] with the device and queue it needs.
+pub struct RendererSink<'a> {
+    pub renderer: &'a mut Renderer,
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+}
+
+impl MeshSink for RendererSink<'_> {
+    fn upsert(&mut self, mesh: &ChunkMesh) -> bool {
+        self.renderer.upsert_chunk(self.device, self.queue, mesh)
+    }
+
+    fn remove(&mut self, pos: ChunkPos) {
+        self.renderer.remove_chunk(pos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The WGSL `struct Camera` must list the same fields, in the same order,
+    /// as `CameraUniform`; std140-style alignment then matches because every
+    /// field is 16-byte sized.
+    #[test]
+    fn camera_uniform_matches_wgsl() {
+        assert_eq!(size_of::<CameraUniform>(), 208);
+        let src = include_str!("shader.wgsl");
+        let start = src.find("struct Camera {").unwrap();
+        let body = &src[start..start + src[start..].find("};").unwrap()];
+        let fields: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && l.contains(':'))
+            .map(|l| l.split(':').next().unwrap().trim())
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "view_proj",
+                "inv_view_proj",
+                "cam_block",
+                "eye_frac",
+                "sky_horizon",
+                "sky_zenith",
+                "fog"
+            ]
+        );
     }
 }

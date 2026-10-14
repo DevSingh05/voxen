@@ -8,25 +8,48 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::atmosphere::{fog_ending_at, fog_range, follow_fog_end};
 use crate::camera::{Camera, FlyController};
+use crate::cli::WorldOpts;
 use crate::input::Input;
-use crate::mesh::build_meshes;
-use crate::renderer::{FrameInfo, Renderer, device_descriptor};
-use crate::worldgen;
+use crate::renderer::{FrameInfo, Renderer, RendererSink, device_descriptor};
+use crate::stream::{
+    MAX_RADIUS, MIN_RADIUS, StreamConfig, StreamView, Streamer, reserve_quads_for,
+};
+use crate::workers::WorkerPool;
+use crate::world::World;
+use crate::worldgen::{self, Generator};
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run(opts: WorldOpts) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     // Render continuously, like a game, instead of waiting for OS events.
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::default();
+    let mut app = App {
+        opts,
+        state: None,
+        error: None,
+    };
     event_loop.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }
 
-#[derive(Default)]
 struct App {
+    opts: WorldOpts,
     state: Option<State>,
     error: Option<anyhow::Error>,
+}
+
+/// `1234567` → `"1,234,567"`, for the title bar.
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Counts frames and reports the average FPS and frame time twice a second.
@@ -59,6 +82,8 @@ struct State {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    world: World,
+    streamer: Streamer,
     camera: Camera,
     controller: FlyController,
     input: Input,
@@ -67,10 +92,15 @@ struct State {
     stats: FrameStats,
     /// Stats of the most recent frame, shown in the title.
     last_info: FrameInfo,
+    /// Set until everything around the spawn has streamed in (logged once).
+    startup: Option<Instant>,
+    /// Where the fog ends now. Trails `fog_range(R)` after the render
+    /// distance is raised, until the new ring is meshed.
+    fog_end: f32,
 }
 
 impl State {
-    async fn new(event_loop: &ActiveEventLoop) -> anyhow::Result<Self> {
+    async fn new(event_loop: &ActiveEventLoop, opts: WorldOpts) -> anyhow::Result<Self> {
         let window = Arc::new(
             event_loop.create_window(
                 Window::default_attributes()
@@ -126,22 +156,20 @@ impl State {
             config.width,
             config.height,
         );
-        let t = Instant::now();
-        let world = worldgen::big_world();
-        let gen_time = t.elapsed();
-        let (meshes, stats) = build_meshes(&world);
-        let t = Instant::now();
-        for mesh in &meshes {
-            renderer.upsert_chunk(&device, &queue, mesh);
-        }
+        // No blocking world build: the first frames show sky while the
+        // columns around the camera stream in, nearest first.
+        let generator = Arc::new(Generator::new(opts.seed));
+        let spawn = worldgen::spawn_pose(&generator);
+        let workers = WorkerPool::default_workers();
+        let streamer = Streamer::new(StreamConfig::new(opts.radius, workers), generator, workers);
+        let radius = streamer.config().radius;
+        let fog = fog_range(radius);
+        renderer.set_atmosphere(fog);
+        renderer.reserve_quads(&device, &queue, reserve_quads_for(radius));
         log::info!(
-            "world: {} chunks generated in {:.0} ms; {} meshed ({} quads) in {:.0} ms; uploaded in {:.0} ms",
-            world.len(),
-            gen_time.as_secs_f64() * 1e3,
-            stats.meshed_chunks,
-            stats.quads,
-            stats.wall.as_secs_f64() * 1e3,
-            t.elapsed().as_secs_f64() * 1e3,
+            "seed {:#x}, render distance {radius} chunks, {workers} workers, spawn at {:.1?}",
+            opts.seed,
+            spawn.pos
         );
 
         Ok(Self {
@@ -152,7 +180,9 @@ impl State {
             device,
             queue,
             renderer,
-            camera: Camera::from_pose(worldgen::spawn_pose()),
+            world: World::new(),
+            streamer,
+            camera: Camera::from_pose(spawn),
             controller: FlyController::default(),
             input: Input::default(),
             mouse_grabbed: false,
@@ -162,6 +192,8 @@ impl State {
                 since: Instant::now(),
             },
             last_info: FrameInfo::default(),
+            startup: Some(Instant::now()),
+            fog_end: fog.1,
         })
     }
 
@@ -193,6 +225,20 @@ impl State {
         self.mouse_grabbed = grab;
     }
 
+    /// `-`/`=` change the render distance by 2 chunks. The fog follows in
+    /// `update` (see [`follow_fog_end`]).
+    fn change_radius(&mut self, delta: i32) {
+        let r = self.streamer.config().radius as i32 + delta;
+        let r = r.clamp(MIN_RADIUS as i32, MAX_RADIUS as i32) as u32;
+        if r == self.streamer.config().radius {
+            return;
+        }
+        self.streamer.set_radius(r);
+        self.renderer
+            .reserve_quads(&self.device, &self.queue, reserve_quads_for(r));
+        log::info!("render distance {r} chunks ({} blocks)", r * 32);
+    }
+
     fn update(&mut self) {
         let now = Instant::now();
         // Clamp so a long stall (window drag, breakpoint) doesn't teleport us.
@@ -200,12 +246,53 @@ impl State {
         self.last_frame = now;
         self.controller.update(&mut self.camera, &self.input, dt);
 
+        let view = StreamView::new(&self.camera, self.renderer.aspect());
+        let mut sink = RendererSink {
+            renderer: &mut self.renderer,
+            device: &self.device,
+            queue: &self.queue,
+        };
+        self.streamer.tick(&mut self.world, &view, &mut sink);
+        let target = fog_range(self.streamer.config().radius).1;
+        if self.fog_end != target {
+            let hole = (target > self.fog_end)
+                .then(|| self.streamer.nearest_hole_all_around(&view))
+                .flatten();
+            let end = follow_fog_end(self.fog_end, target, hole);
+            if end != self.fog_end {
+                self.fog_end = end;
+                self.renderer.set_atmosphere(fog_ending_at(end));
+            }
+        }
+        if let Some(t) = self.startup
+            && self.streamer.is_settled()
+        {
+            let st = self.streamer.stats();
+            log::info!(
+                "initial area streamed in {:.0} ms: {} columns, {} meshes",
+                t.elapsed().as_secs_f64() * 1e3,
+                st.loaded_columns,
+                st.chunks_meshed
+            );
+            self.startup = None;
+        }
+
         if let Some((fps, ms)) = self.stats.tick() {
             let p = self.camera.pos;
+            let st = self.streamer.stats();
+            // Refused meshes are missing terrain; only shown when they happen.
+            let rejected = if st.rejected > 0 {
+                format!(" | {} meshes refused", st.rejected)
+            } else {
+                String::new()
+            };
             self.window.set_title(&format!(
-                "voxen | {fps:.0} fps ({ms:.2} ms) | chunks {}/{} | {:.1} {:.1} {:.1}",
-                self.last_info.visible_chunks,
-                self.renderer.chunk_store().len(),
+                "voxen | {fps:.0} fps ({ms:.2} ms) | rd {} | chunks {} drawn / {} loaded | jobs {} running, {} pending{rejected} | {:.1} {:.1} {:.1}",
+                self.streamer.config().radius,
+                thousands(self.last_info.visible_chunks as usize),
+                thousands(st.loaded_chunks),
+                st.in_flight,
+                thousands(st.pending),
                 p.x,
                 p.y,
                 p.z
@@ -254,6 +341,11 @@ impl State {
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         self.queue.present(frame);
+        // Non-blocking: runs completion callbacks, which return the upload
+        // belt's staging chunks for reuse.
+        if let Err(e) = self.device.poll(wgpu::PollType::Poll) {
+            log::warn!("device poll failed: {e}");
+        }
     }
 }
 
@@ -262,7 +354,7 @@ impl ApplicationHandler for App {
         if self.state.is_some() {
             return;
         }
-        match pollster::block_on(State::new(event_loop)) {
+        match pollster::block_on(State::new(event_loop, self.opts)) {
             Ok(state) => {
                 state.window.request_redraw();
                 self.state = Some(state);
@@ -304,8 +396,13 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
-                if code == KeyCode::Escape && key_state == ElementState::Pressed && !repeat {
-                    state.set_mouse_grab(false);
+                if key_state == ElementState::Pressed && !repeat {
+                    match code {
+                        KeyCode::Escape => state.set_mouse_grab(false),
+                        KeyCode::Minus | KeyCode::NumpadSubtract => state.change_radius(-2),
+                        KeyCode::Equal | KeyCode::NumpadAdd => state.change_radius(2),
+                        _ => {}
+                    }
                 }
                 state.input.key(code, key_state);
             }
@@ -327,5 +424,16 @@ impl ApplicationHandler for App {
         {
             state.controller.look(&mut state.camera, dx, dy);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn thousands_separators() {
+        assert_eq!(super::thousands(0), "0");
+        assert_eq!(super::thousands(999), "999");
+        assert_eq!(super::thousands(1000), "1,000");
+        assert_eq!(super::thousands(1234567), "1,234,567");
     }
 }

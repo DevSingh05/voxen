@@ -6,23 +6,32 @@
 //! A draw passes the slot as `first_instance`, so the vertex shader reads it
 //! from `instance_index`. One bind group and one shared index buffer serve
 //! every chunk, which maps 1:1 onto multi-draw-indirect later (Phase 6).
+//!
+//! Streaming (Phase 3) applies dozens of meshes per frame, so quad uploads
+//! go through a reused [`StagingBelt`] into one upload encoder per frame,
+//! slot writes go to a CPU mirror flushed as one `write_buffer`, and the pool
+//! is pre-sized from the render distance ([`ChunkStore::reserve_quads`]) so
+//! the doubling-plus-copy growth stays out of flight. [`ChunkStore::flush`]
+//! submits both before the frame is drawn.
 
 use std::ops::Range;
 
 use glam::{IVec3, Vec3};
 use rustc_hash::FxHashMap;
-use wgpu::util::DeviceExt;
+use wgpu::util::{DeviceExt, StagingBelt};
 
 use crate::alloc::RangeAllocator;
 use crate::chunk::{CHUNK_SIZE, ChunkPos};
 use crate::frustum::{Frustum, visible_face_mask};
-use crate::mesh::{ChunkMesh, MAX_QUADS_PER_CHUNK, QUAD_INDEX_PATTERN, Quad};
+use crate::mesh::{ChunkMesh, MAX_QUADS_PER_CHUNK, QUAD_INDEX_PATTERN, Quad, TRANSLUCENT};
 
 const QUAD_BYTES: u64 = size_of::<Quad>() as u64;
 const SLOT_BYTES: u64 = 16;
 /// 16 MiB of quads to start with; grows by doubling.
 const INITIAL_QUADS: u32 = 1 << 20;
 const INITIAL_SLOTS: u32 = 4096;
+/// Staging chunk size: one frame's upload budget fits in one chunk.
+const BELT_CHUNK: u64 = 4 << 20;
 
 /// One draw: an index range within the shared quad index buffer, drawn with
 /// `first_instance = slot`.
@@ -32,11 +41,49 @@ pub struct Draw {
     pub slot: u32,
 }
 
+/// A draw plus its chunk's sort key: squared distance from the eye to the
+/// chunk centre. The renderer draws opaque chunks front to back (early-z,
+/// and a fixed order: draw order otherwise follows mesh arrival from the
+/// workers, which decides depth ties at shared edges) and water back to
+/// front, ties broken by position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SortedDraw {
+    pub key: f32,
+    pub pos: ChunkPos,
+    pub draw: Draw,
+}
+
 struct Resident {
     pos: ChunkPos,
     slot: u32,
     quads: Range<u32>,
-    face_ranges: [u32; 7],
+    face_ranges: [u32; 8],
+}
+
+/// The smallest index range covering every slot written since the last
+/// flush. Slots written in one frame are usually close together (freed slots
+/// are reused LIFO), so one span is close to the minimal upload.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct DirtySpan(Option<Range<u32>>);
+
+impl DirtySpan {
+    pub fn add(&mut self, i: u32) {
+        self.add_range(i..i + 1);
+    }
+
+    pub fn add_range(&mut self, r: Range<u32>) {
+        if r.is_empty() {
+            return;
+        }
+        self.0 = Some(match self.0.take() {
+            Some(d) => d.start.min(r.start)..d.end.max(r.end),
+            None => r,
+        });
+    }
+
+    pub fn take(&mut self) -> Option<Range<u32>> {
+        self.0.take()
+    }
 }
 
 pub struct ChunkStore {
@@ -46,6 +93,9 @@ pub struct ChunkStore {
     quad_alloc: RangeAllocator,
     slot_buf: wgpu::Buffer,
     slot_capacity: u32,
+    /// CPU copy of the slot table; written by `upsert`, uploaded by `flush`.
+    slots: Vec<[i32; 4]>,
+    dirty_slots: DirtySpan,
     free_slots: Vec<u32>,
     next_slot: u32,
     index_buf: wgpu::Buffer,
@@ -55,6 +105,12 @@ pub struct ChunkStore {
     by_pos: FxHashMap<ChunkPos, usize>,
     epochs: MeshEpochs,
     quad_count: u64,
+    /// Reused mapped staging memory for quad uploads (a `queue.write_buffer`
+    /// per mesh allocates a staging buffer each time; measured as submit
+    /// spikes while streaming).
+    belt: StagingBelt,
+    /// Copies from the belt recorded since the last flush.
+    uploads: Option<wgpu::CommandEncoder>,
     /// Largest buffer we may bind as storage on this device.
     max_binding: u64,
 }
@@ -92,6 +148,8 @@ impl ChunkStore {
             quad_alloc: RangeAllocator::new(quad_cap),
             slot_buf,
             slot_capacity: INITIAL_SLOTS,
+            slots: vec![[0; 4]; INITIAL_SLOTS as usize],
+            dirty_slots: DirtySpan::default(),
             free_slots: Vec::new(),
             next_slot: 0,
             index_buf,
@@ -100,6 +158,8 @@ impl ChunkStore {
             by_pos: FxHashMap::default(),
             epochs: MeshEpochs::default(),
             quad_count: 0,
+            belt: StagingBelt::new(device.clone(), BELT_CHUNK),
+            uploads: None,
             max_binding,
         }
     }
@@ -148,25 +208,31 @@ impl ChunkStore {
                 }
             }
         };
-        // Reusing a just-freed range is safe: writes land at the next submit,
-        // after every earlier submission that might still read the old data.
-        queue.write_buffer(
-            &self.quad_buf,
-            range.start as u64 * QUAD_BYTES,
-            bytemuck::cast_slice(&mesh.quads),
-        );
+        // Reusing a just-freed range is safe: the copy is submitted with the
+        // next flush, after every earlier submission that might still read
+        // the old data, and copies within a frame apply in order.
+        let bytes: &[u8] = bytemuck::cast_slice(&mesh.quads);
+        let encoder = self.uploads.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("chunk uploads"),
+            })
+        });
+        self.belt
+            .write_buffer(
+                encoder,
+                &self.quad_buf,
+                range.start as u64 * QUAD_BYTES,
+                wgpu::BufferSize::new(bytes.len() as u64).expect("non-empty mesh"),
+            )
+            .copy_from_slice(bytes);
 
         let slot = match existing {
             Some(i) => self.resident[i].slot,
-            None => self.alloc_slot(device, queue),
+            None => self.alloc_slot(device),
         };
         let o = mesh.pos.origin();
-        let slot_data = [o.x, o.y, o.z, range.start as i32];
-        queue.write_buffer(
-            &self.slot_buf,
-            slot as u64 * SLOT_BYTES,
-            bytemuck::cast_slice(&slot_data),
-        );
+        self.slots[slot as usize] = [o.x, o.y, o.z, range.start as i32];
+        self.dirty_slots.add(slot);
 
         let entry = Resident {
             pos: mesh.pos,
@@ -203,6 +269,40 @@ impl ChunkStore {
     pub fn remove(&mut self, pos: ChunkPos) -> bool {
         self.epochs.forget(pos);
         self.remove_resident(pos)
+    }
+
+    /// Submits this frame's quad uploads and the slot-table entries written
+    /// since the last flush (one `write_buffer`). Called once per frame
+    /// before drawing.
+    pub fn flush(&mut self, queue: &wgpu::Queue) {
+        self.submit_uploads(queue);
+        if let Some(r) = self.dirty_slots.take() {
+            queue.write_buffer(
+                &self.slot_buf,
+                r.start as u64 * SLOT_BYTES,
+                bytemuck::cast_slice(&self.slots[r.start as usize..r.end as usize]),
+            );
+        }
+    }
+
+    /// Submits the recorded belt copies. The belt's chunks are re-mapped for
+    /// reuse once the GPU is done with them (on a later device poll).
+    fn submit_uploads(&mut self, queue: &wgpu::Queue) {
+        if let Some(encoder) = self.uploads.take() {
+            self.belt.finish_and_recall_on_submit(&encoder);
+            queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// Grows the quad pool once, if needed, so `quads` fit without growing
+    /// mid-stream. Called when the render distance is set.
+    pub fn reserve_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: u64) {
+        let cap = self.quad_alloc.capacity() as u64;
+        let max_quads = self.max_binding / QUAD_BYTES;
+        let want = quads.min(max_quads);
+        if want > cap {
+            self.resize_quads(device, queue, want);
+        }
     }
 
     fn remove_resident(&mut self, pos: ChunkPos) -> bool {
@@ -246,24 +346,46 @@ impl ChunkStore {
     /// directions that can face the camera are drawn, and adjacent visible
     /// face ranges merge into one draw. `frustum` and `cam_frac` are relative
     /// to `cam_block`, matching the shader's camera-relative positions.
+    ///
+    /// Chunks with water also add one translucent draw. Water is drawn
+    /// without back-face culling, so it gets no face-direction mask. Both
+    /// lists are unsorted; the renderer sorts them.
     pub fn collect_draws(
         &self,
         frustum: &Frustum,
         cam_block: IVec3,
         cam_frac: Vec3,
-        out: &mut Vec<Draw>,
+        out: &mut Vec<SortedDraw>,
+        translucent: &mut Vec<SortedDraw>,
     ) {
         let size = Vec3::splat(CHUNK_SIZE as f32);
         for r in &self.resident {
+            // Integer subtraction first: exact at any distance from the origin.
             let min = (r.pos.origin() - cam_block).as_vec3();
             let max = min + size;
             if !frustum.intersects_aabb(min, max) {
                 continue;
             }
+            let key = (min + size * 0.5 - cam_frac).length_squared();
+            let (ta, tb) = (r.face_ranges[TRANSLUCENT], r.face_ranges[TRANSLUCENT + 1]);
+            if ta < tb {
+                translucent.push(SortedDraw {
+                    key,
+                    pos: r.pos,
+                    draw: Draw {
+                        indices: ta * 6..tb * 6,
+                        slot: r.slot,
+                    },
+                });
+            }
             let mask = visible_face_mask(cam_frac, min, max);
-            let draw = |q: Range<u32>| Draw {
-                indices: q.start * 6..q.end * 6,
-                slot: r.slot,
+            let draw = |q: Range<u32>| SortedDraw {
+                key,
+                pos: r.pos,
+                draw: Draw {
+                    indices: q.start * 6..q.end * 6,
+                    slot: r.slot,
+                },
             };
             let mut run: Option<Range<u32>> = None;
             for f in 0..6 {
@@ -280,15 +402,17 @@ impl ChunkStore {
         }
     }
 
-    fn alloc_slot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> u32 {
+    fn alloc_slot(&mut self, device: &wgpu::Device) -> u32 {
         if let Some(s) = self.free_slots.pop() {
             return s;
         }
         if self.next_slot == self.slot_capacity {
+            // The mirror holds every slot, so the new buffer is filled from it
+            // at the next flush; no GPU copy needed.
             let new_cap = self.slot_capacity * 2;
-            let new_buf = storage_buffer(device, "chunk slots", new_cap as u64 * SLOT_BYTES);
-            copy_into(device, queue, &self.slot_buf, &new_buf);
-            self.slot_buf = new_buf;
+            self.slot_buf = storage_buffer(device, "chunk slots", new_cap as u64 * SLOT_BYTES);
+            self.slots.resize(new_cap as usize, [0; 4]);
+            self.dirty_slots.add_range(0..self.next_slot);
             self.slot_capacity = new_cap;
             self.rebuild_bind_group(device);
         }
@@ -305,12 +429,29 @@ impl ChunkStore {
         if want <= old {
             return;
         }
-        let new_buf = storage_buffer(device, "chunk quads", want * QUAD_BYTES);
-        copy_into(device, queue, &self.quad_buf, &new_buf);
+        self.resize_quads(device, queue, want);
+        // A grow costs a full-pool GPU copy; while streaming that's a frame
+        // spike, meaning `reserve_quads` under-estimated.
+        log::warn!(
+            "chunk quad pool grew to {} MiB mid-stream (raise QUADS_PER_COLUMN_EST?)",
+            (want * QUAD_BYTES) >> 20
+        );
+    }
+
+    fn resize_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: u64) {
+        // Pending copies target the old buffer: land them before copying it.
+        self.submit_uploads(queue);
+        let new_buf = storage_buffer(device, "chunk quads", quads * QUAD_BYTES);
+        if self.quad_alloc.used() > 0 {
+            copy_into(device, queue, &self.quad_buf, &new_buf);
+        }
         self.quad_buf = new_buf;
-        self.quad_alloc.grow(want as u32);
+        self.quad_alloc.grow(quads as u32);
         self.rebuild_bind_group(device);
-        log::info!("chunk quad pool grew to {} MiB", (want * QUAD_BYTES) >> 20);
+        log::info!(
+            "chunk quad pool sized to {} MiB",
+            (quads * QUAD_BYTES) >> 20
+        );
     }
 
     fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
@@ -471,6 +612,20 @@ mod tests {
         assert!(!apply(&mut e, &old));
         e.forget(pos);
         assert!(apply(&mut e, &old), "after unload, any mesh is accepted");
+    }
+
+    #[test]
+    fn dirty_span_merges() {
+        let mut d = DirtySpan::default();
+        assert_eq!(d.take(), None);
+        d.add(7);
+        d.add(3);
+        d.add_range(10..12);
+        d.add_range(5..5); // empty: ignored
+        assert_eq!(d.take(), Some(3..12));
+        assert_eq!(d.take(), None, "take resets");
+        d.add(0);
+        assert_eq!(d.take(), Some(0..1));
     }
 
     #[test]
