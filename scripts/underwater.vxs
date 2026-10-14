@@ -1,0 +1,6 @@
+# Eye below the sea surface: blue fog, tint, the seabed fades out.
+tp -159.5 60 160.5 0 10
+mode fly
+shot shots/underwater.png
+look 0 -30
+shot shots/underwater_down.png

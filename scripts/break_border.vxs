@@ -1,0 +1,14 @@
+# Break a voxel at a chunk corner (local x 31, z 0): the hole must show the
+# neighbouring chunks' faces in the same frame, with no see-through crack.
+spawn
+fill 24 67 -6 38 80 6 Air
+fill 24 60 -6 38 66 6 Stone
+fill 24 66 -6 38 66 6 Grass
+tp 28.5 67 0.5 0 -30
+expect target 31 66 0
+break
+expect block 31 66 0 Air
+# One deeper through the scripted edit path (same synchronous remesh).
+set 31 65 0 Air
+tp 29.3 67 0.5 0 -55
+shot shots/break_border.png

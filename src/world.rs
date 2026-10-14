@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use glam::{IVec3, UVec3};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::block::{Block, Face};
-use crate::chunk::{CHUNK_SIZE, Chunk, ChunkPos, local_index, split};
+use crate::chunk::{CHUNK_SIZE, Chunk, ChunkPos, ColumnPos, local_index, split};
 use crate::mesh::{MeshInput, PADDED, padded_index};
 
 /// Everything below this chunk Y is solid, immutable stone: no chunk is ever
@@ -172,6 +172,11 @@ pub struct World {
     /// between (neighbour edits, regeneration, unload and reload). A `u64`
     /// never wraps in practice, so plain `<` is a correct comparison.
     epoch: u64,
+    /// Columns changed by [`World::set_block`] since their chunks were
+    /// loaded. Recorded here, not by each caller, so every write path
+    /// (player edits, scripts, later water/light/save loading) survives
+    /// unloading; the streamer drains it with [`World::take_column_edited`].
+    edited_columns: FxHashSet<ColumnPos>,
 }
 
 impl World {
@@ -255,6 +260,41 @@ impl World {
             .map_or_else(|| missing_block(c), |chunk| chunk.get(l))
     }
 
+    /// Like [`World::get_block`], but `None` inside the world's height where
+    /// no chunk is loaded: gameplay must not treat unloaded terrain as air
+    /// (the player would fall through it). Below the floor reads `Stone`, at
+    /// or above the top `Air`, as everywhere else.
+    pub fn block_if_loaded(&self, p: IVec3) -> Option<Block> {
+        let (c, l) = split(p);
+        match self.chunks.get(&c) {
+            Some(chunk) => Some(chunk.get(l)),
+            None if below_floor(c) || above_top(c) => Some(missing_block(c)),
+            None => None,
+        }
+    }
+
+    /// The highest solid block at (x, z), or `Some(-1)` (the floor) if the
+    /// column has none; `None` if any chunk of the column isn't loaded.
+    /// Uniform chunks are skipped without reading voxels.
+    pub fn highest_solid(&self, x: i32, z: i32) -> Option<i32> {
+        for cy in (WORLD_FLOOR_CHUNK_Y..WORLD_TOP_CHUNK_Y).rev() {
+            let pos = ChunkPos::of_block(IVec3::new(x, cy * CHUNK_SIZE, z));
+            let chunk = self.chunks.get(&pos)?;
+            match chunk.uniform_block() {
+                Some(b) if !b.is_solid() => continue,
+                Some(_) => return Some(cy * CHUNK_SIZE + CHUNK_SIZE - 1),
+                None => {}
+            }
+            let l = crate::chunk::local_of(IVec3::new(x, 0, z));
+            for ly in (0..CHUNK_SIZE as u32).rev() {
+                if chunk.get(UVec3::new(l.x, ly, l.z)).is_solid() {
+                    return Some(cy * CHUNK_SIZE + ly as i32);
+                }
+            }
+        }
+        Some(WORLD_FLOOR_CHUNK_Y * CHUNK_SIZE - 1)
+    }
+
     /// Sets a block in a loaded chunk and returns every chunk whose mesh
     /// input contains this voxel: the owner plus one neighbour per axis where
     /// the local coordinate is 0 or 31, and their combinations (minus any
@@ -273,6 +313,7 @@ impl World {
         let (c, l) = split(p);
         Arc::make_mut(self.chunks.get_mut(&c)?).set(l, b);
         self.epoch += 1;
+        self.edited_columns.insert(ColumnPos::of_chunk(c));
 
         let side = |v: u32| -> i32 {
             match v {
@@ -300,6 +341,12 @@ impl World {
             out.len += 1;
         }
         Some(out)
+    }
+
+    /// Whether `col` was edited since it loaded, clearing the record (the
+    /// streamer calls this as it unloads the column).
+    pub fn take_column_edited(&mut self, col: ColumnPos) -> bool {
+        self.edited_columns.remove(&col)
     }
 
     /// Like [`World::set_block`], but first loads an all-air chunk if needed.
@@ -582,6 +629,41 @@ mod tests {
     }
 
     #[test]
+    fn block_if_loaded_distinguishes_unloaded() {
+        let mut w = World::new();
+        let p = IVec3::new(-5, 40, 70);
+        assert_eq!(w.block_if_loaded(p), None, "not loaded");
+        assert_eq!(w.get_block(p), Block::Air, "get_block still says air");
+        assert_eq!(
+            w.block_if_loaded(IVec3::new(-5, -1, 70)),
+            Some(Block::Stone)
+        );
+        assert_eq!(w.block_if_loaded(IVec3::new(-5, 256, 70)), Some(Block::Air));
+        w.set_block_or_load(p, Block::Sand);
+        assert_eq!(w.block_if_loaded(p), Some(Block::Sand));
+        assert_eq!(w.block_if_loaded(p + IVec3::Y), Some(Block::Air));
+    }
+
+    #[test]
+    fn highest_solid_scans_the_column() {
+        let mut w = World::new();
+        assert_eq!(w.highest_solid(3, -4), None);
+        let col = crate::chunk::ColumnPos::of_block(3, -4);
+        for cy in 0..WORLD_TOP_CHUNK_Y {
+            let b = if cy == 0 { Block::Stone } else { Block::Air };
+            w.insert_chunk(col.chunk(cy), Chunk::uniform(b));
+        }
+        assert_eq!(w.highest_solid(3, -4), Some(31), "uniform stone chunk");
+        w.set_block(IVec3::new(3, 100, -4), Block::Water);
+        assert_eq!(w.highest_solid(3, -4), Some(31), "water isn't solid");
+        w.set_block(IVec3::new(3, 70, -4), Block::Leaves);
+        assert_eq!(w.highest_solid(3, -4), Some(70));
+        assert_eq!(w.highest_solid(4, -4), Some(31), "per block column");
+        w.remove_chunk(col.chunk(5));
+        assert_eq!(w.highest_solid(3, -4), None, "a missing chunk");
+    }
+
+    #[test]
     fn world_top_is_air_and_read_only() {
         let mut w = World::new();
         let top = IVec3::new(3, WORLD_TOP_CHUNK_Y * 32, 3);
@@ -660,5 +742,18 @@ mod tests {
         // Exposing one side makes it meshable.
         w.remove_chunk(ChunkPos::new(1, 0, 0));
         assert!(w.mesh_input(ChunkPos::new(0, 0, 0)).is_some());
+    }
+
+    #[test]
+    fn set_block_records_the_edited_column() {
+        let mut w = World::new();
+        let p = IVec3::new(40, 5, -3);
+        let col = ColumnPos::of_block(p.x, p.z);
+        // A refused edit (unloaded chunk) records nothing.
+        assert!(w.set_block(p, Block::Stone).is_none());
+        assert!(!w.take_column_edited(col));
+        w.set_block_or_load(p, Block::Stone);
+        assert!(w.take_column_edited(col));
+        assert!(!w.take_column_edited(col), "taking clears it");
     }
 }

@@ -1,0 +1,11 @@
+# A target right beside the head: edges cross the near plane and must be
+# clipped there, not projected through the eye into screen-wide streaks.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+set 1 68 0 Stone
+tp 0.5 67 0.5 40 -10
+expect target 1 68 0
+shot shots/outline_near.png
+look 75 -30
+shot shots/outline_near2.png

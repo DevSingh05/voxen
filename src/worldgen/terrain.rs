@@ -37,6 +37,21 @@ pub enum Biome {
     SnowyPeaks,
 }
 
+impl Biome {
+    /// Display name (F3).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Biome::Ocean => "Ocean",
+            Biome::Beach => "Beach",
+            Biome::Plains => "Plains",
+            Biome::Forest => "Forest",
+            Biome::Desert => "Desert",
+            Biome::Mountains => "Mountains",
+            Biome::SnowyPeaks => "Snowy Peaks",
+        }
+    }
+}
+
 /// Low-frequency fields at one point, each about [-1, 1].
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Climate {

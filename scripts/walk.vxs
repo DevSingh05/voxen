@@ -1,0 +1,9 @@
+# Walking 100 ticks (5 s) on flat ground covers 21.33 blocks: 4.317 b/s
+# (0.2159 b/tick) at steady state, minus the acceleration from rest.
+fill 0 149 -1 40 149 1 Stone
+tp 0.5 150 0.5 0 0
+tick 3
+expect ground true
+hold forward 100
+expect feet 21.83 150 0.5 0.01
+expect ground true

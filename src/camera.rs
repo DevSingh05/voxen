@@ -1,7 +1,4 @@
 use glam::{DVec3, IVec3, Mat4, Vec3};
-use winit::keyboard::KeyCode;
-
-use crate::input::Input;
 
 const MAX_PITCH: f32 = 89.0_f32.to_radians();
 
@@ -49,6 +46,7 @@ impl Camera {
     }
 
     /// Forward direction flattened onto the ground plane.
+    #[cfg(test)]
     fn horizontal_forward(&self) -> Vec3 {
         let (sy, cy) = self.yaw.sin_cos();
         Vec3::new(cy, 0.0, sy)
@@ -87,57 +85,6 @@ impl Camera {
     pub fn rotate(&mut self, dx: f32, dy: f32) {
         self.yaw = (self.yaw + dx).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch - dy).clamp(-MAX_PITCH, MAX_PITCH);
-    }
-}
-
-/// Free-fly controls: WASD to move, Space/Shift for up/down, Ctrl to sprint
-/// (×3), Tab for turbo (×10, fast streaming fly-throughs).
-pub struct FlyController {
-    pub speed: f32,
-    pub sensitivity: f32,
-}
-
-impl Default for FlyController {
-    fn default() -> Self {
-        Self {
-            // The test world is 512 blocks wide; 20 b/s (60 sprinting)
-            // crosses it in under 10 seconds.
-            speed: 20.0,
-            sensitivity: 0.002,
-        }
-    }
-}
-
-impl FlyController {
-    pub fn update(&self, cam: &mut Camera, input: &Input, dt: f32) {
-        let fwd = cam.horizontal_forward();
-        let right = fwd.cross(Vec3::Y);
-        let axis = |pos: KeyCode, neg: KeyCode| {
-            input.held(pos) as i32 as f32 - input.held(neg) as i32 as f32
-        };
-
-        let dir = fwd * axis(KeyCode::KeyW, KeyCode::KeyS)
-            + right * axis(KeyCode::KeyD, KeyCode::KeyA)
-            + Vec3::Y * axis(KeyCode::Space, KeyCode::ShiftLeft);
-        let mut mult = 1.0;
-        if input.held(KeyCode::ControlLeft) {
-            mult *= 3.0;
-        }
-        if input.held(KeyCode::Tab) {
-            mult *= 10.0;
-        }
-        Self::step(cam, dir, self.speed * mult, dt);
-    }
-
-    /// Moves the camera `speed * dt` along `dir`. The step is computed in f32
-    /// (it is small) and added in f64, so it is applied exactly at any distance
-    /// from the origin.
-    pub fn step(cam: &mut Camera, dir: Vec3, speed: f32, dt: f32) {
-        cam.pos += (dir.normalize_or_zero() * speed * dt).as_dvec3();
-    }
-
-    pub fn look(&self, cam: &mut Camera, dx: f64, dy: f64) {
-        cam.rotate(dx as f32 * self.sensitivity, dy as f32 * self.sensitivity);
     }
 }
 
@@ -189,15 +136,6 @@ mod tests {
     }
 
     #[test]
-    fn small_steps_accumulate_exactly_far_from_origin() {
-        let mut cam = Camera::new(DVec3::new(1_000_000.3, 80.0, 0.0), 0.0, 0.0);
-        for _ in 0..10_000 {
-            FlyController::step(&mut cam, Vec3::X, 1.0, 0.001);
-        }
-        assert!((cam.pos.x - 1_000_010.3).abs() < 1e-6, "{}", cam.pos.x);
-    }
-
-    #[test]
     fn eye_split_carries_negative_coordinates() {
         for (x, block, frac) in [
             (-1_000_000.25, -1_000_001, 0.75),
@@ -227,30 +165,6 @@ mod tests {
         let chunk_origin = IVec3::new(1_000_032, 64, -1_000_000);
         let min = (chunk_origin - block).as_vec3();
         assert_eq!(min, Vec3::new(32.0, -6.0, 0.0));
-    }
-
-    /// The same keys move the camera by the same relative amount at the origin
-    /// and at 1e6, and the rendered view (fraction + matrix) is identical.
-    #[test]
-    fn controller_motion_is_translation_invariant() {
-        let far = DVec3::new(1_000_000.0, 0.0, -1_000_000.0);
-        let mut a = Camera::new(DVec3::new(0.25, 70.5, 0.75), 0.4, -0.2);
-        let mut b = Camera::new(a.pos + far, 0.4, -0.2);
-        let mut input = Input::default();
-        input.key(KeyCode::KeyW, winit::event::ElementState::Pressed);
-        input.key(KeyCode::KeyD, winit::event::ElementState::Pressed);
-        let c = FlyController::default();
-        for _ in 0..600 {
-            c.update(&mut a, &input, 1.0 / 60.0);
-            c.update(&mut b, &input, 1.0 / 60.0);
-        }
-        let d = (b.pos - far) - a.pos;
-        assert!(d.length() < 1e-6, "{d}");
-        let (ma, ba, fa) = a.relative_view_proj(1.0);
-        let (mb, bb, fb) = b.relative_view_proj(1.0);
-        assert_eq!(bb - ba, far.as_ivec3());
-        assert!(fa.abs_diff_eq(fb, 1e-6));
-        assert!(ma.abs_diff_eq(mb, 1e-5));
     }
 
     #[test]

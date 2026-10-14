@@ -7,11 +7,16 @@ use crate::camera::CamPose;
 
 pub const USAGE: &str = "\
 usage:
-  voxen [--seed N] [--render-distance N]                       play
+  voxen [--seed N] [--render-distance N] [--ui-scale N] [--frame-latency 1|2]
+        [--autopilot] [--log-frame-times <csv>] [--log-seconds S] [--log-warmup S]   play
   voxen --screenshot <path> [--cam x,y,z,yaw_deg,pitch_deg] [--scene stream|big|phase1]
         [--seed N] [--render-distance N]
+  voxen --script <file> [--seed N] [--render-distance N] [--ui-scale N]   headless input script
   voxen --bench [--frames N] [--fly-seconds S] [--scene big|phase1] [--seed N] [--render-distance N]
   voxen --poses [--seed N]                                     print named --cam poses";
+
+/// Default `--log-seconds`: the length of the autopilot flight.
+pub const DEFAULT_LOG_SECONDS: f64 = crate::autopilot::SECONDS;
 
 /// Default horizontal render distance in chunks.
 pub const DEFAULT_RENDER_DISTANCE: u32 = 12;
@@ -48,10 +53,49 @@ impl Default for WorldOpts {
     }
 }
 
+/// Options of the windowed game.
+#[derive(Clone, PartialEq, Debug)]
+pub struct PlayOpts {
+    /// Fixed UI scale (1..=16) instead of the size-based one.
+    pub ui_scale: Option<u32>,
+    /// `desired_maximum_frame_latency` (1 or 2).
+    pub frame_latency: u32,
+    /// Fly the fixed measurement path, then exit.
+    pub autopilot: bool,
+    /// Record windowed frame times to this CSV.
+    pub log_frame_times: Option<String>,
+    /// How long to log (and fly, with `--autopilot`).
+    pub log_seconds: f64,
+    /// Seconds to wait after the spawn area has streamed in before the
+    /// autopilot and the log start (keeps window-open effects out of short
+    /// runs).
+    pub log_warmup: f64,
+}
+
+impl Default for PlayOpts {
+    fn default() -> Self {
+        Self {
+            ui_scale: None,
+            frame_latency: 2,
+            autopilot: false,
+            log_frame_times: None,
+            log_seconds: DEFAULT_LOG_SECONDS,
+            log_warmup: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Command {
     Play {
         world: WorldOpts,
+        play: PlayOpts,
+    },
+    /// Run an input script headlessly (`script.rs`).
+    Script {
+        path: String,
+        world: WorldOpts,
+        ui_scale: Option<u32>,
     },
     Screenshot {
         path: String,
@@ -72,6 +116,15 @@ pub enum Command {
 }
 
 /// Parses a `u64` in decimal or `0x` hex.
+/// Whether the windowed game may open. Agents run without a terminal on
+/// stdin and with agent variables set; windows they open pop up over the
+/// user's desktop. Two independent signals, so a harness that sets neither
+/// variable is still refused (fail closed). `allow` (`VOXEN_ALLOW_WINDOW=1`)
+/// is the human's override, e.g. when launching from an IDE.
+pub fn window_allowed(agent_env: bool, interactive: bool, allow: bool) -> bool {
+    allow || (interactive && !agent_env)
+}
+
 fn parse_seed(v: &str) -> anyhow::Result<u64> {
     let r = match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
         Some(hex) => u64::from_str_radix(&hex.replace('_', ""), 16),
@@ -91,6 +144,11 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
     let mut seed = None;
     let mut radius = None;
     let mut fly_seconds = None;
+    let mut script = None;
+    let mut play = PlayOpts::default();
+    let mut play_flags = Vec::new();
+    let mut log_seconds = None;
+    let mut log_warmup = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -123,6 +181,52 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
                 frames = Some(n);
             }
             "--seed" => seed = Some(parse_seed(&value("--seed")?)?),
+            "--script" => script = Some(value("--script")?),
+            "--ui-scale" => {
+                let v = value("--ui-scale")?;
+                let n: u32 = v.parse().with_context(|| format!("bad --ui-scale {v:?}"))?;
+                if !(1..=16).contains(&n) {
+                    bail!("--ui-scale must be in 1..=16, got {n}");
+                }
+                play.ui_scale = Some(n);
+            }
+            "--frame-latency" => {
+                let v = value("--frame-latency")?;
+                play.frame_latency = match v.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    _ => bail!("--frame-latency must be 1 or 2, got {v:?}"),
+                };
+                play_flags.push("--frame-latency");
+            }
+            "--autopilot" => {
+                play.autopilot = true;
+                play_flags.push("--autopilot");
+            }
+            "--log-frame-times" => {
+                play.log_frame_times = Some(value("--log-frame-times")?);
+                play_flags.push("--log-frame-times");
+            }
+            "--log-warmup" => {
+                let v = value("--log-warmup")?;
+                let s: f64 = v
+                    .parse()
+                    .with_context(|| format!("bad --log-warmup {v:?}"))?;
+                if !(s.is_finite() && s >= 0.0) {
+                    bail!("--log-warmup must be a non-negative number");
+                }
+                log_warmup = Some(s);
+            }
+            "--log-seconds" => {
+                let v = value("--log-seconds")?;
+                let s: f64 = v
+                    .parse()
+                    .with_context(|| format!("bad --log-seconds {v:?}"))?;
+                if !(s.is_finite() && s > 0.0) {
+                    bail!("--log-seconds must be a positive number");
+                }
+                log_seconds = Some(s);
+            }
             "--render-distance" => {
                 let v = value("--render-distance")?;
                 let n: u32 = v
@@ -158,9 +262,30 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
         seed: seed.unwrap_or(crate::worldgen::DEFAULT_SEED),
         radius: radius.unwrap_or(DEFAULT_RENDER_DISTANCE),
     };
-    let modes = screenshot.is_some() as u32 + bench as u32 + poses as u32;
+    let modes = screenshot.is_some() as u32 + bench as u32 + poses as u32 + script.is_some() as u32;
     if modes > 1 {
-        bail!("--screenshot, --bench and --poses are exclusive\n{USAGE}");
+        bail!("--screenshot, --script, --bench and --poses are exclusive\n{USAGE}");
+    }
+    let is_play = modes == 0;
+    if let Some(flag) = play_flags.first()
+        && !is_play
+    {
+        bail!("{flag} only applies to playing (no --screenshot/--script/--bench/--poses)\n{USAGE}");
+    }
+    if let Some(s) = log_seconds {
+        if !is_play || !(play.autopilot || play.log_frame_times.is_some()) {
+            bail!("--log-seconds needs --autopilot or --log-frame-times\n{USAGE}");
+        }
+        play.log_seconds = s;
+    }
+    if let Some(s) = log_warmup {
+        if !is_play || !(play.autopilot || play.log_frame_times.is_some()) {
+            bail!("--log-warmup needs --autopilot or --log-frame-times\n{USAGE}");
+        }
+        play.log_warmup = s;
+    }
+    if play.ui_scale.is_some() && !(is_play || script.is_some()) {
+        bail!("--ui-scale only applies to playing and --script\n{USAGE}");
     }
     if frames.is_some() && !bench || fly_seconds.is_some() && !bench {
         bail!("--frames and --fly-seconds only apply to --bench\n{USAGE}");
@@ -175,6 +300,16 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
     }
     if cam.is_some() {
         bail!("--cam only applies to --screenshot (the bench uses fixed cameras)\n{USAGE}");
+    }
+    if let Some(path) = script {
+        if scene.is_some() {
+            bail!("--scene doesn't apply to --script\n{USAGE}");
+        }
+        return Ok(Command::Script {
+            path,
+            world,
+            ui_scale: play.ui_scale,
+        });
     }
     if bench {
         let scene = scene.unwrap_or(Scene::Big);
@@ -197,7 +332,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
         }
         return Ok(Command::Poses { seed: world.seed });
     }
-    Ok(Command::Play { world })
+    Ok(Command::Play { world, play })
 }
 
 /// Parses `x,y,z,yaw_deg,pitch_deg`.
@@ -242,11 +377,24 @@ mod tests {
     }
 
     #[test]
+    fn window_guard_fails_closed() {
+        // A human in a terminal.
+        assert!(window_allowed(false, true, false));
+        // Agent shells: variables set, or no terminal, or both.
+        assert!(!window_allowed(true, true, false));
+        assert!(!window_allowed(false, false, false));
+        assert!(!window_allowed(true, false, false));
+        // The human's explicit override.
+        assert!(window_allowed(false, false, true));
+    }
+
+    #[test]
     fn play_by_default() {
         assert_eq!(
             p("").unwrap(),
             Command::Play {
-                world: WorldOpts::default()
+                world: WorldOpts::default(),
+                play: PlayOpts::default(),
             }
         );
         assert_eq!(
@@ -255,7 +403,48 @@ mod tests {
                 world: WorldOpts {
                     seed: 16,
                     radius: 24
-                }
+                },
+                play: PlayOpts::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn play_options() {
+        let Command::Play { play, .. } =
+            p("--autopilot --log-frame-times f.csv --log-seconds 4 --log-warmup 1.5 --frame-latency 1 --ui-scale 3")
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            play,
+            PlayOpts {
+                ui_scale: Some(3),
+                frame_latency: 1,
+                autopilot: true,
+                log_frame_times: Some("f.csv".into()),
+                log_seconds: 4.0,
+                log_warmup: 1.5,
+            }
+        );
+        let Command::Play { play, .. } = p("--log-frame-times x.csv").unwrap() else {
+            panic!()
+        };
+        assert_eq!(play.log_seconds, DEFAULT_LOG_SECONDS);
+    }
+
+    #[test]
+    fn script_forms() {
+        assert_eq!(
+            p("--script s.vxs --seed 7 --ui-scale 2").unwrap(),
+            Command::Script {
+                path: "s.vxs".into(),
+                world: WorldOpts {
+                    seed: 7,
+                    radius: DEFAULT_RENDER_DISTANCE
+                },
+                ui_scale: Some(2),
             }
         );
     }
@@ -406,6 +595,23 @@ mod tests {
             "--poses --render-distance 8",
             "--poses --cam 0,80,0,0,0",
             "--scene big",
+            "--script a.vxs --screenshot b.png",
+            "--script a.vxs --bench",
+            "--script a.vxs --autopilot",
+            "--script a.vxs --scene big",
+            "--script a.vxs --cam 0,80,0,0,0",
+            "--script",
+            "--screenshot a.png --autopilot",
+            "--bench --log-frame-times x.csv",
+            "--log-seconds 5",
+            "--autopilot --log-seconds 0",
+            "--autopilot --log-seconds nan",
+            "--log-warmup 1",
+            "--autopilot --log-warmup -1",
+            "--frame-latency 3",
+            "--ui-scale 0",
+            "--ui-scale 17",
+            "--screenshot a.png --ui-scale 2",
         ] {
             assert!(p(bad).is_err(), "{bad}");
         }

@@ -1,0 +1,10 @@
+# Grazing angle along a wall: the outline must not z-fight or show hidden
+# edges through the wall.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+fill 1 67 2 8 68 2 Stone
+tp 0.5 67 0.5 22 -10
+shot shots/outline_grazing.png
+look 12 -6
+shot shots/outline_grazing2.png

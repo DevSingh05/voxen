@@ -1,0 +1,17 @@
+# An edit survives its column being unloaded and reloaded (the
+# modified-column store): place, go R+4 columns away, come back.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+select 6
+tp 0.5 67 0.5 0 -45
+expect target 2 66 0
+place
+expect block 2 67 0 Log
+tp 600.5 150 0.5
+mode fly
+tick 5
+tp 0.5 67 0.5 0 -45
+tick 2
+expect block 2 67 0 Log
+expect block 2 68 0 Air

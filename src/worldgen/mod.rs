@@ -274,6 +274,19 @@ pub fn spawn_pose(g: &Generator) -> CamPose {
     )
 }
 
+/// Where the player starts: feet on top of the spawn column's surface
+/// (from the point sampler, so it is known before the column loads), and
+/// that surface height. The sim re-places the feet on the loaded column's
+/// highest solid block (a tree or an edit may stand there).
+pub fn spawn_feet(g: &Generator) -> (DVec3, i32) {
+    let p = spawn_column(g);
+    let h = sample_column(g, p.x, p.y).h;
+    (
+        DVec3::new(p.x as f64 + 0.5, (h + 1) as f64, p.y as f64 + 0.5),
+        h,
+    )
+}
+
 /// Columns per side of the static `big` region.
 pub const BIG_REGION_COLUMNS: i32 = 16;
 

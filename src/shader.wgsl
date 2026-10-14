@@ -17,7 +17,8 @@ struct Camera {
     // Linear RGB sky colours at the horizon and the zenith.
     sky_horizon: vec4<f32>,
     sky_zenith: vec4<f32>,
-    // x = fog start, y = fog end (blocks, horizontal), z = 1/(end - start).
+    // x = fog start, y = fog end (blocks), z = 1/(end - start),
+    // w = 1 underwater: spherical distance instead of horizontal.
     fog: vec4<f32>,
 };
 
@@ -110,8 +111,10 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
 // Cylindrical distance fog toward the sky colour along the same ray, so a
 // fully fogged block is exactly the sky behind it. Horizontal distance
 // matches how chunks are loaded (columns), see `atmosphere::fog_range`.
+// Underwater (`fog.w = 1`) the fog is spherical and short, toward the water
+// colour the renderer puts in both sky colours.
 fn apply_fog(c: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
-    let d = length(view.xz);
+    let d = select(length(view.xz), length(view), camera.fog.w > 0.5);
     let f = smoothstep(camera.fog.x, camera.fog.y, d);
     return mix(c, sky(normalize(view)), f);
 }

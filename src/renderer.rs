@@ -11,7 +11,7 @@
 
 use std::time::{Duration, Instant};
 
-use glam::Vec3;
+use glam::{IVec3, Vec3};
 
 use crate::atmosphere::{self, SKY_HORIZON_SRGB, SKY_ZENITH_SRGB};
 use crate::camera::Camera;
@@ -19,7 +19,7 @@ use crate::chunk::ChunkPos;
 use crate::chunk_store::{ChunkStore, SortedDraw};
 use crate::frustum::Frustum;
 use crate::mesh::ChunkMesh;
-use crate::stream::MeshSink;
+use crate::stream::{MeshSink, Upsert};
 use crate::texture;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -36,6 +36,40 @@ struct CameraUniform {
     sky_horizon: [f32; 4],
     sky_zenith: [f32; 4],
     fog: [f32; 4],
+}
+
+/// Selection outline uniform; must match `struct Outline` in outline.wgsl
+/// (a test parses the WGSL fields).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct OutlineUniform {
+    /// xyz = target block − cam_block (integers, exact far out), w = 1.
+    block: [i32; 4],
+    /// x = inflate, y = width (px), z = viewport width, w = height.
+    params: [f32; 4],
+}
+
+/// The outline box is this much larger than the block on every side.
+const OUTLINE_INFLATE: f32 = 0.002;
+
+/// Outline width in pixels: 2 at 720p and 1080p, 3 at 1800p.
+pub fn outline_width_px(height: u32) -> f32 {
+    ((height as f32 / 540.0).round()).max(2.0)
+}
+
+/// sRGB colour of underwater fog (and the sky seen from below water).
+pub const WATER_FOG_SRGB: [f64; 3] = [0.07, 0.20, 0.42];
+/// Underwater fog ends this far away (blocks, spherical).
+pub const WATER_FOG_END: f32 = 24.0;
+
+/// Per-frame additions to the world pass. The default draws nothing extra,
+/// so `--screenshot` output is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WorldOverlay {
+    /// The targeted block to outline.
+    pub outline: Option<IVec3>,
+    /// The eye is under water: short blue fog.
+    pub underwater: bool,
 }
 
 /// What one `render` call drew, for stats and benchmarks.
@@ -80,6 +114,11 @@ pub fn device_descriptor(
 /// so the same code renders on screen, in headless screenshots and benches.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
+    outline_pipeline: wgpu::RenderPipeline,
+    outline_buffer: wgpu::Buffer,
+    outline_bind_group: wgpu::BindGroup,
+    block_view: wgpu::TextureView,
+    block_sampler: wgpu::Sampler,
     sky_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
@@ -175,6 +214,79 @@ impl Renderer {
             ],
         });
 
+        // Selection outline: created up front (no first-use hitch).
+        let outline_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("outline"),
+            size: size_of::<OutlineUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let outline_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("outline"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let outline_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("outline"),
+            layout: &outline_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: outline_buffer.as_entire_binding(),
+            }],
+        });
+        let outline_shader = device.create_shader_module(wgpu::include_wgsl!("outline.wgsl"));
+        let outline_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("outline"),
+                bind_group_layouts: &[Some(&chunk_layout), Some(&outline_layout)],
+                immediate_size: 0,
+            });
+        let outline_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("outline"),
+            layout: Some(&outline_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &outline_shader,
+                entry_point: Some("vs_outline"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Reversed-Z: the edges are pulled toward the eye in the shader,
+            // so `GreaterEqual` passes them in front of their own faces.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &outline_shader,
+                entry_point: Some("fs_outline"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blocks"),
@@ -252,6 +364,11 @@ impl Renderer {
 
         Self {
             pipeline,
+            outline_pipeline,
+            outline_buffer,
+            outline_bind_group,
+            block_view: texture_view,
+            block_sampler: sampler,
             sky_pipeline,
             water_pipeline,
             camera_buffer,
@@ -297,7 +414,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mesh: &ChunkMesh,
-    ) -> bool {
+    ) -> Upsert {
         self.chunks.upsert(device, queue, mesh)
     }
 
@@ -310,14 +427,25 @@ impl Renderer {
         &self.chunks
     }
 
+    pub fn chunk_store_mut(&mut self) -> &mut ChunkStore {
+        &mut self.chunks
+    }
+
+    /// The block texture array and its sampler (hotbar icons sample them).
+    pub fn block_textures(&self) -> (&wgpu::TextureView, &wgpu::Sampler) {
+        (&self.block_view, &self.block_sampler)
+    }
+
     /// Culls chunks against `camera` and records the world pass into
-    /// `encoder`. `timestamps` optionally brackets the pass with GPU queries.
+    /// `encoder`, with the `overlay` (outline, underwater fog). `timestamps`
+    /// optionally brackets the pass with GPU queries.
     pub fn render(
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         camera: &Camera,
+        overlay: &WorldOverlay,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> FrameInfo {
         // This frame's quad uploads and slot-table entries.
@@ -353,23 +481,49 @@ impl Renderer {
             cull_time: cull_start.elapsed(),
         };
 
-        let (fog_start, fog_end) = self.fog;
-        let horizon = atmosphere::linear(SKY_HORIZON_SRGB);
+        // Underwater: both sky colours become the water colour and the fog
+        // is short and spherical (`fog.w = 1`), so the sky pass paints it too.
+        let (fog_start, fog_end, fog_mode) = if overlay.underwater {
+            (0.0, WATER_FOG_END, 1.0)
+        } else {
+            (self.fog.0, self.fog.1, 0.0)
+        };
+        let (horizon, zenith) = if overlay.underwater {
+            let w = atmosphere::linear(WATER_FOG_SRGB);
+            (w, w)
+        } else {
+            (
+                atmosphere::linear(SKY_HORIZON_SRGB),
+                atmosphere::linear(SKY_ZENITH_SRGB),
+            )
+        };
         let uniform = CameraUniform {
             view_proj: view_proj.to_cols_array(),
             inv_view_proj: view_proj.inverse().to_cols_array(),
             cam_block: cam_block.extend(0).to_array(),
             eye_frac: cam_frac.extend(0.0).to_array(),
             sky_horizon: horizon.extend(1.0).to_array(),
-            sky_zenith: atmosphere::linear(SKY_ZENITH_SRGB).extend(1.0).to_array(),
+            sky_zenith: zenith.extend(1.0).to_array(),
             fog: [
                 fog_start,
                 fog_end,
                 1.0 / (fog_end - fog_start).max(1e-3),
-                0.0,
+                fog_mode,
             ],
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        if let Some(block) = overlay.outline {
+            let o = OutlineUniform {
+                block: (block - cam_block).extend(1).to_array(),
+                params: [
+                    OUTLINE_INFLATE,
+                    outline_width_px(self.size.1),
+                    self.size.0 as f32,
+                    self.size.1 as f32,
+                ],
+            };
+            queue.write_buffer(&self.outline_buffer, 0, bytemuck::bytes_of(&o));
+        }
 
         // The sky covers every empty pixel; the clear colour is a fallback.
         let Vec3 { x: r, y: g, z: b } = horizon;
@@ -419,6 +573,11 @@ impl Renderer {
                 pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
             }
         }
+        if overlay.outline.is_some() {
+            pass.set_pipeline(&self.outline_pipeline);
+            pass.set_bind_group(1, &self.outline_bind_group, &[]);
+            pass.draw(0..72, 0..1);
+        }
         info
     }
 }
@@ -464,7 +623,7 @@ pub struct RendererSink<'a> {
 }
 
 impl MeshSink for RendererSink<'_> {
-    fn upsert(&mut self, mesh: &ChunkMesh) -> bool {
+    fn upsert(&mut self, mesh: &ChunkMesh) -> Upsert {
         self.renderer.upsert_chunk(self.device, self.queue, mesh)
     }
 
@@ -480,6 +639,38 @@ mod tests {
     /// The WGSL `struct Camera` must list the same fields, in the same order,
     /// as `CameraUniform`; std140-style alignment then matches because every
     /// field is 16-byte sized.
+    /// Field names of `struct {name} {` in WGSL source.
+    fn wgsl_fields(src: &str, name: &str) -> Vec<String> {
+        let start = src.find(&format!("struct {name} {{")).unwrap();
+        let body = &src[start..start + src[start..].find("};").unwrap()];
+        body.lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && l.contains(':'))
+            .map(|l| l.split(':').next().unwrap().trim().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn outline_uniform_matches_wgsl() {
+        assert_eq!(size_of::<OutlineUniform>(), 32);
+        let src = include_str!("outline.wgsl");
+        assert_eq!(wgsl_fields(src, "Outline"), ["block", "params"]);
+        // Its copy of the camera struct matches the main shader's.
+        assert_eq!(
+            wgsl_fields(src, "Camera"),
+            wgsl_fields(include_str!("shader.wgsl"), "Camera")
+        );
+    }
+
+    #[test]
+    fn outline_width() {
+        assert_eq!(outline_width_px(720), 2.0);
+        assert_eq!(outline_width_px(1080), 2.0);
+        assert_eq!(outline_width_px(1800), 3.0);
+        assert_eq!(outline_width_px(100), 2.0);
+    }
+
     #[test]
     fn camera_uniform_matches_wgsl() {
         assert_eq!(size_of::<CameraUniform>(), 208);

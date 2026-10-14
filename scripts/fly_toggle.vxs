@@ -1,0 +1,17 @@
+# Double-tap jump toggles fly; flying down onto the ground lands in walk.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+tp 0.5 67 0.5 0 0
+tick 2
+hold jump 1
+tick 2
+hold jump 1
+expect mode fly
+hold jump 10
+tick 5
+expect ground false
+hold sneak 60
+expect mode walk
+expect ground true
+expect feet 0.5 67 0.5 0.001

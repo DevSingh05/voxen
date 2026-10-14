@@ -1,0 +1,15 @@
+# Outlines at negative coordinates and a million blocks out.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+set -1 67 -1 Sand
+tp -3.5 67 -3.5 45 -20
+expect target -1 67 -1
+shot shots/outline_negative.png
+tp 1000000.3 150 0.5 0 -19
+mode fly
+fill 999998 149 -3 1000008 149 3 Stone
+set 1000003 150 0 Gravel
+look 0 -19
+expect target 1000003 150 0
+shot shots/outline_far.png

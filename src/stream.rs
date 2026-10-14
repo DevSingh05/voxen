@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 use crate::camera::Camera;
 use crate::chunk::{CHUNK_SIZE, CHUNK_VOLUME, Chunk, ChunkPos, ColumnPos};
 use crate::frustum::Frustum;
-use crate::mesh::ChunkMesh;
+use crate::mesh::{ChunkMesh, MeshScratch, mesh_chunk};
 use crate::workers::{Done, Job, JobTarget, Output, WorkerPool};
 use crate::world::{COLUMN_CHUNKS, MeshPlan, World};
 use crate::worldgen::{ColumnSource, GeneratedColumn};
@@ -156,12 +156,22 @@ impl StreamView {
     }
 }
 
+/// What a [`MeshSink`] did with a mesh.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Upsert {
+    Applied,
+    /// Older than the mesh already applied at that position (a late
+    /// background result after a synchronous edit remesh): dropped, fine.
+    Stale,
+    /// No room on the GPU, or oversized: the chunk is missing on screen.
+    Refused,
+}
+
 /// The GPU side of applying results: implemented by `RendererSink`, faked
 /// in tests.
 pub trait MeshSink {
-    /// Uploads or replaces (an empty mesh removes) a chunk's mesh; false if
-    /// rejected (stale, or no room on the GPU).
-    fn upsert(&mut self, mesh: &ChunkMesh) -> bool;
+    /// Uploads or replaces (an empty mesh removes) a chunk's mesh.
+    fn upsert(&mut self, mesh: &ChunkMesh) -> Upsert;
     /// Unloads a chunk's mesh and forgets its epoch.
     fn remove(&mut self, pos: ChunkPos);
 }
@@ -190,6 +200,9 @@ enum MeshState {
 
 struct Column {
     state: ColumnState,
+    /// Edited by the player since it was generated: on unload its chunks go
+    /// to the modified-column store instead of being dropped.
+    modified: bool,
     /// Loaded horizontal neighbour columns, 0..=8.
     loaded_neighbours: u8,
     /// `world.epoch()` right after this column's chunks were inserted. Mesh
@@ -204,6 +217,7 @@ impl Column {
     fn generating(ticket: u64) -> Self {
         Self {
             state: ColumnState::Generating { ticket },
+            modified: false,
             loaded_neighbours: 0,
             load_epoch: 0,
             dense: 0,
@@ -279,6 +293,12 @@ pub struct StreamStats {
     pub schedule_time: Duration,
     /// Time spent generating, summed over applied columns (worker time).
     pub gen_ns: u64,
+    /// Edited columns kept in memory while unloaded.
+    pub saved_columns: usize,
+    /// Chunks meshed synchronously by edits, and the last edit's cost.
+    pub edit_remeshed: u64,
+    pub last_edit_chunks: u32,
+    pub last_edit_time: Duration,
 }
 
 pub struct Streamer {
@@ -290,7 +310,9 @@ pub struct Streamer {
     offsets: Vec<IVec2>,
     /// Camera column and chunk y at the last sweep.
     center: Option<(ColumnPos, i32)>,
-    ready_columns: Vec<(u64, ColumnPos, GeneratedColumn, Duration)>,
+    /// Generated (or restored from `saved`, flagged `true`; the store keeps
+    /// those until they are inserted) columns waiting to be inserted.
+    ready_columns: Vec<ReadyColumn>,
     ready_meshes: Vec<ChunkMesh>,
     next_ticket: u64,
     /// The last scan found nothing to do; cleared by any state change.
@@ -301,7 +323,17 @@ pub struct Streamer {
     /// submitted, snapshot epoch). Checks invariant 1 in debug builds: at
     /// most one job per chunk per load of its column.
     outstanding: FxHashMap<ChunkPos, Vec<(u64, u64)>>,
+    /// The modified-column store: chunks of edited columns that were
+    /// unloaded, restored instead of regenerated (edits survive unloading).
+    /// In memory until Phase 5 saves put disk I/O behind it.
+    saved: FxHashMap<ColumnPos, [Arc<Chunk>; COLUMN_CHUNKS]>,
+    /// Mesher buffers for synchronous edit remeshes.
+    edit_scratch: MeshScratch,
 }
+
+/// A column ready to insert: (ticket, column, chunks, generation time,
+/// restored from the modified-column store).
+type ReadyColumn = (u64, ColumnPos, GeneratedColumn, Duration, bool);
 
 impl Streamer {
     pub fn new(cfg: StreamConfig, source: Arc<dyn ColumnSource>, workers: usize) -> Self {
@@ -319,6 +351,8 @@ impl Streamer {
             candidates: Vec::new(),
             stats: StreamStats::default(),
             outstanding: FxHashMap::default(),
+            saved: FxHashMap::default(),
+            edit_scratch: MeshScratch::default(),
         };
         s.set_radius(cfg.radius);
         s
@@ -423,9 +457,8 @@ impl Streamer {
             .all(|y| c.mesh[y] == MeshState::Done)
     }
 
-    /// Phase 4 edits: these chunks' snapshots changed (from
-    /// `World::set_block`); remesh them.
-    #[allow(dead_code, reason = "Phase 4 edits call it; covered by tests")]
+    /// These chunks' snapshots changed (from `World::set_block`); remesh
+    /// them in the background.
     pub fn mark_dirty(&mut self, chunks: &[ChunkPos]) {
         for &pos in chunks {
             let Some(c) = self.columns.get_mut(&ColumnPos::of_chunk(pos)) else {
@@ -439,6 +472,73 @@ impl Streamer {
                 MeshState::InFlight | MeshState::InFlightDirty => MeshState::InFlightDirty,
             };
             self.idle = false;
+        }
+    }
+
+    /// Applies the remesh of one edit synchronously: marks the edited column
+    /// modified and meshes every dirty chunk now, on this thread, so the
+    /// whole edit (owner and border neighbours) lands in one frame with no
+    /// crack. A chunk whose column isn't ready falls back to [`Self::mark_dirty`].
+    /// In-flight background results for these chunks carry an older epoch
+    /// and are dropped as [`Upsert::Stale`]. Returns the chunks meshed.
+    pub fn apply_edit(
+        &mut self,
+        world: &mut World,
+        edited: IVec3,
+        dirty: &[ChunkPos],
+        sink: &mut impl MeshSink,
+    ) -> u32 {
+        let start = Instant::now();
+        self.mark_modified(ColumnPos::of_block(edited.x, edited.z));
+        let mut meshed = 0;
+        for &pos in dirty {
+            let col = ColumnPos::of_chunk(pos);
+            let ready = self
+                .columns
+                .get(&col)
+                .is_some_and(|c| c.is_loaded() && c.loaded_neighbours == 8);
+            if !ready {
+                self.mark_dirty(&[pos]);
+                continue;
+            }
+            let result = match world.mesh_plan(pos) {
+                MeshPlan::Job(nb) => {
+                    let m = mesh_chunk(&nb.to_mesh_input(), &mut self.edit_scratch);
+                    sink.upsert(&m)
+                }
+                MeshPlan::Empty { epoch } => sink.upsert(&ChunkMesh::empty(pos, epoch)),
+                MeshPlan::Absent => continue,
+            };
+            self.count_upsert(result);
+            meshed += 1;
+            let c = self.columns.get_mut(&col).expect("checked above");
+            let m = &mut c.mesh[pos.0.y as usize];
+            *m = match *m {
+                MeshState::Done | MeshState::Needed => MeshState::Done,
+                MeshState::InFlight | MeshState::InFlightDirty => MeshState::InFlight,
+            };
+        }
+        self.idle = false;
+        self.stats.edit_remeshed += meshed as u64;
+        self.stats.last_edit_chunks = meshed;
+        self.stats.last_edit_time = start.elapsed();
+        meshed
+    }
+
+    /// Marks a column edited: on unload its chunks go to the modified-column
+    /// store. `World::set_block` already records this for every write path
+    /// (drained at unload); this flag also marks restored columns.
+    pub fn mark_modified(&mut self, col: ColumnPos) {
+        if let Some(c) = self.columns.get_mut(&col) {
+            c.modified = true;
+        }
+    }
+
+    fn count_upsert(&mut self, r: Upsert) {
+        match r {
+            Upsert::Applied => {}
+            Upsert::Stale => self.stats.stale_dropped += 1,
+            Upsert::Refused => self.stats.rejected += 1,
         }
     }
 
@@ -528,14 +628,29 @@ impl Streamer {
     }
 
     fn unload(&mut self, col: ColumnPos, world: &mut World, sink: &mut impl MeshSink) {
+        // Taken whatever the state, so the record never outlives a load.
+        let edited = world.take_column_edited(col);
         let Some(c) = self.columns.remove(&col) else {
             return;
         };
         if c.is_loaded() {
+            let mut chunks = Vec::with_capacity(COLUMN_CHUNKS);
             for cy in 0..COLUMN_CHUNKS as i32 {
                 let pos = col.chunk(cy);
-                world.remove_chunk(pos);
+                chunks.extend(world.remove_chunk(pos));
                 sink.remove(pos);
+            }
+            if c.modified || edited {
+                match <[Arc<Chunk>; COLUMN_CHUNKS]>::try_from(chunks) {
+                    Ok(chunks) => {
+                        self.saved.insert(col, chunks);
+                    }
+                    Err(chunks) => {
+                        // A loaded column always holds every chunk.
+                        debug_assert!(false, "{col:?} unloaded with {} chunks", chunks.len());
+                        log::error!("edits of {col:?} lost: only {} chunks", chunks.len());
+                    }
+                }
             }
             for d in NEIGHBOURS {
                 if let Some(n) = self.columns.get_mut(&ColumnPos(col.0 + d))
@@ -555,7 +670,9 @@ impl Streamer {
                 ticket,
                 col,
                 column,
-            }) => self.ready_columns.push((ticket, col, column, done.busy)),
+            }) => self
+                .ready_columns
+                .push((ticket, col, column, done.busy, false)),
             Ok(Output::Mesh(m)) => {
                 self.forget_outstanding(m.pos, m.epoch);
                 self.ready_meshes.push(m);
@@ -585,11 +702,16 @@ impl Streamer {
     fn apply_columns(&mut self, world: &mut World) {
         let n = self.ready_columns.len().min(self.cfg.budget.columns);
         let batch: Vec<_> = self.ready_columns.drain(..n).collect();
-        for (ticket, col, gc, busy) in batch {
+        for (ticket, col, gc, busy, restored) in batch {
             let current = self.columns.get(&col).map(|c| c.state);
             if current != Some(ColumnState::Generating { ticket }) {
                 self.stats.stale_dropped += 1;
+                // A stale restored entry needs nothing: `saved` still holds
+                // the edits (a newer request queued its own copy).
                 continue;
+            }
+            if restored {
+                self.saved.remove(&col);
             }
             let mut dense = 0;
             for (cy, chunk) in gc.chunks.into_iter().enumerate() {
@@ -623,8 +745,10 @@ impl Streamer {
             c.loaded_neighbours = own;
             c.dense = dense;
             c.mesh = [MeshState::Needed; COLUMN_CHUNKS];
-            self.stats.columns_generated += 1;
-            self.stats.gen_ns += busy.as_nanos() as u64;
+            if !restored {
+                self.stats.columns_generated += 1;
+                self.stats.gen_ns += busy.as_nanos() as u64;
+            }
             self.idle = false;
         }
     }
@@ -647,13 +771,13 @@ impl Streamer {
                 self.stats.stale_dropped += 1;
                 continue;
             }
+            // Retrying a refused mesh would fail the same way every frame
+            // (the sink logs why), so it counts as done but is reported. A
+            // stale one lost to a newer synchronous edit remesh.
+            let result = sink.upsert(&m);
+            self.count_upsert(result);
             let c = self.columns.get_mut(&col).expect("checked above");
             let state = &mut c.mesh[m.pos.0.y as usize];
-            // Retrying a refused mesh would fail the same way every frame
-            // (the sink logs why), so it counts as done but is reported.
-            if !sink.upsert(&m) {
-                self.stats.rejected += 1;
-            }
             *state = match *state {
                 MeshState::InFlightDirty => MeshState::Needed,
                 _ => MeshState::Done,
@@ -702,7 +826,24 @@ impl Streamer {
             if cand.kind == 1 {
                 let ticket = self.next_ticket;
                 self.next_ticket += 1;
-                self.columns.insert(col, Column::generating(ticket));
+                let mut column = Column::generating(ticket);
+                if let Some(chunks) = self.saved.get(&col).cloned() {
+                    // An edited column comes back from the store, no job.
+                    // The store keeps it until `apply_columns` inserts it:
+                    // swept away and wanted again before that, it must
+                    // restore again, not regenerate (that lost the edits).
+                    column.modified = true;
+                    self.columns.insert(col, column);
+                    self.ready_columns.push((
+                        ticket,
+                        col,
+                        GeneratedColumn { chunks },
+                        Duration::ZERO,
+                        true,
+                    ));
+                    continue;
+                }
+                self.columns.insert(col, column);
                 jobs.push(Job::Generate {
                     ticket,
                     col,
@@ -834,6 +975,7 @@ impl Streamer {
         s.in_flight = self.pool.in_flight();
         s.ready = self.ready_columns.len() + self.ready_meshes.len();
         s.busy_ns = self.pool.busy_ns_total();
+        s.saved_columns = self.saved.len();
         s.block_bytes = (s.dense_chunks * CHUNK_VOLUME) as u64
             + (s.loaded_chunks * size_of::<Chunk>()) as u64
             + world.capacity() as u64 * 24;
@@ -931,9 +1073,9 @@ mod tests {
         upserts: u64,
     }
     impl MeshSink for Sink {
-        fn upsert(&mut self, m: &ChunkMesh) -> bool {
+        fn upsert(&mut self, m: &ChunkMesh) -> Upsert {
             if self.epochs.get(&m.pos).is_some_and(|&e| m.epoch < e) {
-                return false;
+                return Upsert::Stale;
             }
             self.upserts += 1;
             let e = self.epochs.entry(m.pos).or_insert(m.epoch);
@@ -943,7 +1085,7 @@ mod tests {
             } else {
                 self.meshes.insert(m.pos, m.clone());
             }
-            true
+            Upsert::Applied
         }
         fn remove(&mut self, pos: ChunkPos) {
             self.meshes.remove(&pos);
@@ -1208,8 +1350,12 @@ mod tests {
     fn refused_meshes_are_counted() {
         struct Refusing(Sink);
         impl MeshSink for Refusing {
-            fn upsert(&mut self, m: &ChunkMesh) -> bool {
-                m.quads.is_empty() && self.0.upsert(m)
+            fn upsert(&mut self, m: &ChunkMesh) -> Upsert {
+                if m.quads.is_empty() {
+                    self.0.upsert(m)
+                } else {
+                    Upsert::Refused
+                }
             }
             fn remove(&mut self, pos: ChunkPos) {
                 self.0.remove(pos);
@@ -1262,5 +1408,150 @@ mod tests {
         assert_eq!(s.nearest_hole(&view), Some(0.0), "camera column is a hole");
         s.settle(&mut w, &view, &mut sink);
         assert_eq!(s.nearest_hole(&view), None);
+    }
+
+    /// Settles a 3-radius world around (16, 16) and returns its parts.
+    fn settled(workers: usize) -> (Streamer, World, Sink, StreamView) {
+        let mut s = streamer(3, workers);
+        let mut w = World::new();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        (s, w, sink, view)
+    }
+
+    /// An edit at a chunk corner (local x 31, z 0) upserts every dirty chunk
+    /// within the `apply_edit` call, and the shown meshes match the world.
+    #[test]
+    fn edit_remeshes_every_dirty_chunk_at_once() {
+        let (mut s, mut w, mut sink, view) = settled(2);
+        // Top of the TestGen terrain at a column corner: (31, 40, 32).
+        let p = IVec3::new(31, 40, 32);
+        assert_eq!(w.get_block(p), Block::Stone);
+        let dirty = w.set_block(p, Block::Air).unwrap();
+        assert!(dirty.as_slice().len() >= 4, "{:?}", dirty.as_slice());
+        let before = sink.upserts;
+        let n = s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink);
+        assert_eq!(n as usize, dirty.as_slice().len());
+        assert_eq!(sink.upserts - before, n as u64);
+        // Consistent right away, without another tick.
+        assert_consistent(&s, &w, &sink, &view);
+        assert_eq!(s.stats().last_edit_chunks, n);
+    }
+
+    /// A background result in flight for an edited chunk loses to the
+    /// synchronous remesh: reported `Stale` (not `rejected`), and the chunk
+    /// ends `Done` with the edit shown.
+    #[test]
+    fn late_background_results_are_stale() {
+        let (mut s, mut w, mut sink, view) = settled(1);
+        let p = IVec3::new(5, 40, 5);
+        let pos = ChunkPos::of_block(p);
+        // A background remesh of that chunk, captured before the edit.
+        let first = w.set_block(p + IVec3::Y * 3, Block::Sand).unwrap();
+        s.mark_dirty(first.as_slice());
+        s.schedule(&w, &view, &mut sink);
+        let col = ColumnPos::of_chunk(pos);
+        assert_eq!(s.columns[&col].mesh[pos.0.y as usize], MeshState::InFlight);
+        // Now an edit, remeshed synchronously.
+        let dirty = w.set_block(p, Block::Air).unwrap();
+        s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink);
+        let rejected = s.stats().rejected;
+        s.settle(&mut w, &view, &mut sink);
+        assert!(s.stats().stale_dropped >= 1);
+        assert_eq!(s.stats().rejected, rejected);
+        assert_eq!(s.columns[&col].mesh[pos.0.y as usize], MeshState::Done);
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// An edit next to a column that isn't ready falls back to `Needed`.
+    #[test]
+    fn edit_beside_unready_column_falls_back() {
+        let mut s = streamer(3, 1);
+        let mut w = World::new();
+        let mut sink = Sink::default();
+        // Load one column by hand (no neighbours).
+        let col = ColumnPos::new(0, 0);
+        s.columns.insert(col, Column::generating(1));
+        s.ready_columns.push((
+            1,
+            col,
+            TestGen.generate_column(col, &mut GenScratch::default()),
+            Duration::ZERO,
+            false,
+        ));
+        s.apply_columns(&mut w);
+        let p = IVec3::new(5, 40, 5);
+        let dirty = w.set_block(p, Block::Air).unwrap();
+        assert_eq!(s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink), 0);
+        let pos = ChunkPos::of_block(p);
+        assert_eq!(s.columns[&col].mesh[pos.0.y as usize], MeshState::Needed);
+        assert!(s.columns[&col].modified);
+    }
+
+    /// Edit, move far enough to unload the column, come back: the edit is
+    /// still there and the column came back without a generation job.
+    #[test]
+    fn edits_survive_unload_and_reload() {
+        let (mut s, mut w, mut sink, view) = settled(2);
+        let p = IVec3::new(5, 41, 5);
+        let dirty = w.set_block(p, Block::Log).unwrap();
+        s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink);
+        // Far enough that no column stays loaded by the hysteresis (R+3).
+        let far = view_at(16.0 + 32.0 * 20.0, 16.0, 0.0);
+        s.settle(&mut w, &far, &mut sink);
+        assert_eq!(w.block_if_loaded(p), None, "unloaded");
+        assert_eq!(s.stats().saved_columns, 1);
+        let generated = s.stats().columns_generated;
+        let restored = ColumnPos::of_block(p.x, p.z);
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(w.get_block(p), Block::Log, "the edit survived");
+        assert_eq!(s.stats().saved_columns, 0);
+        assert!(s.columns[&restored].modified);
+        // Every other column was regenerated; this one was restored.
+        let regenerated = s.stats().columns_generated - generated;
+        assert_eq!(regenerated as usize, s.stats().loaded_columns - 1);
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// A raw `World::set_block` (no `apply_edit`, no `mark_modified`) still
+    /// survives unloading: the world records the edited column itself.
+    #[test]
+    fn raw_world_edits_survive_unload() {
+        let (mut s, mut w, mut sink, view) = settled(2);
+        let p = IVec3::new(5, 41, 5);
+        let dirty = w.set_block(p, Block::Log).unwrap();
+        s.mark_dirty(dirty.as_slice());
+        let far = view_at(16.0 + 32.0 * 20.0, 16.0, 0.0);
+        s.settle(&mut w, &far, &mut sink);
+        assert_eq!(s.stats().saved_columns, 1);
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(w.get_block(p), Block::Log);
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// A restored column swept away while still queued for insertion (here
+    /// a zero column budget stands in for a backlog) and wanted again must
+    /// come back restored, not regenerated: the edit used to be lost.
+    #[test]
+    fn restore_queued_then_unloaded_keeps_the_edit() {
+        let (mut s, mut w, mut sink, view) = settled(2);
+        let p = IVec3::new(5, 41, 5);
+        let dirty = w.set_block(p, Block::Log).unwrap();
+        s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink);
+        let far = view_at(16.0 + 32.0 * 20.0, 16.0, 0.0);
+        s.settle(&mut w, &far, &mut sink);
+        assert_eq!(s.stats().saved_columns, 1);
+        let budget = s.cfg.budget;
+        s.cfg.budget.columns = 0;
+        s.tick(&mut w, &view, &mut sink); // queues the restore
+        s.tick(&mut w, &far, &mut sink); // sweeps it away, still queued
+        s.tick(&mut w, &view, &mut sink); // wanted again
+        s.cfg.budget = budget;
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(w.get_block(p), Block::Log, "the edit survived the race");
+        assert!(s.columns[&ColumnPos::of_block(p.x, p.z)].modified);
+        assert_eq!(s.stats().saved_columns, 0);
+        assert_consistent(&s, &w, &sink, &view);
     }
 }

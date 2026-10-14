@@ -4,19 +4,28 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
 use crate::atmosphere::fog_range;
 use crate::camera::{CamPose, Camera};
 use crate::cli::{Scene, WorldOpts};
+use crate::frame_log::FrameRing;
 use crate::mesh::{MeshStats, build_meshes};
-use crate::renderer::{FrameInfo, Renderer, RendererSink, device_descriptor};
+use crate::renderer::{FrameInfo, Renderer, RendererSink, WorldOverlay, device_descriptor};
+use crate::script::{Actions, Expect, Line, Step, parse_script};
+use crate::session::{FrameReport, Session, Spawn};
+use crate::sim::Command;
 use crate::stream::{StreamConfig, StreamView, Streamer, reserve_quads_for};
+use crate::ui::UiBatch;
+use crate::ui::hud::{Hud, HudInput};
+use crate::ui_pass::UiRenderer;
 use crate::workers::WorkerPool;
 use crate::world::World;
 use crate::worldgen::{self, BIG_REGION_COLUMNS, Generator};
 
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// The gamma (non-sRGB) view format of [`FORMAT`], for the UI pass.
+pub const GAMMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// A device with no surface.
 pub struct Gpu {
@@ -49,6 +58,8 @@ impl Gpu {
 pub struct OffscreenTarget {
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    /// The same texture as plain `Rgba8Unorm`, for the UI pass.
+    pub gamma_view: wgpu::TextureView,
     readback: wgpu::Buffer,
     padded_row: u32,
 }
@@ -67,7 +78,7 @@ impl OffscreenTarget {
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            view_formats: &[GAMMA_FORMAT],
         });
         // Texture→buffer copies need rows padded to 256 bytes.
         let padded_row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -79,10 +90,18 @@ impl OffscreenTarget {
         });
         Self {
             view: texture.create_view(&Default::default()),
+            gamma_view: texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(GAMMA_FORMAT),
+                ..Default::default()
+            }),
             texture,
             readback,
             padded_row,
         }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.texture.width(), self.texture.height())
     }
 
     /// Copies the target to the CPU as tightly packed RGBA8 rows.
@@ -298,7 +317,14 @@ pub fn render_once(
     camera: &Camera,
 ) -> FrameInfo {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    let info = renderer.render(&gpu.queue, &mut encoder, &target.view, camera, None);
+    let info = renderer.render(
+        &gpu.queue,
+        &mut encoder,
+        &target.view,
+        camera,
+        &WorldOverlay::default(),
+        None,
+    );
     gpu.queue.submit([encoder.finish()]);
     info
 }
@@ -312,4 +338,284 @@ pub fn print_poses(seed: u64) {
             p.pos.x, p.pos.y, p.pos.z, p.yaw_deg, p.pitch_deg
         );
     }
+}
+
+/// The frame-time graph shown by F3 in script shots: a fixed synthetic
+/// series (16.67 ms with one 33 ms spike), so PNGs are deterministic.
+fn synthetic_frame_ring() -> FrameRing {
+    let mut ring = FrameRing::default();
+    for i in 0..FrameRing::CAP {
+        let ms = if i == FrameRing::CAP - 40 {
+            33.3
+        } else {
+            16.67
+        };
+        ring.push(i as f64 / 60.0, ms);
+    }
+    ring
+}
+
+/// `--script`: runs an input script on a headless session. Streaming
+/// settles every tick and shots render the current tick (alpha 1), so two
+/// runs give byte-identical PNGs. Fails (non-zero exit) on the first
+/// `expect` that doesn't hold, naming its line.
+pub fn run_script(path: &str, opts: WorldOpts, ui_scale: Option<u32>) -> anyhow::Result<()> {
+    let src = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    let steps = parse_script(&src)?;
+    let (mut width, mut height) = (1280u32, 720u32);
+    let gpu = Gpu::new(false)?;
+    let info = gpu.adapter.get_info();
+    let generator = Arc::new(Generator::new(opts.seed));
+    let (feet, surface) = worldgen::spawn_feet(&generator);
+    let workers = WorkerPool::default_workers();
+    let streamer = Streamer::new(
+        StreamConfig::new(opts.radius, workers),
+        generator.clone(),
+        workers,
+    );
+    let spawn = Spawn {
+        feet,
+        surface,
+        yaw_deg: worldgen::spawn_pose(&generator).yaw_deg,
+        pitch_deg: 0.0,
+    };
+    let mut session = Session::new(streamer, spawn).with_generator(generator);
+    session.settle = true;
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
+    renderer.set_atmosphere(fog_range(opts.radius));
+    renderer.reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(opts.radius));
+    let mut ui = UiRenderer::new(&gpu.device, &gpu.queue, GAMMA_FORMAT, &renderer);
+    let (mut show_hud, mut show_f3) = (true, false);
+    let mut batch = UiBatch::default();
+    let mut hud = Hud::default();
+    let ring = synthetic_frame_ring();
+    let mut target: Option<OffscreenTarget> = None;
+
+    // Settles the area and recomputes the view; one script tick.
+    macro_rules! sink {
+        () => {
+            &mut RendererSink {
+                renderer: &mut renderer,
+                device: &gpu.device,
+                queue: &gpu.queue,
+            }
+        };
+    }
+    let aspect = |w: u32, h: u32| w as f32 / h as f32;
+    session.update_view(
+        1.0,
+        aspect(width, height),
+        sink!(),
+        &mut FrameReport::default(),
+    );
+    // Stand on the ground before the first command.
+    run_ticks(
+        &mut session,
+        &Actions::default(),
+        2,
+        aspect(width, height),
+        sink!(),
+    );
+
+    for Line { line, step } in steps {
+        let a = aspect(width, height);
+        match step {
+            Step::Size(w, h) => {
+                (width, height) = (w, h);
+                renderer.resize(&gpu.device, w, h);
+                session.update_view(1.0, aspect(w, h), sink!(), &mut FrameReport::default());
+            }
+            Step::Spawn => {
+                session.respawn();
+                run_ticks(&mut session, &Actions::default(), 2, a, sink!());
+            }
+            Step::Tp(feet, look) => {
+                if let Some((yaw, pitch)) = look {
+                    session.camera.yaw = yaw.to_radians();
+                    session.camera.pitch = pitch.to_radians();
+                }
+                session.sim.teleport(feet);
+                session.update_view(1.0, a, sink!(), &mut FrameReport::default());
+            }
+            Step::Look(yaw, pitch) => {
+                session.camera.yaw = yaw.to_radians();
+                session.camera.pitch = pitch.to_radians();
+                session.update_view(1.0, a, sink!(), &mut FrameReport::default());
+            }
+            Step::Mode(m) => session.sim.player.set_mode(m),
+            Step::Hold(actions, n) => {
+                if let Some(t) = session.target {
+                    if actions.brk {
+                        session.command(Command::Break(t), sink!());
+                    } else if actions.place {
+                        session.command(Command::Place(t), sink!());
+                    }
+                    session.update_view(1.0, a, sink!(), &mut FrameReport::default());
+                }
+                run_ticks(&mut session, &actions, n, a, sink!());
+            }
+            Step::Tick(n) => run_ticks(&mut session, &Actions::default(), n, a, sink!()),
+            Step::Select(n) => {
+                session.sim.hotbar.select(n - 1);
+                session.sim.slot_changed_at = Some(session.sim.tick);
+            }
+            Step::Give(b) => {
+                let i = session.sim.hotbar.selected as usize;
+                session.sim.hotbar.slots[i] = b;
+            }
+            Step::Break | Step::Place | Step::Pick => {
+                let Some(t) = session.target else {
+                    log::warn!("script line {line}: no target to {step:?}");
+                    continue;
+                };
+                let cmd = match step {
+                    Step::Break => Command::Break(t),
+                    Step::Place => Command::Place(t),
+                    _ => Command::Pick(t),
+                };
+                if session.command(cmd, sink!()).is_none() && !matches!(cmd, Command::Pick(_)) {
+                    log::info!("script line {line}: {step:?} refused");
+                }
+                session.update_view(1.0, a, sink!(), &mut FrameReport::default());
+            }
+            Step::Set(p, b) => {
+                if !session.set_block(p, b, sink!()) {
+                    bail!("script line {line}: set {p} {b:?} refused (not loaded?)");
+                }
+                session.update_view(1.0, a, sink!(), &mut FrameReport::default());
+            }
+            Step::Fill(a, b, block) => {
+                let n = session.fill(a, b, block, sink!());
+                log::info!("script line {line}: filled {n} blocks");
+                session.update_view(
+                    1.0,
+                    aspect(width, height),
+                    sink!(),
+                    &mut FrameReport::default(),
+                );
+            }
+            Step::Ui(on) => show_hud = on,
+            Step::F3(on) => show_f3 = on,
+            Step::Shot(path) => {
+                if target.as_ref().is_none_or(|t| t.size() != (width, height)) {
+                    target = Some(OffscreenTarget::new(&gpu.device, width, height));
+                }
+                let t = target.as_ref().expect("created above");
+                let overlay = WorldOverlay {
+                    outline: session.target.map(|h| h.pos),
+                    underwater: session.eye_in_water,
+                };
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                let frame = renderer.render(
+                    &gpu.queue,
+                    &mut encoder,
+                    &t.view,
+                    &session.camera,
+                    &overlay,
+                    None,
+                );
+                let scale = crate::ui::effective_ui_scale(ui_scale, width, height);
+                batch.begin(width, height, scale);
+                let mut dbg = session.debug_info(frame.visible_chunks);
+                let (fps, avg, max) = ring.last_second();
+                dbg.fps = fps;
+                dbg.avg_ms = avg;
+                dbg.max_ms = max;
+                dbg.period_ms = 1000.0 / 60.0;
+                dbg.gpu = info.name.clone();
+                dbg.backend = format!("{:?}", info.backend);
+                dbg.present = "offscreen";
+                dbg.latency = 1;
+                dbg.display = (width, height);
+                dbg.hz = 60.0;
+                dbg.ui_scale = scale;
+                hud.build(
+                    &mut batch,
+                    &HudInput {
+                        hotbar: &session.sim.hotbar,
+                        held_name_alpha: session.held_name_alpha(),
+                        show_hud,
+                        underwater: session.eye_in_water,
+                        can_invert: ui.can_invert(),
+                        debug: show_f3.then_some((&dbg, &ring)),
+                    },
+                );
+                let (quads, runs) = batch.finish();
+                ui.prepare(&gpu.device, &gpu.queue, quads, runs, width, height);
+                ui.draw(&mut encoder, &t.gamma_view, None);
+                gpu.queue.submit([encoder.finish()]);
+                let pixels = t.read_pixels(&gpu.device, &gpu.queue)?;
+                if let Some(dir) = std::path::Path::new(&path).parent()
+                    && !dir.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(dir)?;
+                }
+                image::save_buffer(&path, &pixels, width, height, image::ColorType::Rgba8)?;
+                log::info!(
+                    "script line {line}: saved {path} (feet {:.3}, target {:?})",
+                    session.sim.player.feet,
+                    session.target.map(|h| h.pos)
+                );
+            }
+            Step::Expect(e) => {
+                check(&session, &e).with_context(|| format!("script line {line}: expect failed"))?
+            }
+        }
+    }
+    println!("script {path}: ok");
+    Ok(())
+}
+
+/// Runs `n` ticks holding `actions` (press edges on the first), settling
+/// the view after each.
+fn run_ticks(
+    session: &mut Session,
+    actions: &Actions,
+    n: u32,
+    aspect: f32,
+    sink: &mut RendererSink,
+) {
+    for i in 0..n {
+        let mut ti = actions.tick_input(i == 0);
+        ti.yaw = session.camera.yaw;
+        ti.pitch = session.camera.pitch;
+        ti.target = session.target;
+        let mut r = FrameReport::default();
+        session.step(&ti, sink, &mut r);
+        session.update_view(1.0, aspect, sink, &mut r);
+    }
+}
+
+fn check(s: &Session, e: &Expect) -> anyhow::Result<()> {
+    let p = &s.sim.player;
+    match *e {
+        Expect::Block(pos, b) => {
+            let got = s.world.block_if_loaded(pos);
+            if got != Some(b) {
+                bail!("block at {pos} is {got:?}, expected {b:?}");
+            }
+        }
+        Expect::Feet(want, tol) => {
+            if (p.feet - want).abs().max_element() > tol {
+                bail!("feet at {:.4}, expected {want} ± {tol}", p.feet);
+            }
+        }
+        Expect::Target(want) => {
+            let got = s.target.map(|t| t.pos);
+            if got != want {
+                bail!("target is {got:?}, expected {want:?}");
+            }
+        }
+        Expect::Mode(m) => {
+            if p.mode != m {
+                bail!("mode is {:?}, expected {m:?}", p.mode);
+            }
+        }
+        Expect::Ground(g) => {
+            if p.on_ground != g {
+                bail!("on_ground is {}, expected {g}", p.on_ground);
+            }
+        }
+    }
+    Ok(())
 }

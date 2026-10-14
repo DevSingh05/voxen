@@ -24,6 +24,8 @@ use crate::block::Block;
 use crate::camera::{CamPose, Camera};
 use crate::chunk::{CHUNK_VOLUME, Chunk};
 use crate::cli::{Scene, WorldOpts};
+use crate::frame_log::FrameRing;
+use crate::headless::GAMMA_FORMAT;
 use crate::headless::{
     FORMAT, Gpu, OffscreenTarget, StreamSession, build_scene, default_pose, static_fog,
     upload_world,
@@ -31,7 +33,13 @@ use crate::headless::{
 use crate::mesh::{MeshScratch, remesh};
 use crate::noise::hash32;
 use crate::parallel::thread_count;
-use crate::renderer::Renderer;
+use crate::renderer::{Renderer, WorldOverlay};
+use crate::sim::raycast::raycast;
+use crate::sim::{REACH, Sim, TickInput};
+use crate::stream::Streamer;
+use crate::ui::UiBatch;
+use crate::ui::hud::{DebugInfo, Hud, HudInput};
+use crate::ui_pass::UiRenderer;
 use crate::workers::WorkerPool;
 use crate::world::World;
 use crate::worldgen::{self, Generator, bench_cameras};
@@ -79,6 +87,21 @@ impl Report {
         let ms = d.as_secs_f64() * 1e3;
         self.entries
             .push((format!("{key}_ms"), format!("{ms:.3}"), format!("{ms:.4}")));
+    }
+
+    /// Like [`Report::ms`] in microseconds, for very short operations.
+    fn us(&mut self, key: &str, d: Duration) {
+        let us = d.as_secs_f64() * 1e6;
+        self.entries
+            .push((format!("{key}_us"), format!("{us:.3}"), format!("{us:.4}")));
+    }
+
+    /// avg/p99/max in microseconds.
+    fn stats_us(&mut self, key: &str, samples: &mut [Duration]) {
+        let s = Summary::of(samples);
+        self.us(&format!("{key}.avg"), s.avg);
+        self.us(&format!("{key}.p99"), s.p99);
+        self.us(&format!("{key}.max"), *samples.iter().max().unwrap());
     }
 
     /// avg/p50/p99 of a sample set (or `n/a` when empty).
@@ -250,8 +273,15 @@ pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyh
         )?;
     }
     bench_edits(&gpu, &mut renderer, &mut world, &mut r);
+    if scene != Scene::Phase1 {
+        bench_sim(&mut world, &generator, &mut r);
+    }
+    bench_ui(&gpu, &renderer, &target, frames, timestamps, &mut r)?;
     drop(renderer);
     drop(world);
+    if scene != Scene::Phase1 {
+        bench_stream_edits(&gpu, opts, &mut r);
+    }
 
     if scene != Scene::Phase1 {
         for (speed, diagonal) in FLY_RUNS {
@@ -300,7 +330,14 @@ fn bench_camera(
     let mut frame = |ts: Option<wgpu::RenderPassTimestampWrites<'_>>| {
         let t = Instant::now();
         let mut encoder = device.create_command_encoder(&Default::default());
-        let info = renderer.render(queue, &mut encoder, &target.view, &camera, ts);
+        let info = renderer.render(
+            queue,
+            &mut encoder,
+            &target.view,
+            &camera,
+            &WorldOverlay::default(),
+            ts,
+        );
         let cmd = encoder.finish();
         let record = t.elapsed();
         let idx = queue.submit([cmd]);
@@ -470,6 +507,208 @@ fn bench_edits(gpu: &Gpu, renderer: &mut Renderer, world: &mut World, r: &mut Re
     r.float("edit.avg_dirty_chunks", dirty_total as f64 / EDITS as f64);
 }
 
+/// Phase 4 edits through the streamer: a settled `StreamSession` at spawn,
+/// then 200 deterministic surface edits and 20 chunk-corner edits (8 dirty
+/// chunks each), each through `World::set_block` + `Streamer::apply_edit`
+/// (synchronous remesh and upload into the belt), as a click does in play.
+fn bench_stream_edits(gpu: &Gpu, opts: WorldOpts, r: &mut Report) {
+    let mut session = StreamSession::new(gpu, WIDTH, HEIGHT, opts);
+    let generator = Generator::new(opts.seed);
+    let spawn = worldgen::spawn_column(&generator);
+    let camera = Camera::from_pose(worldgen::spawn_pose(&generator));
+    let view = session.view(&camera);
+    session.settle(gpu, &view);
+    let StreamSession {
+        world,
+        streamer,
+        renderer,
+    } = &mut session;
+    let edit = |p: IVec3,
+                b: Block,
+                world: &mut World,
+                streamer: &mut Streamer,
+                renderer: &mut Renderer| {
+        let t = Instant::now();
+        let mut sink = crate::renderer::RendererSink {
+            renderer,
+            device: &gpu.device,
+            queue: &gpu.queue,
+        };
+        let n = world
+            .set_block(p, b)
+            .map(|d| streamer.apply_edit(world, p, d.as_slice(), &mut sink));
+        (t.elapsed(), n.unwrap_or(0))
+    };
+    let mut times = Vec::with_capacity(EDITS as usize);
+    let mut dirty = 0;
+    for i in 0..EDITS {
+        let h = hash32(i, 7, 0xED17);
+        let x = spawn.x - 48 + (h % 97) as i32;
+        let z = spawn.y - 48 + ((h >> 16) % 97) as i32;
+        let Some(top) = world.highest_solid(x, z) else {
+            continue;
+        };
+        let (p, b) = if i % 2 == 0 {
+            (IVec3::new(x, top + 1, z), Block::Stone)
+        } else {
+            (IVec3::new(x, top, z), Block::Air)
+        };
+        let (t, n) = edit(p, b, world, streamer, renderer);
+        times.push(t);
+        dirty += n;
+        if i % 16 == 15 {
+            renderer.flush_uploads(&gpu.queue);
+        }
+    }
+    renderer.flush_uploads(&gpu.queue);
+    r.int("edit.stream_count", times.len() as u64);
+    r.stats_max("edit.stream_remesh", &mut times);
+    r.float(
+        "edit.stream_avg_chunks",
+        dirty as f64 / times.len().max(1) as f64,
+    );
+    // Chunk corners: local (31, 0, 31) at y 64, i.e. 8 dirty chunks.
+    let mut corner = Vec::new();
+    let mut corner_chunks = 0;
+    for i in 0..10 {
+        let c =
+            glam::IVec2::new(spawn.x >> 5, spawn.y >> 5) + glam::IVec2::new(i % 4 - 2, i / 4 - 1);
+        let p = IVec3::new(c.x * 32 + 31, 64, c.y * 32 + 31);
+        let old = world.get_block(p);
+        let new = if old == Block::Air {
+            Block::Stone
+        } else {
+            Block::Air
+        };
+        for b in [new, old] {
+            let (t, n) = edit(p, b, world, streamer, renderer);
+            corner.push(t);
+            corner_chunks += n;
+        }
+        renderer.flush_uploads(&gpu.queue);
+    }
+    r.float(
+        "edit.corner_avg_chunks",
+        corner_chunks as f64 / corner.len() as f64,
+    );
+    r.stats_max("edit.corner_remesh", &mut corner);
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+}
+
+/// The 20 Hz simulation and the raycast on the static region: 10,000
+/// walking ticks with jumps (turning now and then), and 10,000 rays from
+/// the spawn eye in deterministic directions.
+fn bench_sim(world: &mut World, g: &Generator, r: &mut Report) {
+    let (feet, _) = worldgen::spawn_feet(g);
+    let mut sim = Sim::new(feet, 0.0, 0.0);
+    let mut times = Vec::with_capacity(10_000);
+    for i in 0..10_000u32 {
+        let ti = TickInput {
+            forward: true,
+            jump: i % 40 < 20,
+            sprint: i % 600 < 300,
+            yaw: (i / 200) as f32 * 1.1,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        sim.tick(world, &ti);
+        times.push(t.elapsed());
+    }
+    r.stats_us("sim.tick", &mut times);
+    let eye = feet + DVec3::new(0.0, crate::sim::player::EYE, 0.0);
+    let mut hits = 0u64;
+    let t = Instant::now();
+    for i in 0..10_000u32 {
+        let h = hash32(i, 3, 0x5A7);
+        let yaw = (h & 0xFFFF) as f64 / 65536.0 * std::f64::consts::TAU;
+        let pitch = ((h >> 16) as f64 / 65536.0 - 0.75) * std::f64::consts::PI * 0.5;
+        let dir = DVec3::new(
+            yaw.cos() * pitch.cos(),
+            pitch.sin(),
+            yaw.sin() * pitch.cos(),
+        );
+        hits += raycast(&*world, eye, dir, REACH).is_some() as u64;
+    }
+    r.us("raycast.avg", t.elapsed() / 10_000);
+    r.int("raycast.hits", hits);
+}
+
+/// Building the F3-on HUD batch (CPU) and the UI pass on the GPU at the
+/// bench resolution.
+fn bench_ui(
+    gpu: &Gpu,
+    renderer: &Renderer,
+    target: &OffscreenTarget,
+    frames: u32,
+    timestamps: bool,
+    r: &mut Report,
+) -> anyhow::Result<()> {
+    let mut ui = UiRenderer::new(&gpu.device, &gpu.queue, GAMMA_FORMAT, renderer);
+    let mut batch = UiBatch::default();
+    let mut hud = Hud::default();
+    let mut ring = FrameRing::default();
+    for i in 0..FrameRing::CAP {
+        ring.push(i as f64 / 60.0, 16.0 + (i % 7) as f64);
+    }
+    let hotbar = crate::sim::Hotbar::default();
+    let info = DebugInfo {
+        version: "bench",
+        period_ms: 16.67,
+        gpu: "bench".into(),
+        ..Default::default()
+    };
+    let scale = crate::ui::ui_scale(WIDTH, HEIGHT);
+    let mut build = Vec::with_capacity(frames as usize);
+    for _ in 0..frames {
+        let t = Instant::now();
+        batch.begin(WIDTH, HEIGHT, scale);
+        hud.build(
+            &mut batch,
+            &HudInput {
+                hotbar: &hotbar,
+                held_name_alpha: 255,
+                show_hud: true,
+                underwater: false,
+                can_invert: true,
+                debug: Some((&info, &ring)),
+            },
+        );
+        let (quads, runs) = batch.finish();
+        let n = quads.len();
+        std::hint::black_box(n);
+        build.push(t.elapsed());
+        if build.len() == 1 {
+            r.int("ui.quads", n as u64);
+            ui.prepare(&gpu.device, &gpu.queue, quads, runs, WIDTH, HEIGHT);
+        }
+    }
+    r.stats("ui.build", &mut build);
+    if timestamps {
+        let n = frames.min(wgpu::QUERY_SET_MAX_QUERIES / 2);
+        let qs = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("ui timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: n * 2,
+        });
+        for i in 0..n {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            ui.draw(
+                &mut encoder,
+                &target.gamma_view,
+                Some(wgpu::RenderPassTimestampWrites {
+                    query_set: &qs,
+                    beginning_of_pass_write_index: Some(2 * i),
+                    end_of_pass_write_index: Some(2 * i + 1),
+                }),
+            );
+            gpu.queue.submit([encoder.finish()]);
+        }
+        let mut t = read_timestamps(&gpu.device, &gpu.queue, &qs, n)?;
+        r.stats("ui.gpu", &mut t);
+    }
+    Ok(())
+}
+
 /// Where the fly-throughs start: above the spawn column, looking along +X
 /// (the direction of flight), slightly down.
 fn fly_start(g: &Generator) -> CamPose {
@@ -601,9 +840,14 @@ fn fly(
                     end_of_pass_write_index: Some(2 * i + 1),
                 });
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        session
-            .renderer
-            .render(&gpu.queue, &mut encoder, &target.view, &camera, ts);
+        session.renderer.render(
+            &gpu.queue,
+            &mut encoder,
+            &target.view,
+            &camera,
+            &WorldOverlay::default(),
+            ts,
+        );
         gpu.queue.submit([encoder.finish()]);
         let submitted = start.elapsed();
         gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
@@ -753,9 +997,14 @@ fn jump_radius(
             fog_done = Some(start.elapsed());
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        session
-            .renderer
-            .render(&gpu.queue, &mut encoder, &target.view, &camera, None);
+        session.renderer.render(
+            &gpu.queue,
+            &mut encoder,
+            &target.view,
+            &camera,
+            &WorldOverlay::default(),
+            None,
+        );
         gpu.queue.submit([encoder.finish()]);
         cpu.push(t.elapsed());
         if session.streamer.is_settled() {

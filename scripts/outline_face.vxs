@@ -1,0 +1,9 @@
+# Selection outline on a block face from about 3 blocks away.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+set 3 67 0 Stone
+set 3 67 1 Log
+tp 0.5 67 0.5 0 -20
+expect target 3 67 0
+shot shots/outline_face.png

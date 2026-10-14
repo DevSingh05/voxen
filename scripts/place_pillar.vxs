@@ -1,0 +1,36 @@
+# Pillar up: jump, place under the feet at the top of the jump, land; five
+# times. Placing into the player's own box is refused.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+select 3
+tp 0.5 67 0.5 0 -89.9
+tick 2
+expect target 0 66 0
+place
+expect block 0 67 0 Air
+hold jump 1
+tick 3
+place
+tick 12
+hold jump 1
+tick 3
+place
+tick 12
+hold jump 1
+tick 3
+place
+tick 12
+hold jump 1
+tick 3
+place
+tick 12
+hold jump 1
+tick 3
+place
+tick 12
+expect block 0 71 0 Stone
+expect feet 0.5 72 0.5 0.001
+expect ground true
+look 0 -40
+shot shots/place_pillar.png

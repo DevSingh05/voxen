@@ -1,0 +1,7 @@
+# Looking straight down at the block underfoot.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+tp 0.5 67 0.5 0 -89.9
+expect target 0 66 0
+shot shots/outline_feet.png

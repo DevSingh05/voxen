@@ -1,0 +1,10 @@
+# HUD at spawn: crosshair over terrain and sky, hotbar icons, F3 text and
+# frame graph. Look slightly down so the crosshair has terrain below and
+# sky above in view.
+spawn
+look 45 -8
+select 3
+f3 on
+shot shots/ui_hud.png
+expect mode walk
+expect ground true

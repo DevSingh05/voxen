@@ -1,0 +1,11 @@
+# Sneaking off a 1-block pillar's edge: the player stops at the edge (feet
+# within the top face's bounds + 0.3) and stays on the ground.
+set 0 149 0 Stone
+tp 0.5 150 0.5 0 0
+tick 3
+hold forward,sneak 40
+expect ground true
+expect feet 1.15 150 0.5 0.15
+hold left,sneak 40
+expect ground true
+expect feet 1.15 150 -0.15 0.15

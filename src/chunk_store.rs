@@ -24,6 +24,7 @@ use crate::alloc::RangeAllocator;
 use crate::chunk::{CHUNK_SIZE, ChunkPos};
 use crate::frustum::{Frustum, visible_face_mask};
 use crate::mesh::{ChunkMesh, MAX_QUADS_PER_CHUNK, QUAD_INDEX_PATTERN, Quad, TRANSLUCENT};
+use crate::stream::Upsert;
 
 const QUAD_BYTES: u64 = size_of::<Quad>() as u64;
 const SLOT_BYTES: u64 = 16;
@@ -113,6 +114,8 @@ pub struct ChunkStore {
     uploads: Option<wgpu::CommandEncoder>,
     /// Largest buffer we may bind as storage on this device.
     max_binding: u64,
+    /// See [`ChunkStore::take_upload_bytes`].
+    upload_bytes: u64,
 }
 
 impl ChunkStore {
@@ -161,23 +164,29 @@ impl ChunkStore {
             belt: StagingBelt::new(device.clone(), BELT_CHUNK),
             uploads: None,
             max_binding,
+            upload_bytes: 0,
         }
     }
 
     /// Inserts or replaces a chunk's mesh; an empty mesh removes it.
     ///
-    /// Returns false and changes nothing when the mesh is stale (its epoch is
-    /// older than the last mesh or removal applied at that position), when it
-    /// has more quads than the shared index buffer covers, or when the pool
-    /// can't grow any further.
-    pub fn upsert(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &ChunkMesh) -> bool {
+    /// Changes nothing and returns [`Upsert::Stale`] when the mesh's epoch is
+    /// older than the last mesh or removal applied at that position, or
+    /// [`Upsert::Refused`] when it has more quads than the shared index
+    /// buffer covers or the pool can't grow any further.
+    pub fn upsert(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &ChunkMesh,
+    ) -> Upsert {
         if self.epochs.is_stale(mesh.pos, mesh.epoch) {
-            return false;
+            return Upsert::Stale;
         }
         if mesh.quads.is_empty() {
             self.remove_resident(mesh.pos);
             self.epochs.record(mesh.pos, mesh.epoch);
-            return true;
+            return Upsert::Applied;
         }
         let len = mesh.quads.len() as u32;
         if mesh.quads.len() > MAX_QUADS_PER_CHUNK as usize {
@@ -187,7 +196,7 @@ impl ChunkStore {
                 mesh.pos,
                 mesh.quads.len()
             );
-            return false;
+            return Upsert::Refused;
         }
         let existing = self.by_pos.get(&mesh.pos).copied();
 
@@ -203,7 +212,7 @@ impl ChunkStore {
                             "chunk quad pool is at the device limit; dropping {:?}",
                             mesh.pos
                         );
-                        return false;
+                        return Upsert::Refused;
                     }
                 }
             }
@@ -254,7 +263,14 @@ impl ChunkStore {
         }
         self.epochs.record(mesh.pos, mesh.epoch);
         debug_assert_eq!(self.quad_alloc.used() as u64, self.quad_count);
-        true
+        self.upload_bytes += bytes.len() as u64;
+        Upsert::Applied
+    }
+
+    /// Quad bytes written to the staging belt since the last call (frame
+    /// timing log).
+    pub fn take_upload_bytes(&mut self) -> u64 {
+        std::mem::take(&mut self.upload_bytes)
     }
 
     /// Unloads a chunk: drops its mesh and forgets its epoch, so the next

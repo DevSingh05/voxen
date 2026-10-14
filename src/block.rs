@@ -115,6 +115,61 @@ impl Face {
 }
 
 impl Block {
+    /// Every block, in id order (ids are append-only).
+    pub const ALL: [Block; 12] = [
+        Block::Air,
+        Block::Grass,
+        Block::Dirt,
+        Block::Stone,
+        Block::Sand,
+        Block::Water,
+        Block::Log,
+        Block::Leaves,
+        Block::Snow,
+        Block::SnowyGrass,
+        Block::Gravel,
+        Block::Clay,
+    ];
+
+    /// Collides with the player (everything but air and water). Kept apart
+    /// from [`Block::is_opaque`]: cutout leaves (Phase 5/6) stay solid.
+    pub const fn is_solid(self) -> bool {
+        !matches!(self, Block::Air | Block::Water)
+    }
+
+    /// The crosshair raycast stops on it (air and water are looked through).
+    pub const fn is_targetable(self) -> bool {
+        self.is_solid()
+    }
+
+    /// A placed block may replace it.
+    pub const fn is_replaceable(self) -> bool {
+        matches!(self, Block::Air | Block::Water)
+    }
+
+    /// Display name for the F3 overlay and the held-item label.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Block::Air => "Air",
+            Block::Grass => "Grass",
+            Block::Dirt => "Dirt",
+            Block::Stone => "Stone",
+            Block::Sand => "Sand",
+            Block::Water => "Water",
+            Block::Log => "Log",
+            Block::Leaves => "Leaves",
+            Block::Snow => "Snow",
+            Block::SnowyGrass => "Snowy Grass",
+            Block::Gravel => "Gravel",
+            Block::Clay => "Clay",
+        }
+    }
+
+    /// Parses the `Debug` name (`"SnowyGrass"`), as used by `--script`.
+    pub fn from_debug_name(s: &str) -> Option<Block> {
+        Block::ALL.into_iter().find(|b| format!("{b:?}") == s)
+    }
+
     pub const fn layer(self) -> RenderLayer {
         match self {
             Block::Air => RenderLayer::Invisible,
@@ -181,6 +236,22 @@ mod tests {
         assert_eq!(Block::Sand as u8, 4);
         assert_eq!(Block::Water as u8, 5);
         assert_eq!(Block::Clay as u8, 11);
+    }
+
+    #[test]
+    fn gameplay_predicates() {
+        for (i, b) in Block::ALL.into_iter().enumerate() {
+            assert_eq!(b as usize, i, "ALL is in id order");
+            assert_eq!(Block::from_debug_name(&format!("{b:?}")), Some(b));
+            assert!(!b.name().is_empty() && b.name().is_ascii());
+            // Exactly the replaceable blocks are non-solid.
+            assert_eq!(b.is_solid(), !b.is_replaceable(), "{b:?}");
+            assert_eq!(b.is_targetable(), b.is_solid(), "{b:?}");
+        }
+        assert!(!Block::Air.is_solid() && !Block::Water.is_solid());
+        assert!(Block::Leaves.is_solid(), "fast leaves collide");
+        assert_eq!(Block::SnowyGrass.name(), "Snowy Grass");
+        assert_eq!(Block::from_debug_name("stone"), None, "case-sensitive");
     }
 
     #[test]
