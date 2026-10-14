@@ -5,6 +5,8 @@
 //! rather than an atlas: no bleeding between neighbors at low mip levels, and
 //! UVs can repeat across a face, which greedy meshing will need later.
 
+use crate::noise::hash32;
+
 pub const TILE: u32 = 16;
 const MIP_LEVELS: u32 = TILE.ilog2() + 1;
 
@@ -29,16 +31,9 @@ impl Tex {
     ];
 }
 
-/// Cheap deterministic integer hash (lowbias32) → value in [0, 1).
+/// Deterministic per-pixel noise in [0, 1), from the shared integer hash.
 fn noise(x: u32, y: u32, seed: u32) -> f32 {
-    let mut h =
-        x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B) ^ seed.wrapping_mul(0xC2B2_AE35);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0x846C_A68B);
-    h ^= h >> 16;
-    (h >> 8) as f32 / (1u32 << 24) as f32
+    (hash32(x, y, seed) >> 8) as f32 / (1u32 << 24) as f32
 }
 
 fn tint(base: [u8; 3], factor: f32) -> [u8; 4] {
@@ -222,6 +217,22 @@ mod tests {
     fn downsample_of_flat_color_is_unchanged() {
         let src: Vec<u8> = [200, 100, 50, 255].repeat(16);
         assert_eq!(downsample(&src, 4), [200, 100, 50, 255].repeat(4));
+    }
+
+    /// Snapshot of `noise` taken before it moved onto `noise::hash32`, so the
+    /// refactor provably leaves every texture unchanged.
+    #[test]
+    fn noise_is_unchanged() {
+        let cases = [
+            ((0, 0, 1), 6_412_156),
+            ((3, 7, 2), 13_429_662),
+            ((15, 15, 7), 13_617_272),
+            ((123_456, 987_654, 5), 10_339_099),
+            ((u32::MAX, 1, 3), 14_586_250),
+        ];
+        for ((x, y, seed), bits) in cases {
+            assert_eq!(noise(x, y, seed), bits as f32 / (1u32 << 24) as f32);
+        }
     }
 
     #[test]

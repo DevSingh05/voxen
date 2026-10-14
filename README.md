@@ -4,7 +4,7 @@ A fast, Minecraft-inspired voxel sandbox written in Rust.
 
 The goal is a refined take on the block-building genre: high frame rates, long render distances, and no garbage-collector stutter, built on a small custom engine (`wgpu` + `winit`) rather than a general-purpose game engine.
 
-> Early development. Currently: a rendered test world with a free-fly camera.
+> Early development. Currently: a 512×128×512 chunked terrain world with a free-fly camera.
 
 ## Running
 
@@ -23,12 +23,19 @@ cargo run --release
 | Ctrl | Fly faster |
 | Esc | Release mouse |
 
-FPS is shown in the window title. Set `VOXEN_VSYNC=0` to uncap it.
+FPS and visible/total chunks are shown in the window title. Set `VOXEN_VSYNC=0` to uncap it.
+
+### Headless tools
+
+```sh
+cargo run --release -- --screenshot out.png [--cam x,y,z,yaw_deg,pitch_deg] [--scene big|phase1]
+cargo run --release -- --bench [--frames N]
+```
 
 ## Roadmap
 
 - [x] Window, camera, textured blocks
-- [ ] Chunks and an efficient chunk mesher
+- [x] Chunks and an efficient chunk mesher
 - [ ] Infinite procedural terrain, generated on background threads
 - [ ] Player physics, breaking and placing blocks
 - [ ] Lighting, day/night, water, saving worlds

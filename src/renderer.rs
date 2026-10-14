@@ -1,7 +1,10 @@
-use glam::Mat4;
-use wgpu::util::DeviceExt;
+use std::time::{Duration, Instant};
 
-use crate::mesh::{MeshData, Vertex};
+use crate::camera::Camera;
+use crate::chunk::ChunkPos;
+use crate::chunk_store::{ChunkStore, Draw};
+use crate::frustum::Frustum;
+use crate::mesh::ChunkMesh;
 use crate::texture;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -9,22 +12,60 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Sky color in sRGB; converted to linear because the render target is sRGB.
 const SKY_SRGB: [f64; 3] = [0.53, 0.75, 0.96];
 
-struct GpuMesh {
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    index_count: u32,
+/// Camera uniform; must match `struct Camera` in shader.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CameraUniform {
+    view_proj: [f32; 16],
+    cam_block: [i32; 4],
+}
+
+/// What one `render` call drew, for stats and benchmarks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameInfo {
+    pub visible_chunks: u32,
+    pub draw_calls: u32,
+    pub quads: u64,
+    /// CPU time spent frustum/face culling and building the draw list.
+    pub cull_time: Duration,
+}
+
+/// Device request for the renderer: raises the storage-buffer limits to what
+/// the adapter supports (the chunk pool is one big storage buffer) and asks
+/// for `TIMESTAMP_QUERY` only when wanted *and* available.
+pub fn device_descriptor(
+    adapter: &wgpu::Adapter,
+    timestamps: bool,
+) -> wgpu::DeviceDescriptor<'static> {
+    let al = adapter.limits();
+    let wanted = if timestamps {
+        wgpu::Features::TIMESTAMP_QUERY
+    } else {
+        wgpu::Features::empty()
+    };
+    wgpu::DeviceDescriptor {
+        label: Some("voxen"),
+        required_features: adapter.features() & wanted,
+        required_limits: wgpu::Limits {
+            max_storage_buffer_binding_size: al.max_storage_buffer_binding_size,
+            max_buffer_size: al.max_buffer_size,
+            ..wgpu::Limits::default()
+        },
+        ..Default::default()
+    }
 }
 
 /// Owns all GPU resources for drawing the world. Independent of any window,
-/// so the same code renders on screen and in headless screenshots.
+/// so the same code renders on screen, in headless screenshots and benches.
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
-    camera_bind_group: wgpu::BindGroup,
     texture_bind_group: wgpu::BindGroup,
     depth_view: wgpu::TextureView,
     size: (u32, u32),
-    mesh: Option<GpuMesh>,
+    chunks: ChunkStore,
+    /// Reused every frame to avoid a per-frame allocation.
+    draws: Vec<Draw>,
 }
 
 impl Renderer {
@@ -37,31 +78,38 @@ impl Renderer {
     ) -> Self {
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
-            size: size_of::<Mat4>() as u64,
+            size: size_of::<CameraUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("camera"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+        let storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let chunk_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("chunks"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                storage(1),
+                storage(2),
+            ],
         });
-        let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera"),
-            layout: &camera_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
+        let chunks = ChunkStore::new(device, &chunk_layout, &camera_buffer);
 
         let (texture_view, sampler) = texture::create_block_textures(device, queue);
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -103,7 +151,7 @@ impl Renderer {
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blocks"),
-            bind_group_layouts: &[Some(&camera_layout), Some(&texture_layout)],
+            bind_group_layouts: &[Some(&chunk_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -113,7 +161,8 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[Some(Vertex::layout())],
+                // Vertex pulling: quads are read from a storage buffer.
+                buffers: &[],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -147,11 +196,11 @@ impl Renderer {
         Self {
             pipeline,
             camera_buffer,
-            camera_bind_group,
             texture_bind_group,
             depth_view: create_depth_view(device, width, height),
             size: (width, height),
-            mesh: None,
+            chunks,
+            draws: Vec::new(),
         }
     }
 
@@ -164,34 +213,59 @@ impl Renderer {
         self.depth_view = create_depth_view(device, width, height);
     }
 
-    pub fn upload_mesh(&mut self, device: &wgpu::Device, mesh: &MeshData) {
-        self.mesh = Some(GpuMesh {
-            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("world vertices"),
-                contents: bytemuck::cast_slice(&mesh.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
-            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("world indices"),
-                contents: bytemuck::cast_slice(&mesh.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
-            index_count: mesh.indices.len() as u32,
-        });
+    /// Uploads (or replaces) one chunk's mesh. See [`ChunkStore::upsert`].
+    pub fn upsert_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &ChunkMesh,
+    ) -> bool {
+        self.chunks.upsert(device, queue, mesh)
     }
 
+    /// Unloads a chunk's mesh. See [`ChunkStore::remove`].
+    #[allow(dead_code, reason = "Phase 3 unloads chunks")]
+    pub fn remove_chunk(&mut self, pos: ChunkPos) -> bool {
+        self.chunks.remove(pos)
+    }
+
+    pub fn chunk_store(&self) -> &ChunkStore {
+        &self.chunks
+    }
+
+    /// Culls chunks against `camera` and records the world pass into
+    /// `encoder`. `timestamps` optionally brackets the pass with GPU queries.
     pub fn render(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        view_proj: Mat4,
-    ) {
-        queue.write_buffer(
-            &self.camera_buffer,
-            0,
-            bytemuck::cast_slice(&view_proj.to_cols_array()),
-        );
+        camera: &Camera,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> FrameInfo {
+        let cull_start = Instant::now();
+        let (view_proj, cam_block) = camera.relative_view_proj(self.aspect());
+        let frustum = Frustum::from_view_proj(view_proj);
+        let cam_frac = camera.pos - cam_block.as_vec3();
+        self.draws.clear();
+        self.chunks
+            .collect_draws(&frustum, cam_block, cam_frac, &mut self.draws);
+        let info = FrameInfo {
+            draw_calls: self.draws.len() as u32,
+            quads: self
+                .draws
+                .iter()
+                .map(|d| (d.indices.len() / 6) as u64)
+                .sum(),
+            visible_chunks: count_slots(&self.draws),
+            cull_time: cull_start.elapsed(),
+        };
+
+        let uniform = CameraUniform {
+            view_proj: view_proj.to_cols_array(),
+            cam_block: cam_block.extend(0).to_array(),
+        };
+        queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
 
         let [r, g, b] = SKY_SRGB.map(srgb_to_linear);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -213,20 +287,40 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: timestamps,
             occlusion_query_set: None,
             multiview_mask: None,
         });
 
-        if let Some(mesh) = &self.mesh {
+        if !self.draws.is_empty() {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            pass.set_bind_group(0, self.chunks.bind_group(), &[]);
             pass.set_bind_group(1, &self.texture_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            pass.set_index_buffer(
+                self.chunks.index_buffer().slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            for d in &self.draws {
+                // base_vertex stays 0: the shader adds the chunk's pool offset
+                // itself, so this maps 1:1 onto indirect draws later.
+                pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
+            }
+        }
+        info
+    }
+}
+
+/// Distinct chunks in a draw list (draws of one chunk are adjacent).
+fn count_slots(draws: &[Draw]) -> u32 {
+    let mut n = 0;
+    let mut last = None;
+    for d in draws {
+        if last != Some(d.slot) {
+            n += 1;
+            last = Some(d.slot);
         }
     }
+    n
 }
 
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {

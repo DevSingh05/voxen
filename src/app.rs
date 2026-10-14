@@ -9,11 +9,10 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::camera::{Camera, FlyController};
-use crate::headless::default_camera;
 use crate::input::Input;
-use crate::mesh::build_world_mesh;
-use crate::renderer::Renderer;
-use crate::world::World;
+use crate::mesh::build_meshes;
+use crate::renderer::{FrameInfo, Renderer, device_descriptor};
+use crate::worldgen;
 
 pub fn run() -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
@@ -66,6 +65,8 @@ struct State {
     mouse_grabbed: bool,
     last_frame: Instant,
     stats: FrameStats,
+    /// Stats of the most recent frame, shown in the title.
+    last_info: FrameInfo,
 }
 
 impl State {
@@ -91,7 +92,9 @@ impl State {
             .await
             .context("no compatible GPU adapter")?;
         log::info!("GPU: {:?}", adapter.get_info());
-        let (device, queue) = adapter.request_device(&Default::default()).await?;
+        let (device, queue) = adapter
+            .request_device(&device_descriptor(&adapter, false))
+            .await?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats[0];
@@ -123,14 +126,23 @@ impl State {
             config.width,
             config.height,
         );
-        let world = World::test_scene();
-        let mesh = build_world_mesh(&world);
+        let t = Instant::now();
+        let world = worldgen::big_world();
+        let gen_time = t.elapsed();
+        let (meshes, stats) = build_meshes(&world);
+        let t = Instant::now();
+        for mesh in &meshes {
+            renderer.upsert_chunk(&device, &queue, mesh);
+        }
         log::info!(
-            "world mesh: {} vertices, {} triangles",
-            mesh.vertices.len(),
-            mesh.indices.len() / 3
+            "world: {} chunks generated in {:.0} ms; {} meshed ({} quads) in {:.0} ms; uploaded in {:.0} ms",
+            world.len(),
+            gen_time.as_secs_f64() * 1e3,
+            stats.meshed_chunks,
+            stats.quads,
+            stats.wall.as_secs_f64() * 1e3,
+            t.elapsed().as_secs_f64() * 1e3,
         );
-        renderer.upload_mesh(&device, &mesh);
 
         Ok(Self {
             window,
@@ -140,7 +152,7 @@ impl State {
             device,
             queue,
             renderer,
-            camera: default_camera(),
+            camera: Camera::from_pose(worldgen::spawn_pose()),
             controller: FlyController::default(),
             input: Input::default(),
             mouse_grabbed: false,
@@ -149,6 +161,7 @@ impl State {
                 frames: 0,
                 since: Instant::now(),
             },
+            last_info: FrameInfo::default(),
         })
     }
 
@@ -190,8 +203,12 @@ impl State {
         if let Some((fps, ms)) = self.stats.tick() {
             let p = self.camera.pos;
             self.window.set_title(&format!(
-                "voxen | {fps:.0} fps ({ms:.2} ms) | {:.1} {:.1} {:.1}",
-                p.x, p.y, p.z
+                "voxen | {fps:.0} fps ({ms:.2} ms) | chunks {}/{} | {:.1} {:.1} {:.1}",
+                self.last_info.visible_chunks,
+                self.renderer.chunk_store().len(),
+                p.x,
+                p.y,
+                p.z
             ));
         }
     }
@@ -231,9 +248,9 @@ impl State {
             ..Default::default()
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        let view_proj = self.camera.view_proj(self.renderer.aspect());
-        self.renderer
-            .render(&self.queue, &mut encoder, &view, view_proj);
+        self.last_info = self
+            .renderer
+            .render(&self.queue, &mut encoder, &view, &self.camera, None);
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         self.queue.present(frame);

@@ -1,7 +1,7 @@
 use crate::texture::Tex;
 
 /// A block type. Stored as one byte per voxel, so keep this `u8`-sized.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 #[repr(u8)]
 pub enum Block {
     #[default]
@@ -13,7 +13,11 @@ pub enum Block {
 }
 
 /// The six faces of a block, named by the axis direction they point toward.
+///
+/// The discriminant order is load-bearing: it's the 3-bit face id packed into
+/// GPU quads and the index of the shader's corner/shade tables.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum Face {
     PosX,
     NegX,
@@ -33,6 +37,21 @@ impl Face {
         Face::NegZ,
     ];
 
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Inverse of [`Face::index`]. Panics on values above 5.
+    pub const fn from_index(i: usize) -> Face {
+        Face::ALL[i]
+    }
+
+    /// The face pointing the other way. Faces come in (+, -) pairs, so this
+    /// flips the low bit of the index.
+    pub const fn opposite(self) -> Face {
+        Face::from_index(self.index() ^ 1)
+    }
+
     /// Offset to the neighboring block this face touches.
     pub const fn normal(self) -> [i32; 3] {
         match self {
@@ -46,7 +65,9 @@ impl Face {
     }
 
     /// Fixed per-face brightness, Minecraft-style. Gives blocks readable shape
-    /// before we have real lighting.
+    /// before we have real lighting. The GPU uses a copy (`SHADE` in
+    /// shader.wgsl); a test keeps the two in sync.
+    #[allow(dead_code, reason = "CPU reference for the shader's SHADE table")]
     pub const fn shade(self) -> f32 {
         match self {
             Face::PosY => 1.0,
@@ -58,6 +79,8 @@ impl Face {
 
     /// Corners of this face on a unit cube, ordered bottom-left, bottom-right,
     /// top-right, top-left as seen from outside the cube (counter-clockwise).
+    /// Mirrored by `CORNERS` in shader.wgsl; a test keeps the two in sync.
+    #[allow(dead_code, reason = "CPU reference for the shader's CORNERS table")]
     pub const fn corners(self) -> [[f32; 3]; 4] {
         match self {
             Face::PosX => [[1., 0., 1.], [1., 0., 0.], [1., 1., 0.], [1., 1., 1.]],
@@ -94,6 +117,22 @@ impl Block {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opposite_negates_the_normal() {
+        for f in Face::ALL {
+            assert_eq!(f.opposite().normal(), f.normal().map(|v| -v), "{f:?}");
+            assert_eq!(f.opposite().opposite(), f);
+        }
+    }
+
+    #[test]
+    fn face_index_roundtrips() {
+        for (i, face) in Face::ALL.into_iter().enumerate() {
+            assert_eq!(face.index(), i);
+            assert_eq!(Face::from_index(i), face);
+        }
+    }
 
     /// Every face's corners must wind counter-clockwise when viewed from
     /// outside, i.e. (b - a) x (c - a) points along the face normal.

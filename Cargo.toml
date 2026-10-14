@@ -13,6 +13,7 @@ glam = "0.33"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 log = "0.4"
 pollster = "1.0.1"
+rustc-hash = "2.1"
 wgpu = "30.0.1"
 winit = "0.30.13"
 
