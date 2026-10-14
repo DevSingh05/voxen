@@ -1,0 +1,29 @@
+[package]
+name = "voxen"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, Minecraft-inspired voxel sandbox written in Rust"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1.25", features = ["derive"] }
+env_logger = "0.11"
+glam = "0.33"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+log = "0.4"
+pollster = "1.0.1"
+wgpu = "30.0.1"
+winit = "0.30.13"
+
+# Our code stays debuggable, but dependencies (wgpu, image, ...) are optimized
+# so debug builds are still playable.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

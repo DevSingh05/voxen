@@ -1,0 +1,314 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+use crate::camera::{Camera, FlyController};
+use crate::headless::default_camera;
+use crate::input::Input;
+use crate::mesh::build_world_mesh;
+use crate::renderer::Renderer;
+use crate::world::World;
+
+pub fn run() -> anyhow::Result<()> {
+    let event_loop = EventLoop::new()?;
+    // Render continuously, like a game, instead of waiting for OS events.
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = App::default();
+    event_loop.run_app(&mut app)?;
+    app.error.map_or(Ok(()), Err)
+}
+
+#[derive(Default)]
+struct App {
+    state: Option<State>,
+    error: Option<anyhow::Error>,
+}
+
+/// Counts frames and reports the average FPS and frame time twice a second.
+struct FrameStats {
+    frames: u32,
+    since: Instant,
+}
+
+impl FrameStats {
+    fn tick(&mut self) -> Option<(f64, f64)> {
+        self.frames += 1;
+        let elapsed = self.since.elapsed();
+        (elapsed >= Duration::from_millis(500)).then(|| {
+            let fps = self.frames as f64 / elapsed.as_secs_f64();
+            let ms = elapsed.as_secs_f64() * 1000.0 / self.frames as f64;
+            *self = FrameStats {
+                frames: 0,
+                since: Instant::now(),
+            };
+            (fps, ms)
+        })
+    }
+}
+
+struct State {
+    window: Arc<Window>,
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: Renderer,
+    camera: Camera,
+    controller: FlyController,
+    input: Input,
+    mouse_grabbed: bool,
+    last_frame: Instant,
+    stats: FrameStats,
+}
+
+impl State {
+    async fn new(event_loop: &ActiveEventLoop) -> anyhow::Result<Self> {
+        let window = Arc::new(
+            event_loop.create_window(
+                Window::default_attributes()
+                    .with_title("voxen")
+                    .with_inner_size(winit::dpi::LogicalSize::new(1280, 720)),
+            )?,
+        );
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(event_loop.owned_display_handle()),
+        ));
+        let surface = instance.create_surface(window.clone())?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })
+            .await
+            .context("no compatible GPU adapter")?;
+        log::info!("GPU: {:?}", adapter.get_info());
+        let (device, queue) = adapter.request_device(&Default::default()).await?;
+
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps.formats[0];
+        // VOXEN_VSYNC=0 uncaps the frame rate for benchmarking.
+        let vsync = std::env::var("VOXEN_VSYNC").map_or(true, |v| v != "0");
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            // Render through an sRGB view so shader output is gamma-correct.
+            view_formats: vec![format.add_srgb_suffix()],
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            desired_maximum_frame_latency: 2,
+            present_mode: if vsync {
+                wgpu::PresentMode::AutoVsync
+            } else {
+                wgpu::PresentMode::AutoNoVsync
+            },
+        };
+        surface.configure(&device, &config);
+
+        let mut renderer = Renderer::new(
+            &device,
+            &queue,
+            format.add_srgb_suffix(),
+            config.width,
+            config.height,
+        );
+        let world = World::test_scene();
+        let mesh = build_world_mesh(&world);
+        log::info!(
+            "world mesh: {} vertices, {} triangles",
+            mesh.vertices.len(),
+            mesh.indices.len() / 3
+        );
+        renderer.upload_mesh(&device, &mesh);
+
+        Ok(Self {
+            window,
+            instance,
+            surface,
+            config,
+            device,
+            queue,
+            renderer,
+            camera: default_camera(),
+            controller: FlyController::default(),
+            input: Input::default(),
+            mouse_grabbed: false,
+            last_frame: Instant::now(),
+            stats: FrameStats {
+                frames: 0,
+                since: Instant::now(),
+            },
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return; // minimized
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.renderer.resize(&self.device, width, height);
+    }
+
+    fn set_mouse_grab(&mut self, grab: bool) {
+        if grab {
+            // macOS supports Locked; other platforms may only support Confined.
+            let result = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
+            if let Err(e) = result {
+                log::warn!("could not grab cursor: {e}");
+                return;
+            }
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+        }
+        self.window.set_cursor_visible(!grab);
+        self.mouse_grabbed = grab;
+    }
+
+    fn update(&mut self) {
+        let now = Instant::now();
+        // Clamp so a long stall (window drag, breakpoint) doesn't teleport us.
+        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
+        self.last_frame = now;
+        self.controller.update(&mut self.camera, &self.input, dt);
+
+        if let Some((fps, ms)) = self.stats.tick() {
+            let p = self.camera.pos;
+            self.window.set_title(&format!(
+                "voxen | {fps:.0} fps ({ms:.2} ms) | {:.1} {:.1} {:.1}",
+                p.x, p.y, p.z
+            ));
+        }
+    }
+
+    fn render(&mut self) {
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            // Window hidden or GPU busy: skip this frame.
+            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => return,
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                drop(frame);
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                match self.instance.create_surface(self.window.clone()) {
+                    Ok(surface) => {
+                        self.surface = surface;
+                        self.surface.configure(&self.device, &self.config);
+                    }
+                    Err(e) => log::error!("failed to recreate surface: {e}"),
+                }
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                log::error!("surface validation error");
+                return;
+            }
+        };
+
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.config.format.add_srgb_suffix()),
+            ..Default::default()
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let view_proj = self.camera.view_proj(self.renderer.aspect());
+        self.renderer
+            .render(&self.queue, &mut encoder, &view, view_proj);
+        self.queue.submit([encoder.finish()]);
+        self.window.pre_present_notify();
+        self.queue.present(frame);
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        match pollster::block_on(State::new(event_loop)) {
+            Ok(state) => {
+                state.window.request_redraw();
+                self.state = Some(state);
+            }
+            Err(e) => {
+                self.error = Some(e);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => state.resize(size.width, size.height),
+            WindowEvent::Focused(false) => {
+                state.input.clear();
+                state.set_mouse_grab(false);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if !state.mouse_grabbed {
+                    state.set_mouse_grab(true);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state: key_state,
+                        repeat,
+                        ..
+                    },
+                ..
+            } => {
+                if code == KeyCode::Escape && key_state == ElementState::Pressed && !repeat {
+                    state.set_mouse_grab(false);
+                }
+                state.input.key(code, key_state);
+            }
+            WindowEvent::RedrawRequested => {
+                state.update();
+                state.render();
+                state.window.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        // Raw mouse deltas: unaffected by OS acceleration or the cursor
+        // hitting the screen edge.
+        if let (Some(state), DeviceEvent::MouseMotion { delta: (dx, dy) }) =
+            (self.state.as_mut(), event)
+            && state.mouse_grabbed
+        {
+            state.controller.look(&mut state.camera, dx, dy);
+        }
+    }
+}
