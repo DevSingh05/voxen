@@ -1,0 +1,30 @@
+# Block light from glowstone (15) and the lamp (14) (Phase 5a). In a sealed
+# room: 15/14/13 at distance 0/1/2 from glowstone (its own cell reads its
+# emission), the lamp's field, and removing the glowstone keeps the lamp's
+# light. Then the same blocks on the surface at midnight and at noon.
+spawn
+fill 6 67 6 22 90 22 Air
+fill 6 40 6 22 66 22 Stone
+fill 10 50 10 18 54 18 Air
+expect light 14 52 14 0 0
+set 12 52 12 Glowstone
+expect light 12 52 12 0 15
+expect light 13 52 12 0 14
+expect light 14 52 12 0 13
+set 16 52 16 Lamp
+expect light 16 51 16 0 13
+expect light 16 50 16 0 12
+set 12 52 12 Air
+expect light 12 52 12 0 6
+expect light 13 52 12 0 7
+tp 10.5 50 10.5 45 10
+shot shots/light_emitters_room.png
+# On the plateau: glowstone and a lamp, night and day.
+set 12 67 12 Glowstone
+set 17 67 15 Lamp
+mode fly
+tp 6.5 70 6.5 45 -25
+time 00:00
+shot shots/light_emitters_midnight.png
+time 12:00
+shot shots/light_emitters_noon.png

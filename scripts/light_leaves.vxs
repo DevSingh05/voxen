@@ -1,0 +1,22 @@
+# Leaves attenuate sky light by 1 per block and render as cutout (Phase 5a):
+# a leaf under open sky is 14, a leaf under a leaf 13, the ground under the
+# canopy darker. Fancy (cutout) and fast leaves, and AO off.
+spawn
+fill 36 67 -12 60 90 12 Air
+fill 36 60 -12 60 66 12 Grass
+fill 44 70 -4 52 70 4 Leaves
+fill 47 71 -1 49 71 1 Leaves
+expect light 48 71 0 14 0
+expect light 48 70 0 13 0
+expect light 44 70 -4 14 0
+expect light 48 69 0 12 0
+expect light 48 72 0 15 0
+tp 40.5 67 0.5 0 15
+leaves fancy
+shot shots/light_leaves_fancy.png
+leaves fast
+expect light 48 70 0 13 0
+shot shots/light_leaves_fast.png
+leaves fancy
+ao off
+shot shots/light_leaves_noao.png

@@ -222,6 +222,9 @@ struct State {
     input: Input,
     play: PlayOpts,
     mouse_grabbed: bool,
+    /// A Shift key is down (F6 goes back an hour); tracked whether or not
+    /// the mouse is grabbed.
+    shift: bool,
     show_hud: bool,
     show_debug: bool,
     last_frame: Instant,
@@ -343,7 +346,12 @@ impl State {
             yaw_deg: worldgen::spawn_pose(&generator).yaw_deg,
             pitch_deg: -10.0,
         };
-        let session = Session::new(streamer, spawn).with_generator(generator);
+        let mut session = Session::new(streamer, spawn).with_generator(generator);
+        session.sim.day = crate::sim::time::DayClock::new(
+            opts.time.unwrap_or(crate::sim::time::PLAY_START),
+            opts.day_minutes,
+        );
+        session.set_graphics(opts.gfx);
         let refresh_mhz = window
             .current_monitor()
             .and_then(|m| m.refresh_rate_millihertz())
@@ -376,6 +384,7 @@ impl State {
             input: Input::default(),
             play,
             mouse_grabbed: false,
+            shift: false,
             show_hud: true,
             show_debug: false,
             last_frame: Instant::now(),
@@ -777,6 +786,8 @@ impl State {
             beginning_of_pass_write_index: Some(0),
             end_of_pass_write_index: Some(1),
         });
+        self.renderer
+            .set_environment(&self.session.environment(self.session.clock.alpha()));
         self.last_info = self.renderer.render(
             &self.queue,
             &mut encoder,
@@ -884,6 +895,9 @@ impl ApplicationHandler for App {
                     },
                 ..
             } => {
+                if matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+                    state.shift = key_state == ElementState::Pressed;
+                }
                 if key_state == ElementState::Pressed && !repeat {
                     match code {
                         KeyCode::Escape => state.set_mouse_grab(false),
@@ -891,6 +905,24 @@ impl ApplicationHandler for App {
                         KeyCode::Equal | KeyCode::NumpadAdd => state.change_radius(2),
                         keys::HIDE_HUD => state.show_hud = !state.show_hud,
                         keys::DEBUG => state.show_debug = !state.show_debug,
+                        keys::TIME_SKIP => {
+                            let h = if state.shift { -1 } else { 1 };
+                            state.session.sim.day.skip_hours(h);
+                        }
+                        keys::TIME_PAUSE => {
+                            let day = &mut state.session.sim.day;
+                            day.paused = !day.paused;
+                        }
+                        keys::TOGGLE_AO | keys::TOGGLE_LEAVES | keys::BRIGHTNESS => {
+                            let mut g = state.session.gfx;
+                            match code {
+                                keys::TOGGLE_AO => g.ao = !g.ao,
+                                keys::TOGGLE_LEAVES => g.fancy_leaves = !g.fancy_leaves,
+                                _ => g.cycle_brightness(),
+                            }
+                            state.session.set_graphics(g);
+                            log::info!("graphics: {g:?}");
+                        }
                         _ => {}
                     }
                 }

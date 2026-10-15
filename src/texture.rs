@@ -27,10 +27,18 @@ pub enum Tex {
     SnowyGrassSide,
     Gravel,
     Clay,
+    Glowstone,
+    Lamp,
+    /// Leaves with see-through gaps (alpha 0) for the fancy-leaves cutout
+    /// pass; same colours as `Leaves`, whose opaque tile fast leaves keep.
+    LeavesCutout,
+    /// Sky only (read with `textureLoad` in `fs_sky`), never on a block.
+    Sun,
+    Moon,
 }
 
 impl Tex {
-    pub const ALL: [Tex; 13] = [
+    pub const ALL: [Tex; 18] = [
         Tex::GrassTop,
         Tex::GrassSide,
         Tex::Dirt,
@@ -44,6 +52,11 @@ impl Tex {
         Tex::SnowyGrassSide,
         Tex::Gravel,
         Tex::Clay,
+        Tex::Glowstone,
+        Tex::Lamp,
+        Tex::LeavesCutout,
+        Tex::Sun,
+        Tex::Moon,
     ];
 }
 
@@ -111,6 +124,85 @@ fn log_top_pixel(x: u32, y: u32) -> [u8; 4] {
     tint([160, 130, 84], f * (0.93 + 0.1 * noise(x, y, 15)))
 }
 
+/// Whether a leaves pixel is a gap: darker in the opaque tile, a hole in
+/// the cutout one.
+fn leaves_gap(x: u32, y: u32) -> bool {
+    noise(x, y, 16) < 0.2
+}
+
+fn leaves_pixel(x: u32, y: u32) -> [u8; 4] {
+    let f = if leaves_gap(x, y) {
+        0.6
+    } else {
+        0.85 + 0.25 * noise(x, y, 17)
+    };
+    tint([58, 120, 40], f)
+}
+
+fn glowstone_pixel(x: u32, y: u32) -> [u8; 4] {
+    // Warm crystal blotches (a tone per 2×2 cluster) split by thin dark
+    // cracks that wander along jittered grid lines.
+    const TONES: [[u8; 3]; 3] = [[255, 214, 120], [232, 170, 80], [255, 240, 180]];
+    let crack_v = (x + hash32(0, y / 4, 24) % 2).is_multiple_of(5) && noise(x / 5, y, 25) > 0.4;
+    let crack_h = (y + hash32(x / 4, 0, 26) % 2).is_multiple_of(5) && noise(x, y / 5, 27) > 0.4;
+    if crack_v || crack_h {
+        return tint([150, 100, 50], 0.9 + 0.15 * noise(x, y, 28));
+    }
+    let tone = TONES[(hash32(x / 2, y / 2, 23) % 3) as usize];
+    tint(tone, 0.94 + 0.08 * noise(x, y, 29))
+}
+
+fn lamp_pixel(x: u32, y: u32) -> [u8; 4] {
+    // A 2-px wood frame with a cross bar, framing 4 warm panes that are
+    // brightest at their centres.
+    let frame = !(2..14).contains(&x) || !(2..14).contains(&y);
+    let bar = (7..9).contains(&x) || (7..9).contains(&y);
+    if frame || bar {
+        return tint([96, 62, 36], 0.88 + 0.2 * noise(x, y, 30));
+    }
+    let centre = |v: u32| if v < 8 { 4.5 } else { 10.5 };
+    let (dx, dy) = (x as f32 - centre(x), y as f32 - centre(y));
+    let d = ((dx * dx + dy * dy).sqrt() / 3.5).min(1.0);
+    let lerp = |a: f32, b: f32| (a + (b - a) * d).round() as u8;
+    [
+        lerp(255.0, 255.0),
+        lerp(225.0, 190.0),
+        lerp(150.0, 90.0),
+        255,
+    ]
+}
+
+/// The sun: a square pixel-art disc on transparency, hottest in the middle:
+/// concentric square rings (Chebyshev distance from the centre) from a
+/// near-white core out to a 1-px orange rim, so it reads as a light source
+/// rather than a flat sticker.
+fn sun_pixel(x: u32, y: u32) -> [u8; 4] {
+    // Distance 0 is the central 2×2.
+    let d = (x as i32 * 2 - 15).abs().max((y as i32 * 2 - 15).abs()) / 2;
+    match d {
+        0..=1 => [255, 253, 240, 255],
+        2..=3 => [255, 248, 215, 255],
+        4 => [255, 236, 175, 255],
+        5 => [255, 214, 130, 255],
+        _ => [0, 0, 0, 0],
+    }
+}
+
+/// The moon: a pale 10×10 disc with its corners cut and three craters.
+fn moon_pixel(x: u32, y: u32) -> [u8; 4] {
+    let inside = (3..13).contains(&x) && (3..13).contains(&y);
+    let corner = (x == 3 || x == 12) && (y == 3 || y == 12);
+    if !inside || corner {
+        return [0, 0, 0, 0];
+    }
+    let crater = matches!((x, y), (5..=6, 5..=6) | (9..=10, 7..=8) | (6, 10) | (7, 10));
+    if crater {
+        [170, 175, 195, 255]
+    } else {
+        [220, 225, 240, 255]
+    }
+}
+
 /// RGBA8 sRGB pixels for one tile.
 pub fn generate_tile(tex: Tex) -> Vec<u8> {
     let mut out = Vec::with_capacity((TILE * TILE * 4) as usize);
@@ -138,15 +230,14 @@ pub fn generate_tile(tex: Tex) -> Vec<u8> {
                 Tex::Water => water_pixel(x, y),
                 Tex::LogSide => log_side_pixel(x, y),
                 Tex::LogTop => log_top_pixel(x, y),
-                Tex::Leaves => {
-                    // Opaque "fast leaves": ~20% darker pixels read as gaps.
-                    let gap = noise(x, y, 16) < 0.2;
-                    let f = if gap {
-                        0.6
-                    } else {
-                        0.85 + 0.25 * noise(x, y, 17)
-                    };
-                    tint([58, 120, 40], f)
+                // Opaque "fast leaves": ~20% darker pixels read as gaps.
+                Tex::Leaves => leaves_pixel(x, y),
+                Tex::LeavesCutout => {
+                    let mut p = leaves_pixel(x, y);
+                    if leaves_gap(x, y) {
+                        p[3] = 0;
+                    }
+                    p
                 }
                 Tex::Snow => snow_pixel(x, y),
                 Tex::SnowyGrassSide => {
@@ -165,6 +256,10 @@ pub fn generate_tile(tex: Tex) -> Vec<u8> {
                     tint(tone, 0.9 + 0.15 * noise(x, y, 21))
                 }
                 Tex::Clay => tint([160, 166, 178], 0.96 + 0.08 * noise(x, y, 22)),
+                Tex::Glowstone => glowstone_pixel(x, y),
+                Tex::Lamp => lamp_pixel(x, y),
+                Tex::Sun => sun_pixel(x, y),
+                Tex::Moon => moon_pixel(x, y),
             };
             out.extend_from_slice(&px);
         }
@@ -218,6 +313,91 @@ pub fn downsample(src: &[u8], size: u32) -> Vec<u8> {
     out
 }
 
+/// Fraction of texels an alpha test at 0.5 keeps (alpha ≥ 128).
+pub fn coverage(rgba: &[u8]) -> f32 {
+    let n = rgba.len() / 4;
+    rgba.chunks(4).filter(|p| p[3] >= 128).count() as f32 / n.max(1) as f32
+}
+
+/// Halves a cutout (alpha-tested) RGBA8 sRGB image. Colour is averaged in
+/// linear space weighted by alpha, so the transparent texels' colour never
+/// bleeds in; alpha is averaged and then scaled (Castaño's coverage
+/// preservation) so that the fraction of texels passing the 0.5 alpha test
+/// stays `target`. A plain average would let distant leaves thin out to
+/// nothing as the mips go.
+pub fn downsample_cutout(src: &[u8], size: u32, target: f32) -> Vec<u8> {
+    let half = size / 2;
+    let mut rgb = Vec::with_capacity((half * half) as usize);
+    let mut alpha = Vec::with_capacity((half * half) as usize);
+    for y in 0..half {
+        for x in 0..half {
+            let mut sum = [0f32; 3];
+            let (mut wsum, mut plain) = (0f32, [0f32; 3]);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let i = (((y * 2 + dy) * size + x * 2 + dx) * 4) as usize;
+                let a = src[i + 3] as f32 / 255.0;
+                for c in 0..3 {
+                    let l = srgb_to_linear(src[i + c]);
+                    sum[c] += l * a;
+                    plain[c] += l / 4.0;
+                }
+                wsum += a;
+            }
+            let c = if wsum > 0.0 {
+                sum.map(|v| v / wsum)
+            } else {
+                plain
+            };
+            rgb.push(c);
+            alpha.push(wsum / 4.0);
+        }
+    }
+    // Averages of binary alpha tie a lot; a tiny deterministic jitter (0.1%)
+    // ranks tied texels so exactly the wanted number passes.
+    for (i, a) in alpha.iter_mut().enumerate() {
+        *a *= 1.0 + 1e-3 * (hash32(i as u32, size, 31) >> 8) as f32 / (1u32 << 24) as f32;
+    }
+    // Scale alpha by k so the n = round(target · count) largest texels
+    // reach 0.5: k = 0.5 / (the n-th largest alpha).
+    let mut sorted: Vec<f32> = alpha.iter().copied().filter(|&a| a > 0.0).collect();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let n = (target * alpha.len() as f32).round() as usize;
+    let k = match n {
+        0 => 1.0,
+        n => 0.5 / sorted.get(n - 1).or(sorted.last()).copied().unwrap_or(1.0),
+    };
+    let mut out = Vec::with_capacity(alpha.len() * 4);
+    for (c, a) in rgb.iter().zip(&alpha) {
+        out.extend(c.map(linear_to_srgb));
+        // At the threshold, round up so the n-th texel passes (≥ 128).
+        let v = (a * k).clamp(0.0, 1.0) * 255.0;
+        out.push(if (a * k - 0.5).abs() < 1e-6 {
+            128
+        } else {
+            v.round() as u8
+        });
+    }
+    out
+}
+
+/// The mip chain of one layer, level 0 first.
+pub fn mip_chain(tex: Tex) -> Vec<Vec<u8>> {
+    let mut levels = vec![generate_tile(tex)];
+    let target = coverage(&levels[0]);
+    let mut size = TILE;
+    while size > 1 {
+        let prev = levels.last().expect("level 0 exists");
+        let next = if tex == Tex::LeavesCutout {
+            downsample_cutout(prev, size, target)
+        } else {
+            downsample(prev, size)
+        };
+        levels.push(next);
+        size /= 2;
+    }
+    levels
+}
+
 /// Creates the block texture array (with mipmaps) and its sampler.
 pub fn create_block_textures(
     device: &wgpu::Device,
@@ -239,9 +419,9 @@ pub fn create_block_textures(
     });
 
     for tex in Tex::ALL {
-        let mut pixels = generate_tile(tex);
-        let mut size = TILE;
-        for mip in 0..MIP_LEVELS {
+        for (mip, pixels) in mip_chain(tex).iter().enumerate() {
+            let mip = mip as u32;
+            let size = TILE >> mip;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -253,7 +433,7 @@ pub fn create_block_textures(
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &pixels,
+                pixels,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(size * 4),
@@ -265,10 +445,6 @@ pub fn create_block_textures(
                     depth_or_array_layers: 1,
                 },
             );
-            if size > 1 {
-                pixels = downsample(&pixels, size);
-                size /= 2;
-            }
         }
     }
 
@@ -295,16 +471,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiles_are_full_size_and_only_water_is_translucent() {
+    fn tiles_are_full_size_and_only_some_have_alpha() {
         for tex in Tex::ALL {
             let px = generate_tile(tex);
             assert_eq!(px.len(), (TILE * TILE * 4) as usize);
-            if tex == Tex::Water {
-                assert!(px.chunks(4).all(|p| (150..=190).contains(&p[3])));
-            } else {
-                assert!(px.chunks(4).all(|p| p[3] == 255), "{tex:?}");
+            match tex {
+                Tex::Water => assert!(px.chunks(4).all(|p| (150..=190).contains(&p[3]))),
+                // Cutout and sky tiles: fully opaque or fully transparent.
+                Tex::LeavesCutout | Tex::Sun | Tex::Moon => {
+                    assert!(px.chunks(4).all(|p| p[3] == 0 || p[3] == 255), "{tex:?}");
+                    assert!(px.chunks(4).any(|p| p[3] == 0), "{tex:?}");
+                }
+                _ => assert!(px.chunks(4).all(|p| p[3] == 255), "{tex:?}"),
             }
         }
+    }
+
+    /// The cutout tile is the opaque leaves tile with holes, so fast leaves
+    /// (which keep `Leaves`) look exactly like Phase 4.
+    #[test]
+    fn cutout_leaves_match_opaque_leaves() {
+        let (a, b) = (generate_tile(Tex::Leaves), generate_tile(Tex::LeavesCutout));
+        let holes = b.chunks(4).filter(|p| p[3] == 0).count();
+        assert!((20..=90).contains(&holes), "{holes} holes");
+        for (pa, pb) in a.chunks(4).zip(b.chunks(4)) {
+            assert_eq!(pa[..3], pb[..3]);
+        }
+    }
+
+    /// Coverage-preserving mips keep the alpha-tested fraction of the
+    /// cutout leaves within one texel of level 0 at every level.
+    #[test]
+    fn cutout_mips_preserve_coverage() {
+        let chain = mip_chain(Tex::LeavesCutout);
+        assert_eq!(chain.len() as u32, MIP_LEVELS);
+        let c0 = coverage(&chain[0]);
+        for (level, px) in chain.iter().enumerate() {
+            let texels = (px.len() / 4) as f32;
+            let c = coverage(px);
+            assert!(
+                (c - c0).abs() <= 1.0 / texels + 1e-6,
+                "level {level}: {c} vs {c0}"
+            );
+        }
+        // Alpha-weighted colour: a 2×2 block with one opaque texel keeps
+        // exactly that texel's colour (the holes' colour never bleeds in).
+        let mut src = vec![0u8; 16];
+        src[..4].copy_from_slice(&[200, 100, 50, 255]);
+        let out = downsample_cutout(&src, 2, 1.0);
+        assert_eq!(out[..3], [200, 100, 50]);
+        assert!(out[3] >= 128, "coverage 1 keeps it");
     }
 
     /// One pixel per Phase 3 tile, so recipe changes are deliberate.
@@ -329,7 +545,26 @@ mod tests {
         .map(|&t| px(t, 5, 9))
         .collect();
         assert_eq!(snap, SNAPSHOT);
+        // Phase 5a tiles: a hash of every pixel.
+        let hash = |t: Tex| {
+            generate_tile(t)
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                    (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+                })
+        };
+        let got: Vec<u64> = [Tex::Glowstone, Tex::Lamp, Tex::Sun, Tex::Moon]
+            .map(hash)
+            .to_vec();
+        assert_eq!(got, PHASE5A_HASHES, "update deliberately: {got:#x?}");
     }
+
+    const PHASE5A_HASHES: [u64; 4] = [
+        0xed6e4ad23361cb59,
+        0x4279371d54001c53,
+        0x93605e24a856c0dd,
+        0x0cf03d37cf036c0d,
+    ];
 
     const SNAPSHOT: [[u8; 4]; 8] = [
         [28, 78, 191, 180],

@@ -4,15 +4,20 @@
 //! neighbourhood with 27 refcount bumps instead of a copy on the main thread
 //! ([`World::mesh_plan`]). Edits go through `Arc::make_mut`, which copies a
 //! chunk only while a worker still holds the old one: copy-on-write.
+//!
+//! Light (Phase 5a) lives in a second map of `Arc<ChunkLight>` beside the
+//! blocks, so relighting never copies blocks a mesh job still holds.
 
 use std::sync::Arc;
 
 use glam::{IVec3, UVec3};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::block::{Block, Face};
 use crate::chunk::{CHUNK_SIZE, Chunk, ChunkPos, ColumnPos, local_index, split};
+use crate::light::{ChunkLight, MAX_LEVEL};
 use crate::mesh::{MeshInput, PADDED, padded_index};
+use crate::settings::MeshOpts;
 
 /// Everything below this chunk Y is solid, immutable stone: no chunk is ever
 /// stored there, `get_block` reads `Stone`, edits are refused and the mesher
@@ -51,6 +56,35 @@ fn missing_block(pos: ChunkPos) -> Block {
     }
 }
 
+/// The world's chunks by position.
+pub type ChunkMap = FxHashMap<ChunkPos, Arc<Chunk>>;
+/// The world's light by chunk position.
+pub type LightMap = FxHashMap<ChunkPos, Arc<ChunkLight>>;
+
+/// The packed light (`sky << 4 | block`) every voxel of an absent chunk
+/// at `pos` reads as: open sky inside the world (unlit or unloaded, the
+/// Phase 4 look) and above it, darkness below the floor.
+fn missing_light(pos: ChunkPos) -> u8 {
+    if below_floor(pos) { 0 } else { MAX_LEVEL << 4 }
+}
+
+/// Per block id: the packed light an opaque voxel shows its neighbours'
+/// faces (no sky, its emission as block light), or `None` if not opaque.
+const OPAQUE_LIGHT: [Option<u8>; 256] = {
+    let mut t = [Some(0u8); 256];
+    let mut i = 0;
+    while i < Block::ALL.len() {
+        let b = Block::ALL[i];
+        t[i] = if b.light_opacity() >= MAX_LEVEL {
+            Some(b.emission())
+        } else {
+            None
+        };
+        i += 1;
+    }
+    t
+};
+
 /// What meshing chunk `pos` needs, decided on the main thread in O(1).
 #[allow(
     clippy::large_enum_variant,
@@ -64,6 +98,10 @@ pub enum MeshPlan {
     Empty { epoch: u64 },
     /// Faces are possible: mesh this neighbourhood (on a worker).
     Job(Neighbourhood),
+    /// The world requires light ([`World::streamed`]) and a loaded chunk
+    /// of the neighbourhood has none yet: wait. Meshing now would show it
+    /// as open sky (full-bright caves).
+    Unlit,
 }
 
 /// Owned, `Send` capture of a chunk and its 26 neighbours, stamped with the
@@ -73,6 +111,9 @@ pub struct Neighbourhood {
     pub pos: ChunkPos,
     pub epoch: u64,
     chunks: [Option<Arc<Chunk>>; 27],
+    /// Their light (`None` = unlit or absent: reads as [`missing_light`]).
+    lights: [Option<Arc<ChunkLight>>; 27],
+    opts: MeshOpts,
 }
 
 impl Neighbourhood {
@@ -141,11 +182,90 @@ impl Neighbourhood {
             }
         }
 
+        let light = self.light_snapshot(&blocks);
         MeshInput {
             pos,
             epoch: self.epoch,
             blocks,
+            light,
+            opts: self.opts,
         }
+    }
+
+    /// The padded light snapshot, `sky << 4 | block` per voxel, with opaque
+    /// voxels written as their effective value (no sky, their emission), so
+    /// the mesher never sees "don't care" levels.
+    fn light_snapshot(
+        &self,
+        blocks: &[Block; crate::mesh::PADDED_VOLUME],
+    ) -> Box<[u8; crate::mesh::PADDED_VOLUME]> {
+        let pos = self.pos;
+        let n = CHUNK_SIZE as usize;
+        let mut light = MeshInput::empty_light();
+        let full = ChunkLight::FULL_SKY;
+        let centre = self.lights[nb_index(0, 0, 0)].as_deref().unwrap_or(&full);
+        match (&centre.sky, &centre.block) {
+            (crate::light::Nibbles::Uniform(s), crate::light::Nibbles::Uniform(b)) => {
+                let v = s << 4 | b;
+                for y in 0..n {
+                    for z in 0..n {
+                        let dst = padded_index(1, y + 1, z + 1);
+                        light[dst..dst + n].fill(v);
+                    }
+                }
+            }
+            (sky, block) => {
+                for y in 0..n {
+                    for z in 0..n {
+                        let src = local_index(UVec3::new(0, y as u32, z as u32));
+                        let dst = padded_index(1, y + 1, z + 1);
+                        for x in 0..n {
+                            light[dst + x] = sky.get(src + x) << 4 | block.get(src + x);
+                        }
+                    }
+                }
+            }
+        }
+        let axis = |p: usize| -> (i32, u32) {
+            let d = if p == 0 {
+                -1
+            } else if p == PADDED - 1 {
+                1
+            } else {
+                0
+            };
+            (d, (p as i32 - 1).rem_euclid(CHUNK_SIZE) as u32)
+        };
+        for y in 0..PADDED {
+            let y_border = y == 0 || y == PADDED - 1;
+            for z in 0..PADDED {
+                let z_border = z == 0 || z == PADDED - 1;
+                let mut write = |x: usize| {
+                    let ((dx, lx), (dy, ly), (dz, lz)) = (axis(x), axis(y), axis(z));
+                    let i = nb_index(dx, dy, dz);
+                    let v = match (&self.chunks[i], self.lights[i].as_deref()) {
+                        (Some(_), Some(l)) => {
+                            let li = local_index(UVec3::new(lx, ly, lz));
+                            l.sky.get(li) << 4 | l.block.get(li)
+                        }
+                        _ => missing_light(pos.offset(IVec3::new(dx, dy, dz))),
+                    };
+                    light[padded_index(x, y, z)] = v;
+                };
+                if y_border || z_border {
+                    (0..PADDED).for_each(&mut write);
+                } else {
+                    write(0);
+                    write(PADDED - 1);
+                }
+            }
+        }
+        for (l, b) in light.iter_mut().zip(blocks.iter()) {
+            if let Some(v) = OPAQUE_LIGHT[*b as usize] {
+                *l = v;
+            }
+        }
+        light
     }
 }
 
@@ -155,6 +275,8 @@ impl Neighbourhood {
 pub struct DirtyChunks {
     chunks: [ChunkPos; 8],
     len: usize,
+    /// The block before the edit (the relight needs it).
+    pub old: Block,
 }
 
 impl DirtyChunks {
@@ -166,6 +288,16 @@ impl DirtyChunks {
 #[derive(Default)]
 pub struct World {
     chunks: FxHashMap<ChunkPos, Arc<Chunk>>,
+    /// Light per chunk. A chunk without an entry is unlit: it reads as open
+    /// sky when meshed (tiny scenes and tests that never run a light pass),
+    /// unless `light_required`.
+    lights: FxHashMap<ChunkPos, Arc<ChunkLight>>,
+    /// Missing light is an error, not open sky: `mesh_plan` answers
+    /// [`MeshPlan::Unlit`] and the edit relight refuses. Set for streamed
+    /// worlds, whose every chunk gets light before it may be meshed.
+    light_required: bool,
+    /// Settings baked into mesh snapshots (leaves mode).
+    mesh_opts: MeshOpts,
     /// Bumped on every change to any chunk (edit, insert, remove). Snapshots
     /// are stamped with it, so of two meshes for one position the higher
     /// epoch saw newer data for all 27 chunks it read, whatever happened in
@@ -173,15 +305,33 @@ pub struct World {
     /// never wraps in practice, so plain `<` is a correct comparison.
     epoch: u64,
     /// Columns changed by [`World::set_block`] since their chunks were
-    /// loaded. Recorded here, not by each caller, so every write path
-    /// (player edits, scripts, later water/light/save loading) survives
-    /// unloading; the streamer drains it with [`World::take_column_edited`].
-    edited_columns: FxHashSet<ColumnPos>,
+    /// loaded, with the epoch of the last edit. Recorded here, not by each
+    /// caller, so every write path (player edits, scripts, later saves)
+    /// survives unloading; the streamer drains it with
+    /// [`World::take_column_edited`] and checks light results against it
+    /// ([`World::last_edit_epoch`]).
+    edited_columns: FxHashMap<ColumnPos, u64>,
 }
 
 impl World {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A world for the streamer: missing light is never read as open sky
+    /// (see `light_required`), so a meshing path that skips the light stage
+    /// (a later insert path, disk loads) waits instead of showing full-bright
+    /// caves.
+    pub fn streamed() -> Self {
+        Self {
+            light_required: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether missing light is an error ([`World::streamed`]).
+    pub fn light_required(&self) -> bool {
+        self.light_required
     }
 
     /// Inserts or replaces a chunk, returning the old one. Chunks below the
@@ -205,12 +355,76 @@ impl World {
             return None;
         }
         self.epoch += 1;
+        // A freshly inserted chunk has no light until its column's job lands.
+        self.lights.remove(&pos);
         self.chunks.insert(pos, chunk)
     }
 
     pub fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Arc<Chunk>> {
         self.epoch += 1;
+        self.lights.remove(&pos);
         self.chunks.remove(&pos)
+    }
+
+    /// The chunk's light, `None` if unlit.
+    pub fn light(&self, pos: ChunkPos) -> Option<&Arc<ChunkLight>> {
+        self.lights.get(&pos)
+    }
+
+    /// Replaces a loaded chunk's light (a light job's result). Bumps the
+    /// epoch, so meshes snapshotted before are older than any after.
+    pub fn set_light(&mut self, pos: ChunkPos, light: Arc<ChunkLight>) {
+        debug_assert!(self.chunks.contains_key(&pos), "lighting absent {pos:?}");
+        self.epoch += 1;
+        self.lights.insert(pos, light);
+    }
+
+    /// The block and light maps, split for the edit relight view.
+    pub fn light_parts_mut(&mut self) -> (&ChunkMap, &mut LightMap) {
+        (&self.chunks, &mut self.lights)
+    }
+
+    /// Advances the epoch after an in-place relight.
+    pub fn bump_epoch(&mut self) {
+        self.epoch += 1;
+    }
+
+    /// The effective `(sky, block)` light at world block `p`: open sky above
+    /// the top, darkness below the floor, `None` where the chunk is
+    /// unloaded or unlit. F3 and `expect light` read it.
+    pub fn light_at(&self, p: IVec3) -> Option<(u8, u8)> {
+        let (c, l) = split(p);
+        if above_top(c) {
+            return Some((MAX_LEVEL, 0));
+        }
+        if below_floor(c) {
+            return Some((0, 0));
+        }
+        let light = self.lights.get(&c)?;
+        let chunk = self.chunks.get(&c)?;
+        Some(light.effective(chunk.get(l), local_index(l)))
+    }
+
+    /// Light storage: (dense sky chunks, dense block chunks, heap bytes).
+    pub fn light_storage(&self) -> (usize, usize, u64) {
+        let (mut sky, mut block, mut bytes) = (0, 0, 0u64);
+        for l in self.lights.values() {
+            sky += l.sky.is_dense() as usize;
+            block += l.block.is_dense() as usize;
+            bytes += l.heap_bytes() as u64 + size_of::<ChunkLight>() as u64;
+        }
+        (sky, block, bytes + self.lights.capacity() as u64 * 24)
+    }
+
+    /// Settings baked into mesh snapshots.
+    pub fn mesh_opts(&self) -> MeshOpts {
+        self.mesh_opts
+    }
+
+    /// Changes the settings baked into meshes. The caller remeshes
+    /// (`Streamer::set_mesh_opts`).
+    pub fn set_mesh_opts(&mut self, opts: MeshOpts) {
+        self.mesh_opts = opts;
     }
 
     /// Makes room for `chunks` in total without rehashing (a rehash of a big
@@ -218,6 +432,8 @@ impl World {
     pub fn reserve(&mut self, chunks: usize) {
         self.chunks
             .reserve(chunks.saturating_sub(self.chunks.len()));
+        self.lights
+            .reserve(chunks.saturating_sub(self.lights.len()));
     }
 
     /// Allocated map entries, for memory estimates.
@@ -233,6 +449,11 @@ impl World {
     #[allow(dead_code, reason = "used by tests; Phase 4 queries it")]
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
         self.chunks.get(&pos).map(|c| &**c)
+    }
+
+    /// The shared chunk, for capturing light jobs.
+    pub fn chunk_arc(&self, pos: ChunkPos) -> Option<&Arc<Chunk>> {
+        self.chunks.get(&pos)
     }
 
     pub fn chunks(&self) -> impl Iterator<Item = (ChunkPos, &Chunk)> {
@@ -311,9 +532,12 @@ impl World {
     /// neighbours for Phase 5 AO), not just face adjacency.
     pub fn set_block(&mut self, p: IVec3, b: Block) -> Option<DirtyChunks> {
         let (c, l) = split(p);
-        Arc::make_mut(self.chunks.get_mut(&c)?).set(l, b);
+        let chunk = Arc::make_mut(self.chunks.get_mut(&c)?);
+        let old = chunk.get(l);
+        chunk.set(l, b);
         self.epoch += 1;
-        self.edited_columns.insert(ColumnPos::of_chunk(c));
+        self.edited_columns
+            .insert(ColumnPos::of_chunk(c), self.epoch);
 
         let side = |v: u32| -> i32 {
             match v {
@@ -326,6 +550,7 @@ impl World {
         let mut out = DirtyChunks {
             chunks: [c; 8],
             len: 0,
+            old,
         };
         // Every subset of the non-zero axes; the empty subset is the owner.
         for mask in 0..8 {
@@ -346,7 +571,13 @@ impl World {
     /// Whether `col` was edited since it loaded, clearing the record (the
     /// streamer calls this as it unloads the column).
     pub fn take_column_edited(&mut self, col: ColumnPos) -> bool {
-        self.edited_columns.remove(&col)
+        self.edited_columns.remove(&col).is_some()
+    }
+
+    /// The epoch of the last edit of `col` since it loaded (0 if none): a
+    /// light result captured before it is stale.
+    pub fn last_edit_epoch(&self, col: ColumnPos) -> u64 {
+        self.edited_columns.get(&col).copied().unwrap_or(0)
     }
 
     /// Like [`World::set_block`], but first loads an all-air chunk if needed.
@@ -376,13 +607,17 @@ impl World {
         }
         // The 27 chunks of the 3×3×3 neighbourhood, indexed by `nb_index`.
         let mut near: [Option<Arc<Chunk>>; 27] = Default::default();
+        let mut lights: [Option<Arc<ChunkLight>>; 27] = Default::default();
         for dy in -1..=1 {
             for dz in -1..=1 {
                 for dx in -1..=1 {
-                    near[nb_index(dx, dy, dz)] = self
-                        .chunks
-                        .get(&pos.offset(IVec3::new(dx, dy, dz)))
-                        .cloned();
+                    let p = pos.offset(IVec3::new(dx, dy, dz));
+                    let i = nb_index(dx, dy, dz);
+                    near[i] = self.chunks.get(&p).cloned();
+                    lights[i] = self.lights.get(&p).cloned();
+                    if self.light_required && near[i].is_some() && lights[i].is_none() {
+                        return MeshPlan::Unlit;
+                    }
                 }
             }
         }
@@ -390,6 +625,8 @@ impl World {
             pos,
             epoch: self.epoch,
             chunks: near,
+            lights,
+            opts: self.mesh_opts,
         })
     }
 
@@ -422,7 +659,7 @@ impl World {
     pub fn mesh_input(&self, pos: ChunkPos) -> Option<MeshInput> {
         match self.mesh_plan(pos) {
             MeshPlan::Job(nb) => Some(nb.to_mesh_input()),
-            MeshPlan::Absent | MeshPlan::Empty { .. } => None,
+            MeshPlan::Absent | MeshPlan::Empty { .. } | MeshPlan::Unlit => None,
         }
     }
 }
@@ -678,6 +915,27 @@ mod tests {
     }
 
     /// `mesh_plan` agrees with the Phase 2 `mesh_input` semantics.
+    /// A light-required world never meshes a chunk whose neighbourhood
+    /// holds an unlit chunk (it would read as open sky); a plain one does.
+    #[test]
+    fn streamed_worlds_wait_for_light() {
+        for (mut w, required) in [(World::new(), false), (World::streamed(), true)] {
+            w.insert_chunk(ChunkPos::new(0, 1, 0), Chunk::uniform(Block::Stone));
+            w.insert_chunk(ChunkPos::new(1, 1, 0), Chunk::uniform(Block::Air));
+            let plan = w.mesh_plan(ChunkPos::new(0, 1, 0));
+            assert_eq!(matches!(plan, MeshPlan::Unlit), required);
+            assert_eq!(matches!(plan, MeshPlan::Job(_)), !required);
+            for x in 0..2 {
+                let pos = ChunkPos::new(x, 1, 0);
+                w.set_light(pos, Arc::new(ChunkLight::FULL_SKY));
+            }
+            assert!(matches!(
+                w.mesh_plan(ChunkPos::new(0, 1, 0)),
+                MeshPlan::Job(_)
+            ));
+        }
+    }
+
     #[test]
     fn mesh_plan_matches_mesh_input() {
         let mut w = World::new();

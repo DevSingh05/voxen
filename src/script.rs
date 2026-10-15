@@ -57,6 +57,20 @@ pub enum Expect {
     Target(Option<IVec3>),
     Mode(MoveMode),
     Ground(bool),
+    /// Effective (sky, block) light at a block, exactly.
+    Light(IVec3, u8, u8),
+    /// Time of day in day ticks (±1).
+    Time(f64),
+}
+
+/// The `time` command.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TimeCmd {
+    /// Set the time of day (day ticks).
+    Set(f64),
+    /// Let time run (scripts start paused).
+    Run,
+    Pause,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +96,12 @@ pub enum Step {
     F3(bool),
     Shot(String),
     Expect(Expect),
+    Time(TimeCmd),
+    /// Graphics settings: AO on/off, fancy (true) or fast leaves (remeshes
+    /// and settles), brightness 0..=1.
+    Ao(bool),
+    Leaves(bool),
+    Brightness(f32),
 }
 
 /// A parsed step and its 1-based line number (for error messages).
@@ -269,6 +289,34 @@ fn parse_line(words: &[&str]) -> anyhow::Result<Step> {
             argc(1)?;
             Step::Shot(words[1].to_string())
         }
+        "time" => {
+            argc(1)?;
+            Step::Time(match words[1] {
+                "run" => TimeCmd::Run,
+                "pause" => TimeCmd::Pause,
+                t => TimeCmd::Set(crate::sim::time::parse_time(t)?),
+            })
+        }
+        "ao" => {
+            argc(1)?;
+            Step::Ao(on_off(words[1])?)
+        }
+        "leaves" => {
+            argc(1)?;
+            Step::Leaves(match words[1] {
+                "fancy" => true,
+                "fast" => false,
+                w => bail!("expected fancy or fast, got {w:?}"),
+            })
+        }
+        "brightness" => {
+            argc(1)?;
+            let b = finite(words[1], "brightness")?;
+            if !(0.0..=1.0).contains(&b) {
+                bail!("brightness must be within 0..=1");
+            }
+            Step::Brightness(b as f32)
+        }
         "expect" => {
             let rest = &words[2..];
             let e = match words.get(1).copied() {
@@ -284,8 +332,21 @@ fn parse_line(words: &[&str]) -> anyhow::Result<Step> {
                     "false" => false,
                     w => bail!("expected true or false, got {w:?}"),
                 }),
+                Some("light") if rest.len() == 5 => {
+                    let level = |w: &str| -> anyhow::Result<u8> {
+                        let v: u8 = num(w, "light level")?;
+                        if v > 15 {
+                            bail!("light levels are 0-15, got {v}");
+                        }
+                        Ok(v)
+                    };
+                    Expect::Light(ivec(rest)?, level(rest[3])?, level(rest[4])?)
+                }
+                Some("time") if rest.len() == 1 => {
+                    Expect::Time(crate::sim::time::parse_time(rest[0])?)
+                }
                 _ => bail!(
-                    "expect takes: block X Y Z BLOCK | feet X Y Z TOL | target X Y Z|none | mode walk|fly | ground true|false"
+                    "expect takes: block X Y Z BLOCK | feet X Y Z TOL | target X Y Z|none | mode walk|fly | ground true|false | light X Y Z SKY BLOCK | time T"
                 ),
             };
             Step::Expect(e)
@@ -351,9 +412,28 @@ expect target none
 expect target 4 63 -2
 expect mode walk
 expect ground true
+time 18:30
+time run
+time pause
+ao off
+leaves fast
+brightness 0.75
+expect light 1 2 3 15 0
+expect time 00:00
 ";
         let steps = parse_script(src).unwrap();
-        assert_eq!(steps.len(), 24);
+        assert_eq!(steps.len(), 32);
+        assert_eq!(steps[24].step, Step::Time(TimeCmd::Set(12_500.0)));
+        assert_eq!(steps[25].step, Step::Time(TimeCmd::Run));
+        assert_eq!(steps[26].step, Step::Time(TimeCmd::Pause));
+        assert_eq!(steps[27].step, Step::Ao(false));
+        assert_eq!(steps[28].step, Step::Leaves(false));
+        assert_eq!(steps[29].step, Step::Brightness(0.75));
+        assert_eq!(
+            steps[30].step,
+            Step::Expect(Expect::Light(IVec3::new(1, 2, 3), 15, 0))
+        );
+        assert_eq!(steps[31].step, Step::Expect(Expect::Time(18_000.0)));
         assert_eq!(
             steps[0],
             Line {
@@ -413,6 +493,14 @@ expect ground true
             ("tp nan 1 2", 1),
             ("mode swim", 1),
             ("fill 0 0 0 1000 10 1000 Air", 1),
+            ("time 25:00", 1),
+            ("\ntime", 2),
+            ("ao maybe", 1),
+            ("leaves pretty", 1),
+            ("brightness 3", 1),
+            ("expect light 1 2 3 16 0", 1),
+            ("expect light 1 2 3 15", 1),
+            ("expect time noon", 1),
         ] {
             let e = parse_script(src).unwrap_err();
             let msg = format!("{e:#}");

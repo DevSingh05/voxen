@@ -12,6 +12,9 @@ use crate::autopilot::{AutoEdit, autopilot_edit, autopilot_pose, yaw_at};
 use crate::block::Block;
 use crate::camera::Camera;
 use crate::input::Input;
+use crate::light::edit::EditRecord;
+use crate::renderer::Environment;
+use crate::settings::GraphicsSettings;
 use crate::sim::clock::{FixedClock, TICK};
 use crate::sim::physics::eye_in_water;
 use crate::sim::raycast::{Hit, raycast};
@@ -70,6 +73,9 @@ pub struct Session {
     /// Settle streaming on every update instead of a budgeted tick: scripts
     /// run deterministically this way.
     pub settle: bool,
+    /// Graphics settings (F8-F10); the leaves mode goes through
+    /// [`Session::set_graphics`], which remeshes.
+    pub gfx: GraphicsSettings,
     spawn: Spawn,
     autopilot: Option<Autopilot>,
     /// For the F3 biome: the generator, and the last lookup (recomputed only
@@ -83,7 +89,7 @@ impl Session {
         let eye = spawn.feet + DVec3::new(0.0, crate::sim::player::EYE, 0.0);
         let (yaw, pitch) = (spawn.yaw_deg.to_radians(), spawn.pitch_deg.to_radians());
         Self {
-            world: World::new(),
+            world: World::streamed(),
             streamer,
             sim: Sim::new(spawn.feet, yaw, pitch),
             clock: FixedClock::default(),
@@ -91,6 +97,7 @@ impl Session {
             target: None,
             eye_in_water: false,
             settle: false,
+            gfx: GraphicsSettings::default(),
             spawn,
             autopilot: None,
             generator: None,
@@ -111,9 +118,28 @@ impl Session {
         let pitch = self.camera.pitch;
         let hotbar = self.sim.hotbar;
         let tick = self.sim.tick;
+        let day = self.sim.day;
         self.sim = Sim::new(self.spawn.feet, yaw, pitch);
         self.sim.hotbar = hotbar;
         self.sim.tick = tick;
+        self.sim.day = day;
+    }
+
+    /// Applies graphics settings; a leaves-mode or AO change remeshes
+    /// everything in the background.
+    pub fn set_graphics(&mut self, gfx: GraphicsSettings) {
+        self.gfx = gfx;
+        self.streamer
+            .set_mesh_opts(&mut self.world, gfx.mesh_opts());
+    }
+
+    /// What the renderer needs this frame: the time of day `alpha` of the
+    /// way to the next tick, and the settings.
+    pub fn environment(&self, alpha: f64) -> Environment {
+        Environment {
+            time: self.sim.day.at(alpha),
+            settings: self.gfx,
+        }
     }
 
     /// Alpha of the held-item name now.
@@ -163,6 +189,18 @@ impl Session {
             edits: self.sim.edits,
             last_remesh_ms: st.last_edit_time.as_secs_f64() * 1e3,
             last_remesh_chunks: st.last_edit_chunks,
+            last_relight_ms: st.last_relight.as_secs_f64() * 1e3,
+            last_light_chunks: st.last_light_chunks,
+            day_ticks: self.sim.day.ticks,
+            day_paused: self.sim.day.paused,
+            light_feet: self.world.light_at(p.feet.floor().as_ivec3()),
+            light_target: self
+                .target
+                .map(|t| t.pos + t.face.map_or(glam::IVec3::ZERO, |f| f.normal().into()))
+                .and_then(|q| self.world.light_at(q)),
+            gfx: self.gfx,
+            lit_columns: st.lit_columns,
+            light_jobs: st.light_jobs,
             ..Default::default()
         }
     }
@@ -261,39 +299,39 @@ impl Session {
     pub fn fill(&mut self, a: IVec3, b: IVec3, block: Block, sink: &mut impl MeshSink) -> usize {
         let (lo, hi) = (a.min(b), a.max(b));
         let mut dirty = Vec::new();
-        let mut columns = Vec::new();
-        let mut n = 0;
+        let mut edits = Vec::new();
+        // y outermost, from the bottom: one relight batch either way.
         for y in lo.y..=hi.y {
             for z in lo.z..=hi.z {
                 for x in lo.x..=hi.x {
                     let p = IVec3::new(x, y, z);
                     if let Some(d) = self.world.set_block(p, block) {
                         dirty.extend_from_slice(d.as_slice());
-                        columns.push(crate::chunk::ColumnPos::of_block(x, z));
-                        n += 1;
+                        edits.push(EditRecord { pos: p, old: d.old });
                     }
                 }
             }
         }
         dirty.sort_unstable();
         dirty.dedup();
-        columns.sort_unstable();
-        columns.dedup();
-        for c in columns {
-            self.streamer.mark_modified(c);
+        if !edits.is_empty() {
+            self.streamer
+                .apply_edit(&mut self.world, &edits, &dirty, sink);
         }
-        if n > 0 {
-            self.streamer.apply_edit(&mut self.world, lo, &dirty, sink);
-        }
-        n
+        edits.len()
     }
 
     fn remesh(&mut self, e: &AppliedEdit, sink: &mut impl MeshSink, r: &mut FrameReport) {
         log::debug!("edit: {:?} at {}", e.block, e.pos);
         let t = Instant::now();
+        let edits = [EditRecord {
+            pos: e.pos,
+            old: e.dirty.old,
+        }];
         r.remeshed += self
             .streamer
-            .apply_edit(&mut self.world, e.pos, e.dirty.as_slice(), sink);
+            .apply_edit(&mut self.world, &edits, e.dirty.as_slice(), sink)
+            .sync_chunks;
         r.edit += t.elapsed();
     }
 

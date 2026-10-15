@@ -152,6 +152,9 @@ pub struct Chunk {
     /// Bit `Face::index()` is set when the chunk's border layer on that face
     /// is entirely opaque, i.e. it hides every face of the neighbour behind it.
     opaque_faces: u8,
+    /// Voxels that emit block light: light jobs skip the block-light pass
+    /// in O(1) when none of their 72 chunks has any (almost always).
+    emitters: u32,
 }
 
 /// Heap-allocates a full chunk array without building it on the stack first
@@ -189,17 +192,20 @@ impl Chunk {
             air: if b == Block::Air { all } else { 0 },
             non_opaque: if b.is_opaque() { 0 } else { all },
             opaque_faces: if b.is_opaque() { ALL_FACES } else { 0 },
+            emitters: if b.emission() > 0 { all } else { 0 },
         }
     }
 
     pub fn from_dense(blocks: Box<[Block; CHUNK_VOLUME]>) -> Self {
         let air = blocks.iter().filter(|&&b| b == Block::Air).count() as u32;
         let non_opaque = blocks.iter().filter(|b| !b.is_opaque()).count() as u32;
+        let emitters = blocks.iter().filter(|b| b.emission() > 0).count() as u32;
         let mut chunk = Self {
             data: ChunkData::Dense(blocks),
             air,
             non_opaque,
             opaque_faces: 0,
+            emitters,
         };
         for f in Face::ALL {
             if chunk.scan_face_opaque(f) {
@@ -214,6 +220,15 @@ impl Chunk {
         match &self.data {
             ChunkData::Uniform(b) => *b,
             ChunkData::Dense(blocks) => blocks[local_index(l)],
+        }
+    }
+
+    /// The block at storage index `i` (`local_index` order).
+    #[inline]
+    pub fn get_index(&self, i: usize) -> Block {
+        match &self.data {
+            ChunkData::Uniform(b) => *b,
+            ChunkData::Dense(blocks) => blocks[i],
         }
     }
 
@@ -235,6 +250,7 @@ impl Chunk {
         }
 
         self.air = self.air + (b == Block::Air) as u32 - (old == Block::Air) as u32;
+        self.emitters = self.emitters + (b.emission() > 0) as u32 - (old.emission() > 0) as u32;
         if old.is_opaque() != b.is_opaque() {
             let faces = border_faces(l);
             if b.is_opaque() {
@@ -282,6 +298,11 @@ impl Chunk {
             ChunkData::Uniform(_) => None,
             ChunkData::Dense(blocks) => Some(blocks),
         }
+    }
+
+    /// Some voxel emits block light.
+    pub fn has_emitters(&self) -> bool {
+        self.emitters > 0
     }
 
     /// Every voxel is opaque, so the chunk can only have faces on its border.
@@ -400,7 +421,12 @@ mod tests {
                 *b = c.get(UVec3::new(i & 31, i >> 10, (i >> 5) & 31));
             }
             let fresh = Chunk::from_dense(blocks);
-            (fresh.air, fresh.non_opaque, fresh.opaque_faces)
+            (
+                fresh.air,
+                fresh.non_opaque,
+                fresh.opaque_faces,
+                fresh.emitters,
+            )
         };
         for start in [Block::Air, Block::Stone] {
             let mut c = Chunk::uniform(start);
@@ -408,11 +434,12 @@ mod tests {
             for i in 0..400u32 {
                 let h = crate::noise::hash32(i, start as u32, 0xC0DE);
                 let l = UVec3::new(h & 1, (h >> 1) & 1, (h >> 2) & 1) * 31;
-                let b = [Block::Air, Block::Stone, Block::Dirt][(h >> 3) as usize % 3];
+                let b = [Block::Air, Block::Stone, Block::Dirt, Block::Glowstone]
+                    [(h >> 3) as usize % 4];
                 c.set(l, b);
                 if i % 50 == 0 || i == 399 {
                     assert_eq!(
-                        (c.air, c.non_opaque, c.opaque_faces),
+                        (c.air, c.non_opaque, c.opaque_faces, c.emitters),
                         recount(&c),
                         "edit {i}"
                     );

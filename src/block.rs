@@ -13,13 +13,18 @@ pub enum Block {
     Sand,
     Water,
     Log,
-    /// Opaque for now ("fast leaves"); cutout leaves need an alpha-tested
-    /// pipeline and a non-opaque face rule (Phase 5/6).
+    /// Cutout: drawn alpha-tested with see-through holes ("fancy leaves")
+    /// or, with the fast-leaves setting, culled like an opaque block. Not
+    /// opaque either way: it lets light through at a cost of 1 per block.
     Leaves,
     Snow,
     SnowyGrass,
     Gravel,
     Clay,
+    /// Emits block light 15 (Phase 5a).
+    Glowstone,
+    /// Emits block light 14 (Phase 5a).
+    Lamp,
 }
 
 /// Which pass draws a block, and how it culls its neighbours.
@@ -29,6 +34,9 @@ pub enum RenderLayer {
     Invisible,
     /// Drawn in the opaque pass; hides faces behind it.
     Opaque,
+    /// Alpha-tested (leaves): drawn after the opaque pass with `discard`.
+    /// Doesn't hide its neighbours' faces in the fancy-leaves mode.
+    Cutout,
     /// Drawn in the alpha-blended pass after the opaque one (water).
     Translucent,
 }
@@ -116,7 +124,7 @@ impl Face {
 
 impl Block {
     /// Every block, in id order (ids are append-only).
-    pub const ALL: [Block; 12] = [
+    pub const ALL: [Block; 14] = [
         Block::Air,
         Block::Grass,
         Block::Dirt,
@@ -129,6 +137,8 @@ impl Block {
         Block::SnowyGrass,
         Block::Gravel,
         Block::Clay,
+        Block::Glowstone,
+        Block::Lamp,
     ];
 
     /// Collides with the player (everything but air and water). Kept apart
@@ -162,6 +172,8 @@ impl Block {
             Block::SnowyGrass => "Snowy Grass",
             Block::Gravel => "Gravel",
             Block::Clay => "Clay",
+            Block::Glowstone => "Glowstone",
+            Block::Lamp => "Lamp",
         }
     }
 
@@ -174,14 +186,43 @@ impl Block {
         match self {
             Block::Air => RenderLayer::Invisible,
             Block::Water => RenderLayer::Translucent,
+            Block::Leaves => RenderLayer::Cutout,
             _ => RenderLayer::Opaque,
         }
     }
 
-    /// Hides the faces of neighbours behind it. Water doesn't: the seabed
-    /// shows through it.
+    /// Hides the faces of neighbours behind it. Water doesn't (the seabed
+    /// shows through it), and neither do leaves (fast leaves hide each
+    /// other through the mesher's face rule, not through this).
     pub const fn is_opaque(self) -> bool {
         matches!(self.layer(), RenderLayer::Opaque)
+    }
+
+    /// Light opacity, Minecraft Java rules: entering this block costs
+    /// `max(1, light_opacity)` levels, and 15 blocks light entirely. Leaves
+    /// and water cost 1, so they stop the free 15-down sky light and
+    /// darken with depth. See `docs/design/phase5a-lighting.md` §3.
+    pub const fn light_opacity(self) -> u8 {
+        match self {
+            Block::Air => 0,
+            Block::Water | Block::Leaves => 1,
+            _ => 15,
+        }
+    }
+
+    /// Block-light level this block emits; its own cell holds it.
+    pub const fn emission(self) -> u8 {
+        match self {
+            Block::Glowstone => 15,
+            Block::Lamp => 14,
+            _ => 0,
+        }
+    }
+
+    /// A full solid cube for vertex AO (vanilla's rule): leaves occlude,
+    /// water doesn't.
+    pub const fn occludes_ao(self) -> bool {
+        self.is_solid()
     }
 
     /// Texture layer to use for the given face. `None` for invisible blocks.
@@ -210,6 +251,8 @@ impl Block {
             },
             Block::Gravel => Tex::Gravel,
             Block::Clay => Tex::Clay,
+            Block::Glowstone => Tex::Glowstone,
+            Block::Lamp => Tex::Lamp,
         })
     }
 }
@@ -222,13 +265,16 @@ mod tests {
     fn layers_and_opacity() {
         assert_eq!(Block::Air.layer(), RenderLayer::Invisible);
         assert_eq!(Block::Water.layer(), RenderLayer::Translucent);
+        assert_eq!(Block::Leaves.layer(), RenderLayer::Cutout);
         assert!(!Block::Water.is_opaque() && !Block::Air.is_opaque());
+        assert!(!Block::Leaves.is_opaque(), "cutout leaves");
         for b in [
             Block::Stone,
-            Block::Leaves,
             Block::Log,
             Block::Snow,
             Block::Clay,
+            Block::Glowstone,
+            Block::Lamp,
         ] {
             assert!(b.is_opaque(), "{b:?}");
         }
@@ -236,6 +282,27 @@ mod tests {
         assert_eq!(Block::Sand as u8, 4);
         assert_eq!(Block::Water as u8, 5);
         assert_eq!(Block::Clay as u8, 11);
+        assert_eq!(Block::Glowstone as u8, 12);
+        assert_eq!(Block::Lamp as u8, 13);
+    }
+
+    /// Light rules pinned by the Phase 5a design (§3).
+    #[test]
+    fn light_properties() {
+        assert_eq!(Block::Air.light_opacity(), 0);
+        assert_eq!(Block::Water.light_opacity(), 1);
+        assert_eq!(Block::Leaves.light_opacity(), 1);
+        assert_eq!(Block::Glowstone.emission(), 15);
+        assert_eq!(Block::Lamp.emission(), 14);
+        for b in Block::ALL {
+            // Opaque blocks block light; nothing else does.
+            assert_eq!(b.light_opacity() == 15, b.is_opaque(), "{b:?}");
+            assert_eq!(b.occludes_ao(), b.is_solid(), "{b:?}");
+            if !matches!(b, Block::Glowstone | Block::Lamp) {
+                assert_eq!(b.emission(), 0, "{b:?}");
+            }
+        }
+        assert!(Block::Leaves.occludes_ao() && !Block::Water.occludes_ao());
     }
 
     #[test]
@@ -249,7 +316,7 @@ mod tests {
             assert_eq!(b.is_targetable(), b.is_solid(), "{b:?}");
         }
         assert!(!Block::Air.is_solid() && !Block::Water.is_solid());
-        assert!(Block::Leaves.is_solid(), "fast leaves collide");
+        assert!(Block::Leaves.is_solid(), "leaves collide");
         assert_eq!(Block::SnowyGrass.name(), "Snowy Grass");
         assert_eq!(Block::from_debug_name("stone"), None, "case-sensitive");
     }

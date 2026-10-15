@@ -1,0 +1,18 @@
+# Sealing a lit shaft turns it dark again (Phase 5a): the down-15 removal
+# rule clears the free-falling sky light below the new cap. Same setup as
+# light_cave_open.vxs: open the cap, then place it back.
+spawn
+fill 6 67 6 22 90 22 Air
+fill 6 40 6 22 66 22 Stone
+fill 10 50 10 18 54 18 Air
+fill 14 55 14 14 65 14 Air
+set 14 66 14 Air
+expect light 14 52 14 15 0
+set 14 66 14 Stone
+expect light 14 65 14 0 0
+expect light 14 55 14 0 0
+expect light 14 52 14 0 0
+expect light 13 52 14 0 0
+expect light 10 50 10 0 0
+tp 11.5 50 11.5 45 20
+shot shots/light_cave_seal.png

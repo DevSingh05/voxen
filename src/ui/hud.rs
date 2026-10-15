@@ -53,6 +53,18 @@ pub struct DebugInfo {
     pub edits: u64,
     pub last_remesh_ms: f64,
     pub last_remesh_chunks: u32,
+    pub last_relight_ms: f64,
+    pub last_light_chunks: u32,
+    /// Time of day (total day ticks) and whether it's paused.
+    pub day_ticks: f64,
+    pub day_paused: bool,
+    /// Effective (sky, block) light at the feet block and in the cell a
+    /// placed block would fill; `None` when unlit.
+    pub light_feet: Option<(u8, u8)>,
+    pub light_target: Option<(u8, u8)>,
+    pub gfx: crate::settings::GraphicsSettings,
+    pub lit_columns: usize,
+    pub light_jobs: usize,
     pub gpu: String,
     pub backend: String,
     pub present: &'static str,
@@ -273,12 +285,39 @@ impl Hud {
             "Edits: {}  last remesh {:.2} ms ({} chunks)",
             d.edits, d.last_remesh_ms, d.last_remesh_chunks
         ));
+        use crate::sim::time::{DAY_TICKS, format_time};
+        line(format_args!(
+            "Time: {} ({:.0}) day {}{}",
+            format_time(d.day_ticks),
+            d.day_ticks.rem_euclid(DAY_TICKS),
+            (d.day_ticks / DAY_TICKS).floor() as u64,
+            if d.day_paused { " [paused]" } else { "" }
+        ));
+        let l = |v: Option<(u8, u8)>| match v {
+            Some((s, b)) => format!("S{s} B{b}"),
+            None => "--".to_string(),
+        };
+        line(format_args!(
+            "Light: feet {}  target {}  relight {:.2} ms ({})",
+            l(d.light_feet),
+            l(d.light_target),
+            d.last_relight_ms,
+            d.last_light_chunks
+        ));
+        let g = d.gfx;
+        line(format_args!(
+            "Gfx: AO {}, {} leaves, bright {:.2}, amb {:.2}",
+            if g.ao { "on" } else { "off" },
+            if g.fancy_leaves { "fancy" } else { "fast" },
+            g.brightness,
+            g.ambient
+        ));
         for (i, s) in self.left[..n].iter().enumerate() {
             panel_line(b, 2, 2 + font::LINE_H as i32 * i as i32, s, false);
         }
 
         let r = &mut self.right;
-        r.resize(3, String::new());
+        r.resize(4, String::new());
         for s in r.iter_mut() {
             s.clear();
         }
@@ -292,6 +331,11 @@ impl Hud {
             r[2],
             "Display: {}x{} @ {:.0} Hz  UI scale {}",
             d.display.0, d.display.1, d.hz, d.ui_scale
+        );
+        let _ = write!(
+            r[3],
+            "Streaming: lit {} / loaded {}, light jobs {}",
+            d.lit_columns, d.columns, d.light_jobs
         );
         self.left_w.clear();
         self.left_w

@@ -1,7 +1,11 @@
-//! The world pass: opaque chunks, then the sky, then translucent water.
+//! The world pass: opaque chunks, cutout leaves, the sky, translucent water.
 //!
-//! Pass order and depth states (see `docs/design/phase3-streaming.md` §9.3):
-//! - opaque: depth `Greater`, write on, back-face culling;
+//! Pass order and depth states (see `docs/design/phase3-streaming.md` §9.3
+//! and `docs/design/phase5a-lighting.md` §10.3):
+//! - opaque: depth `Greater`, write on, back-face culling, front to back;
+//! - cutout (fancy leaves): the same depth state, alpha-tested (`discard`
+//!   only in this pipeline), front to back; before the sky because it
+//!   writes depth, like opaque;
 //! - sky: a fullscreen triangle at depth 0 with `GreaterEqual` and no depth
 //!   write, so it fills only pixels no terrain covered (depth still at the
 //!   0.0 clear value; `Greater` would reject it everywhere);
@@ -13,12 +17,13 @@ use std::time::{Duration, Instant};
 
 use glam::{IVec3, Vec3};
 
-use crate::atmosphere::{self, SKY_HORIZON_SRGB, SKY_ZENITH_SRGB};
+use crate::atmosphere::{self, SkyState};
 use crate::camera::Camera;
 use crate::chunk::ChunkPos;
 use crate::chunk_store::{ChunkStore, SortedDraw};
 use crate::frustum::Frustum;
 use crate::mesh::ChunkMesh;
+use crate::settings::GraphicsSettings;
 use crate::stream::{MeshSink, Upsert};
 use crate::texture;
 
@@ -36,6 +41,36 @@ struct CameraUniform {
     sky_horizon: [f32; 4],
     sky_zenith: [f32; 4],
     fog: [f32; 4],
+    /// xyz = sun direction, w = star brightness.
+    sun_dir: [f32; 4],
+    /// rgb = sky-light multiplier (perceptual), w = minimum ambient.
+    sky_light: [f32; 4],
+    /// rgb = block-light tint, w = brightness slider.
+    block_light: [f32; 4],
+    /// rgb = sunset glow (linear), w = its anisotropy.
+    glow: [f32; 4],
+    /// x = reserved (was the AO strength: AO is baked into meshes now),
+    /// y = pixel angle, z = sky rotation, w = sky bodies on.
+    misc: [f32; 4],
+}
+
+/// The time of day and graphics settings a frame is drawn with. All of it
+/// goes into uniforms: changing it never remeshes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Environment {
+    /// Day ticks (fractional: the render time between sim ticks).
+    pub time: f64,
+    pub settings: GraphicsSettings,
+}
+
+impl Default for Environment {
+    /// Noon with default settings: what headless tools draw.
+    fn default() -> Self {
+        Self {
+            time: crate::sim::time::HEADLESS_START,
+            settings: GraphicsSettings::default(),
+        }
+    }
 }
 
 /// Selection outline uniform; must match `struct Outline` in outline.wgsl
@@ -78,6 +113,9 @@ pub struct FrameInfo {
     pub visible_chunks: u32,
     pub draw_calls: u32,
     pub quads: u64,
+    /// Cutout (fancy leaves) draws and their quads.
+    pub cutout_draws: u32,
+    pub cutout_quads: u64,
     /// Water draws (one per chunk with water in view) and their quads.
     pub translucent_draws: u32,
     pub translucent_quads: u64,
@@ -120,8 +158,10 @@ pub struct Renderer {
     block_view: wgpu::TextureView,
     block_sampler: wgpu::Sampler,
     sky_pipeline: wgpu::RenderPipeline,
+    cutout_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
+    environment: Environment,
     /// Fog start and end in blocks; follows the render distance.
     fog: (f32, f32),
     texture_bind_group: wgpu::BindGroup,
@@ -130,6 +170,7 @@ pub struct Renderer {
     chunks: ChunkStore,
     /// Reused every frame to avoid a per-frame allocation.
     draws: Vec<SortedDraw>,
+    cutout: Vec<SortedDraw>,
     translucent: Vec<SortedDraw>,
 }
 
@@ -349,6 +390,17 @@ impl Renderer {
             Greater,
             None,
         );
+        // Same depth state as opaque; back faces culled (fancy leaves emit
+        // both faces between two leaves).
+        let cutout_pipeline = make(
+            "cutout",
+            "vs_main",
+            "fs_cutout",
+            Some(wgpu::Face::Back),
+            true,
+            Greater,
+            None,
+        );
         let sky_pipeline = make("sky", "vs_sky", "fs_sky", None, false, GreaterEqual, None);
         // ALPHA_BLENDING's alpha is One/OneMinusSrcAlpha, so the target's
         // alpha stays 1 and screenshots read back opaque.
@@ -370,16 +422,24 @@ impl Renderer {
             block_view: texture_view,
             block_sampler: sampler,
             sky_pipeline,
+            cutout_pipeline,
             water_pipeline,
             camera_buffer,
+            environment: Environment::default(),
             fog: atmosphere::fog_range(crate::stream::DEFAULT_RADIUS),
             texture_bind_group,
             depth_view: create_depth_view(device, width, height),
             size: (width, height),
             chunks,
             draws: Vec::new(),
+            cutout: Vec::new(),
             translucent: Vec::new(),
         }
+    }
+
+    /// Sets the time of day and graphics settings for the next frames.
+    pub fn set_environment(&mut self, env: &Environment) {
+        self.environment = *env;
     }
 
     /// Sets the fog distances (blocks); call with
@@ -455,27 +515,34 @@ impl Renderer {
         let (view_proj, cam_block, cam_frac) = camera.relative_view_proj(self.aspect());
         let frustum = Frustum::from_view_proj(view_proj);
         self.draws.clear();
+        self.cutout.clear();
         self.translucent.clear();
         self.chunks.collect_draws(
             &frustum,
             cam_block,
             cam_frac,
             &mut self.draws,
+            &mut self.cutout,
             &mut self.translucent,
         );
-        // Opaque front to back (stable: a chunk's face draws stay adjacent and
-        // in order), water back to front; ties by position, so the output
-        // doesn't depend on the order meshes arrived from the workers.
+        // Opaque and cutout front to back (stable: a chunk's face draws stay
+        // adjacent and in order), water back to front; ties by position, so
+        // the output doesn't depend on the order meshes arrived.
         self.draws
             .sort_by(|a, b| a.key.total_cmp(&b.key).then(a.pos.cmp(&b.pos)));
+        self.cutout
+            .sort_unstable_by(|a, b| a.key.total_cmp(&b.key).then(a.pos.cmp(&b.pos)));
         self.translucent
             .sort_unstable_by(|a, b| b.key.total_cmp(&a.key).then(a.pos.cmp(&b.pos)));
         let quads_of = |d: &SortedDraw| (d.draw.indices.len() / 6) as u64;
         let translucent_quads: u64 = self.translucent.iter().map(quads_of).sum();
+        let cutout_quads: u64 = self.cutout.iter().map(quads_of).sum();
         let info = FrameInfo {
-            draw_calls: (self.draws.len() + self.translucent.len()) as u32,
-            quads: self.draws.iter().map(quads_of).sum::<u64>() + translucent_quads,
+            draw_calls: (self.draws.len() + self.cutout.len() + self.translucent.len()) as u32,
+            quads: self.draws.iter().map(quads_of).sum::<u64>() + cutout_quads + translucent_quads,
             visible_chunks: count_slots(&self.draws),
+            cutout_draws: self.cutout.len() as u32,
+            cutout_quads,
             translucent_draws: self.translucent.len() as u32,
             translucent_quads,
             cull_time: cull_start.elapsed(),
@@ -488,15 +555,18 @@ impl Renderer {
         } else {
             (self.fog.0, self.fog.1, 0.0)
         };
+        let env = self.environment;
+        let sky = SkyState::at(env.time);
         let (horizon, zenith) = if overlay.underwater {
-            let w = atmosphere::linear(WATER_FOG_SRGB);
+            // Darker at night like everything else under water.
+            let w = atmosphere::linear(WATER_FOG_SRGB) * sky.sky_light.max_element().powf(2.2);
             (w, w)
         } else {
-            (
-                atmosphere::linear(SKY_HORIZON_SRGB),
-                atmosphere::linear(SKY_ZENITH_SRGB),
-            )
+            (sky.horizon, sky.zenith)
         };
+        let gfx = env.settings;
+        let pixel_angle = 2.0 * (camera.fov_y * 0.5).tan() / self.size.1.max(1) as f32;
+        let bodies = if overlay.underwater { 0.0 } else { 1.0 };
         let uniform = CameraUniform {
             view_proj: view_proj.to_cols_array(),
             inv_view_proj: view_proj.inverse().to_cols_array(),
@@ -510,6 +580,11 @@ impl Renderer {
                 1.0 / (fog_end - fog_start).max(1e-3),
                 fog_mode,
             ],
+            sun_dir: sky.sun_dir.extend(sky.stars * bodies).to_array(),
+            sky_light: sky.sky_light.extend(gfx.ambient).to_array(),
+            block_light: [1.0, 1.0, 1.0, gfx.brightness],
+            glow: (sky.glow * bodies).extend(sky.glow_g).to_array(),
+            misc: [0.0, pixel_angle, sky.celestial, bodies],
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
         if let Some(block) = overlay.outline {
@@ -563,6 +638,12 @@ impl Renderer {
             // base_vertex stays 0: the shader adds the chunk's pool offset
             // itself, so this maps 1:1 onto indirect draws later.
             pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
+        }
+        if !self.cutout.is_empty() {
+            pass.set_pipeline(&self.cutout_pipeline);
+            for SortedDraw { draw: d, .. } in &self.cutout {
+                pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
+            }
         }
         pass.set_pipeline(&self.sky_pipeline);
         pass.draw(0..3, 0..1);
@@ -673,7 +754,7 @@ mod tests {
 
     #[test]
     fn camera_uniform_matches_wgsl() {
-        assert_eq!(size_of::<CameraUniform>(), 208);
+        assert_eq!(size_of::<CameraUniform>(), 288);
         let src = include_str!("shader.wgsl");
         let start = src.find("struct Camera {").unwrap();
         let body = &src[start..start + src[start..].find("};").unwrap()];
@@ -692,8 +773,32 @@ mod tests {
                 "eye_frac",
                 "sky_horizon",
                 "sky_zenith",
-                "fog"
+                "fog",
+                "sun_dir",
+                "sky_light",
+                "block_light",
+                "glow",
+                "misc"
             ]
         );
+    }
+
+    /// The sky's texture layers and tilt in the shader match the Rust side.
+    #[test]
+    fn sky_constants_match_wgsl() {
+        let src = include_str!("shader.wgsl");
+        let sun = crate::texture::Tex::Sun as u32;
+        let moon = crate::texture::Tex::Moon as u32;
+        assert!(src.contains(&format!("const SUN_LAYER: i32 = {sun};")));
+        assert!(src.contains(&format!("const MOON_LAYER: i32 = {moon};")));
+        let t = (atmosphere::SUN_TILT_DEG as f64).to_radians();
+        let num = |name: &str| -> f64 {
+            let start = src.find(&format!("const {name}: f32 = ")).expect(name) + name.len() + 14;
+            src[start..start + src[start..].find(';').unwrap()]
+                .parse()
+                .unwrap()
+        };
+        assert!((num("TILT_SIN") - t.sin()).abs() < 1e-7);
+        assert!((num("TILT_COS") - t.cos()).abs() < 1e-7);
     }
 }

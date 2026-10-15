@@ -27,16 +27,18 @@ use crate::cli::{Scene, WorldOpts};
 use crate::frame_log::FrameRing;
 use crate::headless::GAMMA_FORMAT;
 use crate::headless::{
-    FORMAT, Gpu, OffscreenTarget, StreamSession, build_scene, default_pose, static_fog,
-    upload_world,
+    FORMAT, Gpu, OffscreenTarget, StreamSession, build_scene, default_pose, headless_environment,
+    static_fog, upload_world,
 };
+use crate::light::column::light_static;
+use crate::light::edit::EditRecord;
 use crate::mesh::{MeshScratch, remesh};
 use crate::noise::hash32;
 use crate::parallel::thread_count;
 use crate::renderer::{Renderer, WorldOverlay};
 use crate::sim::raycast::raycast;
 use crate::sim::{REACH, Sim, TickInput};
-use crate::stream::Streamer;
+use crate::stream::{EditReport, Streamer};
 use crate::ui::UiBatch;
 use crate::ui::hud::{DebugInfo, Hud, HudInput};
 use crate::ui_pass::UiRenderer;
@@ -202,10 +204,16 @@ pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyh
     let t = Instant::now();
     let mut world = match scene {
         Scene::Big | Scene::Stream => {
-            let (world, mut per_column) = worldgen::big_region_timed(&generator);
+            let (mut world, mut per_column) = worldgen::big_region_timed(&generator);
             r.ms("world.gen", t.elapsed());
             r.int("gen.columns", per_column.len() as u64);
             r.stats_max("gen.per_column", &mut per_column);
+            // Column light on all cores (each job's time includes contention
+            // from the others: pessimistic, like gen.per_column).
+            let mut lit = light_static(&mut world);
+            r.ms("light.static", lit.wall);
+            r.stats_max("light.per_column", &mut lit.per_column);
+            report_visits("light.visits", &mut lit.visits, &mut r);
             world
         }
         Scene::Phase1 => {
@@ -214,6 +222,7 @@ pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyh
             world
         }
     };
+    world.set_mesh_opts(opts.gfx.mesh_opts());
     let (mut air, mut solid, mut dense) = (0, 0, 0);
     for (_, c) in world.chunks() {
         match c.uniform_block() {
@@ -227,10 +236,15 @@ pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyh
     r.int("world.uniform_solid", solid);
     r.int("world.dense", dense);
     r.int("mem.static.block_bytes", block_bytes(&world).1);
+    let (dense_sky, dense_block, light_bytes) = world.light_storage();
+    r.int("light.dense_sky_chunks", dense_sky as u64);
+    r.int("light.dense_block_chunks", dense_block as u64);
+    r.int("mem.static.light_bytes", light_bytes);
 
     // Meshing and upload.
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, WIDTH, HEIGHT);
     renderer.set_atmosphere(static_fog(scene));
+    renderer.set_environment(&headless_environment(&opts));
     let (mut stats, upload) = upload_world(&mut renderer, &gpu.device, &gpu.queue, &world);
     let q = stats.quads;
     r.ms("mesh.wall", stats.wall);
@@ -239,6 +253,7 @@ pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyh
     r.stats_max("mesh.per_chunk", &mut stats.chunk_times);
     r.int("mesh.meshed_chunks", stats.meshed_chunks as u64);
     r.int("mesh.quads", q);
+    r.int("mesh.cutout_quads", stats.cutout_quads);
     r.int("mesh.translucent_quads", stats.translucent_quads);
     r.int("mesh.vertices", 4 * q);
     r.int("mesh.indices", 6 * q);
@@ -392,6 +407,8 @@ fn bench_camera(
     r.int(&key("visible_chunks"), last_info.visible_chunks as u64);
     r.int(&key("draw_calls"), last_info.draw_calls as u64);
     r.int(&key("quads"), last_info.quads);
+    r.int(&key("cutout_draws"), last_info.cutout_draws as u64);
+    r.int(&key("cutout_quads"), last_info.cutout_quads);
     r.ms(&key("cull"), last_info.cull_time);
     r.stats(&key("cpu_record"), &mut record);
     r.stats(&key("frame"), &mut total);
@@ -507,10 +524,13 @@ fn bench_edits(gpu: &Gpu, renderer: &mut Renderer, world: &mut World, r: &mut Re
     r.float("edit.avg_dirty_chunks", dirty_total as f64 / EDITS as f64);
 }
 
-/// Phase 4 edits through the streamer: a settled `StreamSession` at spawn,
-/// then 200 deterministic surface edits and 20 chunk-corner edits (8 dirty
-/// chunks each), each through `World::set_block` + `Streamer::apply_edit`
-/// (synchronous remesh and upload into the belt), as a click does in play.
+/// Phase 4/5a edits through the streamer: a settled `StreamSession` at
+/// spawn, then 200 deterministic surface edits and 20 chunk-corner edits (8
+/// dirty chunks each), each through `World::set_block` +
+/// `Streamer::apply_edit` (incremental relight, synchronous remesh and
+/// upload into the belt), as a click does in play; then the lighting worst
+/// cases: opening and sealing a 1×1 shaft to y 10, and glowstone placed and
+/// removed in a sealed cave room.
 fn bench_stream_edits(gpu: &Gpu, opts: WorldOpts, r: &mut Report) {
     let mut session = StreamSession::new(gpu, WIDTH, HEIGHT, opts);
     let generator = Generator::new(opts.seed);
@@ -523,8 +543,8 @@ fn bench_stream_edits(gpu: &Gpu, opts: WorldOpts, r: &mut Report) {
         streamer,
         renderer,
     } = &mut session;
-    let edit = |p: IVec3,
-                b: Block,
+    // One edit (or a batch in one column) as play applies it.
+    let edit = |cells: &[(IVec3, Block)],
                 world: &mut World,
                 streamer: &mut Streamer,
                 renderer: &mut Renderer| {
@@ -534,13 +554,60 @@ fn bench_stream_edits(gpu: &Gpu, opts: WorldOpts, r: &mut Report) {
             device: &gpu.device,
             queue: &gpu.queue,
         };
-        let n = world
-            .set_block(p, b)
-            .map(|d| streamer.apply_edit(world, p, d.as_slice(), &mut sink));
-        (t.elapsed(), n.unwrap_or(0))
+        let mut records = Vec::new();
+        let mut dirty = Vec::new();
+        for &(p, b) in cells {
+            if let Some(d) = world.set_block(p, b) {
+                records.push(EditRecord { pos: p, old: d.old });
+                dirty.extend_from_slice(d.as_slice());
+            }
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        let rep = streamer.apply_edit(world, &records, &dirty, &mut sink);
+        (t.elapsed(), rep)
     };
-    let mut times = Vec::with_capacity(EDITS as usize);
-    let mut dirty = 0;
+    // A frame of streaming: the urgent lane lands the fan-out.
+    let frame = |world: &mut World, streamer: &mut Streamer, renderer: &mut Renderer| {
+        let mut sink = crate::renderer::RendererSink {
+            renderer,
+            device: &gpu.device,
+            queue: &gpu.queue,
+        };
+        streamer.tick(world, &view, &mut sink);
+    };
+    let settle = |world: &mut World, streamer: &mut Streamer, renderer: &mut Renderer| {
+        let mut sink = crate::renderer::RendererSink {
+            renderer,
+            device: &gpu.device,
+            queue: &gpu.queue,
+        };
+        streamer.settle(world, &view, &mut sink);
+        renderer.flush_uploads(&gpu.queue);
+    };
+    #[derive(Default)]
+    struct Edits {
+        total: Vec<Duration>,
+        relight: Vec<Duration>,
+        light_chunks: u64,
+        sync: u64,
+        urgent: u64,
+        fallback: u64,
+    }
+    impl Edits {
+        fn add(&mut self, t: Duration, rep: EditReport) {
+            self.total.push(t);
+            self.relight.push(rep.relight);
+            self.light_chunks += rep.light_chunks as u64;
+            self.sync += rep.sync_chunks as u64;
+            self.urgent += rep.urgent_chunks as u64;
+            self.fallback += rep.fallback as u64;
+        }
+        fn avg(&self, v: u64) -> f64 {
+            v as f64 / self.total.len().max(1) as f64
+        }
+    }
+    let mut surface = Edits::default();
     for i in 0..EDITS {
         let h = hash32(i, 7, 0xED17);
         let x = spawn.x - 48 + (h % 97) as i32;
@@ -553,23 +620,29 @@ fn bench_stream_edits(gpu: &Gpu, opts: WorldOpts, r: &mut Report) {
         } else {
             (IVec3::new(x, top, z), Block::Air)
         };
-        let (t, n) = edit(p, b, world, streamer, renderer);
-        times.push(t);
-        dirty += n;
+        let (t, rep) = edit(&[(p, b)], world, streamer, renderer);
+        surface.add(t, rep);
+        if i % 4 == 3 {
+            frame(world, streamer, renderer);
+        }
         if i % 16 == 15 {
             renderer.flush_uploads(&gpu.queue);
         }
     }
     renderer.flush_uploads(&gpu.queue);
-    r.int("edit.stream_count", times.len() as u64);
-    r.stats_max("edit.stream_remesh", &mut times);
-    r.float(
-        "edit.stream_avg_chunks",
-        dirty as f64 / times.len().max(1) as f64,
-    );
+    r.int("edit.stream_count", surface.total.len() as u64);
+    r.stats_max("edit.stream_remesh", &mut surface.total.clone());
+    r.float("edit.stream_avg_chunks", surface.avg(surface.sync));
+    r.stats_us("edit.relight", &mut surface.relight);
+    r.stats_max("edit.total_main", &mut surface.total);
+    r.float("edit.light_chunks.avg", surface.avg(surface.light_chunks));
+    r.float("edit.sync_chunks.avg", surface.avg(surface.sync));
+    r.float("edit.urgent_chunks.avg", surface.avg(surface.urgent));
+    r.int("edit.fallbacks", surface.fallback);
+    settle(world, streamer, renderer);
+
     // Chunk corners: local (31, 0, 31) at y 64, i.e. 8 dirty chunks.
-    let mut corner = Vec::new();
-    let mut corner_chunks = 0;
+    let mut corner = Edits::default();
     for i in 0..10 {
         let c =
             glam::IVec2::new(spawn.x >> 5, spawn.y >> 5) + glam::IVec2::new(i % 4 - 2, i / 4 - 1);
@@ -581,17 +654,198 @@ fn bench_stream_edits(gpu: &Gpu, opts: WorldOpts, r: &mut Report) {
             Block::Air
         };
         for b in [new, old] {
-            let (t, n) = edit(p, b, world, streamer, renderer);
-            corner.push(t);
-            corner_chunks += n;
+            let (t, rep) = edit(&[(p, b)], world, streamer, renderer);
+            corner.add(t, rep);
+            frame(world, streamer, renderer);
         }
         renderer.flush_uploads(&gpu.queue);
     }
-    r.float(
-        "edit.corner_avg_chunks",
-        corner_chunks as f64 / corner.len() as f64,
-    );
-    r.stats_max("edit.corner_remesh", &mut corner);
+    r.float("edit.corner_avg_chunks", corner.avg(corner.sync));
+    r.stats_max("edit.corner_remesh", &mut corner.total);
+    settle(world, streamer, renderer);
+
+    // The worst single edits: a 1×1 shaft from y 10 to the surface, capped
+    // by its surface block, opened and sealed 20 times.
+    let (sx, sz) = (spawn.x + 5, spawn.y + 5);
+    if let Some(top) = world.highest_solid(sx, sz) {
+        let dig: Vec<(IVec3, Block)> = (10..top)
+            .map(|y| (IVec3::new(sx, y, sz), Block::Air))
+            .collect();
+        edit(&dig, world, streamer, renderer);
+        settle(world, streamer, renderer);
+        let cap = IVec3::new(sx, top, sz);
+        let cap_block = world.get_block(cap);
+        let (mut open, mut seal) = (Edits::default(), Edits::default());
+        for _ in 0..20 {
+            let (t, rep) = edit(&[(cap, Block::Air)], world, streamer, renderer);
+            open.add(t, rep);
+            settle(world, streamer, renderer);
+            let (t, rep) = edit(&[(cap, cap_block)], world, streamer, renderer);
+            seal.add(t, rep);
+            settle(world, streamer, renderer);
+        }
+        r.stats_us("edit.shaft_open", &mut open.total);
+        r.stats_us("edit.shaft_seal", &mut seal.total);
+        r.stats_us(
+            "edit.shaft_relight",
+            &mut open
+                .relight
+                .iter()
+                .chain(&seal.relight)
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        r.float(
+            "edit.shaft_light_chunks.avg",
+            open.avg(open.light_chunks + seal.light_chunks) / 2.0,
+        );
+    }
+
+    // Glowstone in a sealed 9×5×9 room 24 blocks under the surface (inside
+    // one column, so it relights incrementally).
+    let (cx, cz) = ((spawn.x & !31) + 16, (spawn.y & !31) + 16);
+    if let Some(top) = world.highest_solid(cx, cz).filter(|&t| t > 40) {
+        let y0 = top - 24;
+        let mut room = Vec::new();
+        for y in y0..y0 + 5 {
+            for z in cz - 4..=cz + 4 {
+                for x in cx - 4..=cx + 4 {
+                    room.push((IVec3::new(x, y, z), Block::Air));
+                }
+            }
+        }
+        edit(&room, world, streamer, renderer);
+        settle(world, streamer, renderer);
+        let lamp = IVec3::new(cx, y0 + 2, cz);
+        let (mut place, mut remove) = (Edits::default(), Edits::default());
+        for _ in 0..20 {
+            let (t, rep) = edit(&[(lamp, Block::Glowstone)], world, streamer, renderer);
+            place.add(t, rep);
+            settle(world, streamer, renderer);
+            let (t, rep) = edit(&[(lamp, Block::Air)], world, streamer, renderer);
+            remove.add(t, rep);
+            settle(world, streamer, renderer);
+        }
+        r.stats_us("edit.glow_place", &mut place.total);
+        r.stats_us("edit.glow_remove", &mut remove.total);
+        r.float(
+            "edit.glow_light_chunks.avg",
+            place.avg(place.light_chunks + remove.light_chunks) / 2.0,
+        );
+    }
+    // The cross-column cases (review round 1: the shaft and the room stay
+    // inside one column, so they never reached the sync budget, the urgent
+    // lane or a 4 × 4 relight view): a 30 × 60 × 30 cavern centred on a
+    // column corner under a 1-block cap, opened and sealed; then glowstone
+    // at a column and chunk-y corner inside it. Each edit is followed by
+    // frames paced at 60 Hz until its urgent work has landed.
+    let (kx, kz) = (spawn.x & !31, spawn.y & !31);
+    let area = || (kx - 15..kx + 15).flat_map(|x| (kz - 15..kz + 15).map(move |z| (x, z)));
+    let floor_top = area().filter_map(|(x, z)| world.highest_solid(x, z)).min();
+    if let Some(top) = floor_top.filter(|&t| t > 40) {
+        let (y0, y1) = ((top - 61).max(2), top - 1);
+        let mut cave: Vec<(IVec3, Block)> = Vec::new();
+        for (x, z) in area() {
+            for y in y0..y1 {
+                cave.push((IVec3::new(x, y, z), Block::Air));
+            }
+        }
+        // A shaft from the cavern roof up to (not through) the surface.
+        let cap_top = world.highest_solid(kx, kz).unwrap_or(top);
+        for y in y1..cap_top {
+            cave.push((IVec3::new(kx, y, kz), Block::Air));
+        }
+        edit(&cave, world, streamer, renderer);
+        settle(world, streamer, renderer);
+        let paced = |world: &mut World, streamer: &mut Streamer, renderer: &mut Renderer| {
+            let mut frames = 0u32;
+            while streamer.urgent_pending() && frames < 600 {
+                let t = Instant::now();
+                frame(world, streamer, renderer);
+                renderer.flush_uploads(&gpu.queue);
+                frames += 1;
+                if let Some(rest) = Duration::from_micros(16_667).checked_sub(t.elapsed()) {
+                    std::thread::sleep(rest);
+                }
+            }
+            frames
+        };
+        let mut case = |name: &str,
+                        cells: [(IVec3, Block); 2],
+                        world: &mut World,
+                        streamer: &mut Streamer,
+                        renderer: &mut Renderer| {
+            let (mut first, mut second) = (Edits::default(), Edits::default());
+            let mut frames: Vec<u32> = Vec::new();
+            for _ in 0..10 {
+                for (k, &cell) in cells.iter().enumerate() {
+                    let (t, rep) = edit(&[cell], world, streamer, renderer);
+                    if k == 0 { &mut first } else { &mut second }.add(t, rep);
+                    frames.push(paced(world, streamer, renderer));
+                    settle(world, streamer, renderer);
+                }
+            }
+            let n = (first.total.len() + second.total.len()).max(1) as f64;
+            let both = |a: u64, b: u64| (a + b) as f64 / n;
+            r.float(
+                &format!("edit.{name}_light_chunks.avg"),
+                both(first.light_chunks, second.light_chunks),
+            );
+            r.float(
+                &format!("edit.{name}_sync_chunks.avg"),
+                both(first.sync, second.sync),
+            );
+            r.float(
+                &format!("edit.{name}_urgent_chunks.avg"),
+                both(first.urgent, second.urgent),
+            );
+            r.int(
+                &format!("edit.{name}_fallbacks"),
+                first.fallback + second.fallback,
+            );
+            let mut relight: Vec<Duration> = first
+                .relight
+                .iter()
+                .chain(&second.relight)
+                .copied()
+                .collect();
+            r.stats_us(&format!("edit.{name}"), &mut first.total);
+            r.stats_us(&format!("edit.{name}_undo"), &mut second.total);
+            r.stats_us(&format!("edit.{name}_relight"), &mut relight);
+            // Paced frames after the edit until its urgent work landed (0:
+            // everything was done synchronously).
+            r.float(
+                &format!("edit.{name}_frames_to_land.avg"),
+                frames.iter().sum::<u32>() as f64 / frames.len().max(1) as f64,
+            );
+            r.int(
+                &format!("edit.{name}_frames_to_land.max"),
+                frames.iter().copied().max().unwrap_or(0) as u64,
+            );
+        };
+        let cap = IVec3::new(kx, cap_top, kz);
+        let cap_block = world.get_block(cap);
+        case(
+            "cavern_open",
+            [(cap, Block::Air), (cap, cap_block)],
+            world,
+            streamer,
+            renderer,
+        );
+        // A chunk-y boundary inside the cavern, at the column corner.
+        let yc = ((y0 + 32) & !31).min(y1 - 2);
+        let lamp = IVec3::new(kx, yc, kz);
+        case(
+            "corner_glow",
+            [(lamp, Block::Glowstone), (lamp, Block::Air)],
+            world,
+            streamer,
+            renderer,
+        );
+    }
+    let st = streamer.stats();
+    r.int("light.discarded", st.light_discarded);
+    r.int("light.relight_jobs", st.relight_jobs);
     let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
 }
 
@@ -709,6 +963,20 @@ fn bench_ui(
     Ok(())
 }
 
+/// avg and p99 of flood-fill visit counts.
+fn report_visits(key: &str, visits: &mut [u32], r: &mut Report) {
+    if visits.is_empty() {
+        return;
+    }
+    visits.sort_unstable();
+    let avg = visits.iter().map(|&v| v as f64).sum::<f64>() / visits.len() as f64;
+    r.float(&format!("{key}.avg"), avg);
+    r.int(
+        &format!("{key}.p99"),
+        visits[(visits.len() * 99 / 100).min(visits.len() - 1)] as u64,
+    );
+}
+
 /// Where the fly-throughs start: above the spawn column, looking along +X
 /// (the direction of flight), slightly down.
 fn fly_start(g: &Generator) -> CamPose {
@@ -734,6 +1002,13 @@ fn report_memory(s: &StreamSession, prefix: &str, r: &mut Report) {
     );
     r.int(&format!("{prefix}mem.dense_chunks"), st.dense_chunks as u64);
     r.int(&format!("{prefix}mem.block_bytes"), st.block_bytes);
+    let (dense_sky, dense_block, light_bytes) = s.world.light_storage();
+    r.int(&format!("{prefix}light.dense_sky_chunks"), dense_sky as u64);
+    r.int(
+        &format!("{prefix}light.dense_block_chunks"),
+        dense_block as u64,
+    );
+    r.int(&format!("{prefix}mem.light_bytes"), light_bytes);
     r.int(
         &format!("{prefix}mem.gpu_quad_bytes"),
         16 * store.quad_count(),
@@ -745,9 +1020,15 @@ fn report_memory(s: &StreamSession, prefix: &str, r: &mut Report) {
     r.int(&format!("{prefix}mem.resident_meshes"), store.len() as u64);
     let per_col = store.quad_count() as f64 / st.loaded_columns.max(1) as f64;
     r.float(&format!("{prefix}mem.quads_per_column"), per_col);
+    // Per column of the mesh disc (what `QUADS_PER_COLUMN_EST` estimates).
+    let disc = crate::stream::columns_within(s.streamer.config().radius);
+    r.float(
+        &format!("{prefix}mem.quads_per_disc_column"),
+        store.quad_count() as f64 / disc as f64,
+    );
     r.int(
         &format!("{prefix}mem.total_bytes"),
-        st.block_bytes + store.gpu_bytes(),
+        st.block_bytes + light_bytes + store.gpu_bytes(),
     );
 }
 
@@ -789,6 +1070,7 @@ fn fly(
     let view = session.view(&camera);
     session.settle(gpu, &view);
     r.ms(&k("settle"), t.elapsed());
+    let mut settle_light = session.streamer.take_light_samples();
     r.int(&k("radius"), session.streamer.config().radius as u64);
     r.float(&k("speed_blocks_per_s"), speed);
 
@@ -802,6 +1084,7 @@ fn fly(
     let mut cpu_times = Vec::with_capacity(frames);
     let mut sweep_times = Vec::new();
     let mut schedule_times = Vec::with_capacity(frames);
+    let mut recv_times = Vec::with_capacity(frames);
     let mut cpu_over_budget = 0u64;
     let mut gpu_waits = Vec::with_capacity(frames);
     let (mut over_budget, mut holes_in_view, mut pending_sum, mut pending_max, mut flight_sum) =
@@ -856,6 +1139,7 @@ fn fly(
         cpu_times.push(submitted);
         cpu_over_budget += (submitted > FRAME_BUDGET) as u64;
         schedule_times.push(st.schedule_time);
+        recv_times.push(st.recv_time);
         if !st.sweep_time.is_zero() {
             sweep_times.push(st.sweep_time);
         }
@@ -892,6 +1176,7 @@ fn fly(
     r.stats_max(&k("stream.tick"), &mut tick_times);
     r.stats_max(&k("stream.apply"), &mut apply_times);
     r.stats_max(&k("stream.schedule"), &mut schedule_times);
+    r.stats_max(&k("stream.recv"), &mut recv_times);
     r.stats_max(&k("stream.sweep"), &mut sweep_times);
     // What blocks the main thread when frames are pipelined (the game keeps
     // 2 in flight and never waits for the GPU).
@@ -925,6 +1210,16 @@ fn fly(
         &k("empty_meshes_per_s"),
         per_s(after.empty_meshes, before.empty_meshes),
     );
+    r.float(
+        &k("lit_per_s"),
+        per_s(after.light_applied, before.light_applied),
+    );
+    // Column light jobs: the settle plus the flight.
+    settle_light.extend(session.streamer.take_light_samples());
+    let (mut times, mut visits): (Vec<Duration>, Vec<u32>) = settle_light.into_iter().unzip();
+    r.stats_max(&k("light.per_column"), &mut times);
+    report_visits(&k("light.visits"), &mut visits, r);
+    r.int(&k("light.discarded"), after.light_discarded);
     let workers = session.streamer.workers() as f64;
     r.float(
         &k("worker_util"),

@@ -13,6 +13,7 @@ pub mod clock;
 pub mod physics;
 pub mod player;
 pub mod raycast;
+pub mod time;
 
 use glam::{DVec3, IVec3};
 
@@ -113,8 +114,8 @@ impl Default for Hotbar {
                 Block::Gravel,
                 Block::Log,
                 Block::Leaves,
-                Block::Snow,
-                Block::Clay,
+                Block::Glowstone,
+                Block::Lamp,
             ],
             selected: 0,
         }
@@ -165,6 +166,8 @@ pub struct Sim {
     pub edits: u64,
     /// Tick of the last hotbar change (held-item name fade).
     pub slot_changed_at: Option<u64>,
+    /// Time of day; advanced by [`Sim::tick`].
+    pub day: time::DayClock,
 }
 
 impl Sim {
@@ -188,6 +191,7 @@ impl Sim {
             next_place: None,
             edits: 0,
             slot_changed_at: None,
+            day: time::DayClock::new(time::PLAY_START, time::DEFAULT_DAY_MINUTES),
         }
     }
 
@@ -246,6 +250,7 @@ impl Sim {
             self.next_place = None;
         }
 
+        self.day.tick();
         self.tick += 1;
         events
     }

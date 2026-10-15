@@ -366,6 +366,16 @@ pub fn bench_cameras(g: &Generator) -> Vec<(&'static str, CamPose)> {
     } else {
         log::warn!("no cave found near spawn for the bench camera");
     }
+    // Dense trees inside the static region: the cutout (fancy leaves) cost.
+    if let Some(t) = find_column_step(g, p, 8, |c, _, _| c.tree_prob > 100, 160) {
+        let y = sample_column(g, t.x, t.y).h as f64 + 14.0;
+        v.push((
+            "forest",
+            pose(t.x as f64 - 14.0, y, t.y as f64 + 0.5, 0.0, -32.0),
+        ));
+    } else {
+        log::warn!("no forest found near spawn for the bench camera");
+    }
     v
 }
 

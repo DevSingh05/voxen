@@ -23,7 +23,7 @@ use wgpu::util::{DeviceExt, StagingBelt};
 use crate::alloc::RangeAllocator;
 use crate::chunk::{CHUNK_SIZE, ChunkPos};
 use crate::frustum::{Frustum, visible_face_mask};
-use crate::mesh::{ChunkMesh, MAX_QUADS_PER_CHUNK, QUAD_INDEX_PATTERN, Quad, TRANSLUCENT};
+use crate::mesh::{CUTOUT, ChunkMesh, MAX_QUADS_PER_CHUNK, QUAD_INDEX_PATTERN, Quad, TRANSLUCENT};
 use crate::stream::Upsert;
 
 const QUAD_BYTES: u64 = size_of::<Quad>() as u64;
@@ -58,7 +58,7 @@ struct Resident {
     pos: ChunkPos,
     slot: u32,
     quads: Range<u32>,
-    face_ranges: [u32; 8],
+    face_ranges: [u32; 9],
 }
 
 /// The smallest index range covering every slot written since the last
@@ -363,15 +363,17 @@ impl ChunkStore {
     /// face ranges merge into one draw. `frustum` and `cam_frac` are relative
     /// to `cam_block`, matching the shader's camera-relative positions.
     ///
-    /// Chunks with water also add one translucent draw. Water is drawn
-    /// without back-face culling, so it gets no face-direction mask. Both
-    /// lists are unsorted; the renderer sorts them.
+    /// Chunks with fancy leaves add one cutout draw (no per-direction
+    /// split: leaves are a minority), and chunks with water one translucent
+    /// draw. Water is drawn without back-face culling, so it gets no
+    /// face-direction mask. The lists are unsorted; the renderer sorts them.
     pub fn collect_draws(
         &self,
         frustum: &Frustum,
         cam_block: IVec3,
         cam_frac: Vec3,
         out: &mut Vec<SortedDraw>,
+        cutout: &mut Vec<SortedDraw>,
         translucent: &mut Vec<SortedDraw>,
     ) {
         let size = Vec3::splat(CHUNK_SIZE as f32);
@@ -383,6 +385,17 @@ impl ChunkStore {
                 continue;
             }
             let key = (min + size * 0.5 - cam_frac).length_squared();
+            let (ca, cb) = (r.face_ranges[CUTOUT], r.face_ranges[CUTOUT + 1]);
+            if ca < cb {
+                cutout.push(SortedDraw {
+                    key,
+                    pos: r.pos,
+                    draw: Draw {
+                        indices: ca * 6..cb * 6,
+                        slot: r.slot,
+                    },
+                });
+            }
             let (ta, tb) = (r.face_ranges[TRANSLUCENT], r.face_ranges[TRANSLUCENT + 1]);
             if ta < tb {
                 translucent.push(SortedDraw {
@@ -440,6 +453,7 @@ impl ChunkStore {
     /// device's storage binding limit.
     fn grow_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, needed: u32) {
         let old = self.quad_alloc.capacity() as u64;
+        let used = self.quad_alloc.used() as u64;
         let max_quads = self.max_binding / QUAD_BYTES;
         let want = (old * 2).max(old + needed as u64).min(max_quads);
         if want <= old {
@@ -449,8 +463,9 @@ impl ChunkStore {
         // A grow costs a full-pool GPU copy; while streaming that's a frame
         // spike, meaning `reserve_quads` under-estimated.
         log::warn!(
-            "chunk quad pool grew to {} MiB mid-stream (raise QUADS_PER_COLUMN_EST?)",
-            (want * QUAD_BYTES) >> 20
+            "chunk quad pool grew to {} MiB mid-stream ({used} of {old} quads used by {} meshes, {needed} wanted; raise QUADS_PER_COLUMN_EST?)",
+            (want * QUAD_BYTES) >> 20,
+            self.resident.len()
         );
     }
 

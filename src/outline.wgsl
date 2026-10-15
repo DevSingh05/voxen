@@ -16,6 +16,11 @@ struct Camera {
     sky_horizon: vec4<f32>,
     sky_zenith: vec4<f32>,
     fog: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sky_light: vec4<f32>,
+    block_light: vec4<f32>,
+    glow: vec4<f32>,
+    misc: vec4<f32>,
 };
 
 // Must match `OutlineUniform` in renderer.rs (a test checks the fields).

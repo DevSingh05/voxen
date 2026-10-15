@@ -224,13 +224,19 @@ pub const fn padded_index(x: usize, y: usize, z: usize) -> usize; // x + z*34 + 
 | w0 | 15–19 | w − 1: extent along the face's **u axis** | 0 |
 | w0 | 20–24 | h − 1: extent along the face's **v axis** | 0 |
 | w0 | 25–27 | face 0..5 (`Face` enum order: +X −X +Y −Y +Z −Z) | |
-| w0 | 28 | flip: rotates the triangulation diagonal (AO anisotropy fix) | 0 |
+| w0 | 28 | flip: rotates the triangulation diagonal (AO anisotropy fix; used since Phase 5a) | 0 |
 | w0 | 29–31 | reserved (Phase 6 LOD level: scale = 1 << lod) | 0 |
 | w1 | 0–15 | texture array layer | `Tex as u32` |
-| w1 | 16–31 | reserved (tint/biome, material flags, animation) | 0 |
+| w1 | 16 | `FLAG_LOWERED_TOP` (Phase 3: water surface) | 0 |
+| w1 | 17 | `FLAG_EMISSIVE` (Phase 5a: face of a light-emitting block, for Phase 6 bloom) | 0 |
+| w1 | 18–31 | reserved (tint/biome, material flags, animation) | 0 |
 | w2 | 0–7 | AO, 2 bits × 4 corners in `Face::corners()` order (BL, BR, TR, TL); 3 = unoccluded | `0xFF` |
-| w2 | 8–31 | reserved | 0 |
-| w3 | 0–31 | light, 8 bits × 4 corners (same order), each `sky << 4 \| block` | `0xF0F0_F0F0` |
+| w2 | 8 + 4k .. 9 + 4k | Phase 5a: corner k sky-light fraction (`sky_sum & 3`, quarter levels) | 0 |
+| w2 | 10 + 4k .. 11 + 4k | Phase 5a: corner k block-light fraction (`block_sum & 3`) | 0 |
+| w2 | 24–31 | reserved | 0 |
+| w3 | 0–31 | light, 8 bits × 4 corners (same order), each `sky << 4 \| block`: the integer part of the 4-sample smooth-light sum / 4 (Phase 5a) | `0xF0F0_F0F0` |
+
+Phase 5a (`docs/design/phase5a-lighting.md` §8.5): `QuadDesc` carries `sky: [u8; 4]` and `block: [u8; 4]` in quarter levels (0..=60) instead of `light`; the shader rebuilds `level = (hi·4 + frac) / 4`.
 
 **Face u/v axes.** These are chosen so that `Face::corners()` BL→BR runs along u and BL→TL runs along v.
 - X faces: u = Z, v = Y.

@@ -4,29 +4,38 @@
 //! ([`Streamer::tick`]):
 //! 1. unloads columns beyond R+3 when the camera changes column (sweep);
 //! 2. drains finished jobs from the [`WorkerPool`];
-//! 3. inserts generated columns (a few per frame);
-//! 4. applies finished meshes, nearest first, under a time/byte budget;
-//! 5. scans for the most urgent missing work and submits it, keeping at
-//!    most `max_in_flight` jobs outstanding.
+//! 3. inserts generated columns (a few per frame) and applies column light;
+//! 4. applies finished meshes, urgent edit remeshes first (outside the
+//!    budget), then nearest first under a time/byte budget;
+//! 5. submits urgent work to the front of the board, then scans for the
+//!    most urgent missing work and submits it, keeping at most
+//!    `max_in_flight` jobs outstanding.
 //!
-//! Readiness is per column: a column's chunks are meshed only once all 8
-//! horizontal neighbour columns are loaded (vertical neighbours always exist
-//! because a column stores all [`COLUMN_CHUNKS`]). Staleness uses the world
+//! Each column goes through stages: generated (`Loaded`), then lit (a light
+//! job, once it and its 8 neighbours are loaded: the light of a column is a
+//! pure function of those 9), then meshed. A column's chunks are meshed only
+//! once it and all 8 horizontal neighbours have light (vertical neighbours
+//! always exist because a column stores all [`COLUMN_CHUNKS`]), so
+//! generation covers the mesh disc dilated by 2. Staleness uses the world
 //! epoch plus a per-column `load_epoch`, so results from an earlier load of
 //! a column are never applied. The GPU is reached only through [`MeshSink`].
-//! See `docs/design/phase3-streaming.md` §5.
+//! See `docs/design/phase3-streaming.md` §5 and
+//! `docs/design/phase5a-lighting.md` §6-7.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glam::{IVec2, IVec3, Vec3};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::camera::Camera;
 use crate::chunk::{CHUNK_SIZE, CHUNK_VOLUME, Chunk, ChunkPos, ColumnPos};
 use crate::frustum::Frustum;
+use crate::light::column::{ColumnLight, LightJob};
+use crate::light::edit::{EditRecord, EditScratch, relight_edits, view_columns};
 use crate::mesh::{ChunkMesh, MeshScratch, mesh_chunk};
-use crate::workers::{Done, Job, JobTarget, Output, WorkerPool};
+use crate::settings::MeshOpts;
+use crate::workers::{Done, Job, JobTarget, Lane, Output, WorkerPool};
 use crate::world::{COLUMN_CHUNKS, MeshPlan, World};
 use crate::worldgen::{ColumnSource, GeneratedColumn};
 
@@ -37,13 +46,32 @@ pub const DEFAULT_RADIUS: u32 = 12;
 pub const MIN_RADIUS: u32 = 4;
 pub const MAX_RADIUS: u32 = 64;
 /// Columns are unloaded only this far beyond the mesh radius. Generation
-/// covers the mesh disc dilated by one column (so every meshed column has
-/// all 8 neighbours), which reaches at most R + √2, leaving more than 1.5
-/// columns of hysteresis.
-const UNLOAD_MARGIN: u32 = 3;
-/// Quads per loaded column used to pre-size the GPU pool: the measured
-/// mean (2,600-3,200 in the fly bench and R = 24 probe, default seed) × 1.5.
-pub const QUADS_PER_COLUMN_EST: u64 = 4_500;
+/// covers the mesh disc dilated by two columns (every meshed column needs
+/// its 8 neighbours lit, and each of those its own 8 neighbours loaded),
+/// which reaches at most R + 2√2 ≈ R + 2.83, leaving 1.17 columns of
+/// hysteresis.
+const UNLOAD_MARGIN: u32 = 4;
+/// At most this many edits are relit incrementally in one call; more (big
+/// scripted fills) fall back to urgent light jobs. The work is bounded by
+/// [`RELIGHT_BUDGET`], not this count.
+pub const INCREMENTAL_MAX: usize = 512;
+/// Main-thread time an edit may spend meshing chunks whose light changed
+/// (relight included); the rest go to the urgent lane, a frame later.
+pub const EDIT_SYNC_BUDGET: Duration = Duration::from_millis(2);
+/// Main-thread time an edit's incremental relight may take before it gives
+/// up and hands the light to urgent jobs (counted from the start of
+/// `apply_edit`). The number of edits doesn't bound the flood fill: one
+/// block opening a tall cavern costs ~2.7 ms, a 512-block batch over it
+/// 15-17 ms. Interrupted light shows the half-settled state for a frame or
+/// two until the jobs land.
+pub const RELIGHT_BUDGET: Duration = Duration::from_millis(3);
+/// Quads per meshed column used to pre-size the GPU pool. The disc mean is
+/// 3,100-3,900 (fly50/600, the R = 24 settle), but fancy-leaf forests reach
+/// 4,700-4,800 per column over a whole R = 12 or R = 24 disc (fly200), and
+/// the first-fit pool fragments, so 6,500. Under-estimating costs a
+/// full-pool GPU copy mid-stream (a frame spike), over-estimating idle GPU
+/// memory. See `docs/design/phase5a-lighting.md` §20.4.
+pub const QUADS_PER_COLUMN_EST: u64 = 6_500;
 
 /// Number of columns with `dx² + dz² ≤ r²`.
 pub fn columns_within(r: u32) -> usize {
@@ -53,9 +81,11 @@ pub fn columns_within(r: u32) -> usize {
         .sum()
 }
 
-/// Quads to reserve in the GPU pool for mesh radius `r`.
+/// Quads to reserve in the GPU pool for mesh radius `r`. Meshes beyond R
+/// are dropped at each sweep, so the disc plus two columns covers the
+/// meshes in flight and those not yet swept.
 pub fn reserve_quads_for(r: u32) -> u64 {
-    columns_within(r + UNLOAD_MARGIN) as u64 * QUADS_PER_COLUMN_EST
+    columns_within(r + 2) as u64 * QUADS_PER_COLUMN_EST
 }
 
 /// How much finished work one frame may apply.
@@ -187,6 +217,32 @@ enum ColumnState {
     Failed,
 }
 
+/// A column's light stage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LightState {
+    /// No light yet.
+    Needed,
+    /// The first light job is running.
+    InFlight,
+    /// Light present and consistent with the blocks.
+    Lit,
+    /// Light present, but an edit that couldn't be relit incrementally
+    /// invalidated it; meshes are still shown. Waits for an urgent job.
+    Stale,
+    /// Stale with a job running.
+    StaleInFlight,
+    /// The light job panicked (a bug): never ready, a visible hole.
+    Failed,
+}
+
+/// Light present (possibly stale).
+fn has_light(s: LightState) -> bool {
+    matches!(
+        s,
+        LightState::Lit | LightState::Stale | LightState::StaleInFlight
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MeshState {
     /// Wants a (re)mesh.
@@ -205,6 +261,12 @@ struct Column {
     modified: bool,
     /// Loaded horizontal neighbour columns, 0..=8.
     loaded_neighbours: u8,
+    light: LightState,
+    /// Neighbour columns with light (`has_light`), 0..=8.
+    lit_neighbours: u8,
+    /// `World::epoch` when the current light job was captured: its result
+    /// is recognised by it.
+    light_ticket: u64,
     /// `world.epoch()` right after this column's chunks were inserted. Mesh
     /// results with an older epoch belong to an earlier load of the column.
     load_epoch: u64,
@@ -219,6 +281,9 @@ impl Column {
             state: ColumnState::Generating { ticket },
             modified: false,
             loaded_neighbours: 0,
+            light: LightState::Needed,
+            lit_neighbours: 0,
+            light_ticket: 0,
             load_epoch: 0,
             dense: 0,
             mesh: [MeshState::Needed; COLUMN_CHUNKS],
@@ -227,6 +292,12 @@ impl Column {
 
     fn is_loaded(&self) -> bool {
         self.state == ColumnState::Loaded
+    }
+
+    /// Its chunks may be meshed: it and all 8 neighbours have light (so
+    /// every snapshot's padding has blocks and light).
+    fn mesh_ready(&self) -> bool {
+        self.is_loaded() && has_light(self.light) && self.lit_neighbours == 8
     }
 }
 
@@ -254,7 +325,8 @@ struct Candidate {
     /// 0 = next to the camera, 1 = in view, 2 = the rest.
     tier: u8,
     dist2: i32,
-    /// 0 = mesh, 1 = generate: on ties, finish meshing what's loaded first.
+    /// 0 = mesh, 1 = light, 2 = generate: on ties, finish later stages
+    /// of what's loaded first.
     kind: u8,
     dz: i32,
     dx: i32,
@@ -291,6 +363,9 @@ pub struct StreamStats {
     pub sweep_time: Duration,
     /// Time spent scanning for and submitting work in the last tick.
     pub schedule_time: Duration,
+    /// Time spent taking finished jobs off the pool in the last tick
+    /// (never waits; a spike here is a regression of the result queue).
+    pub recv_time: Duration,
     /// Time spent generating, summed over applied columns (worker time).
     pub gen_ns: u64,
     /// Edited columns kept in memory while unloaded.
@@ -299,6 +374,43 @@ pub struct StreamStats {
     pub edit_remeshed: u64,
     pub last_edit_chunks: u32,
     pub last_edit_time: Duration,
+    /// Columns with light, and light jobs submitted but not applied.
+    pub lit_columns: usize,
+    pub light_jobs: usize,
+    /// Light results applied, and dropped as stale (resubmitted).
+    pub light_applied: u64,
+    pub light_discarded: u64,
+    /// Fallback relight jobs (edits that couldn't relight incrementally).
+    pub relight_jobs: u64,
+    /// Worker time of applied light jobs, and their flood-fill visits.
+    pub light_ns: u64,
+    pub light_visits: u64,
+    /// The last edit's incremental relight and its fan-out.
+    pub last_relight: Duration,
+    pub last_light_chunks: u32,
+    pub last_urgent_chunks: u32,
+}
+
+/// What [`Streamer::apply_edit`] did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EditReport {
+    /// Chunks meshed on this thread.
+    pub sync_chunks: u32,
+    /// Chunks sent to the urgent lane (on screen a frame later).
+    pub urgent_chunks: u32,
+    /// Incremental relight time (zero on the fallback).
+    pub relight: Duration,
+    /// Chunks whose light (or mesh padding light) changed.
+    pub light_chunks: u32,
+    /// Flood-fill cells visited.
+    pub visits: u32,
+    /// The edit couldn't be relit here (or not completely); light jobs were
+    /// queued instead.
+    pub fallback: bool,
+    /// The incremental relight ran out of [`RELIGHT_BUDGET`].
+    pub over_budget: bool,
+    /// Total main-thread time.
+    pub total: Duration,
 }
 
 pub struct Streamer {
@@ -306,14 +418,28 @@ pub struct Streamer {
     source: Arc<dyn ColumnSource>,
     pool: WorkerPool,
     columns: FxHashMap<ColumnPos, Column>,
-    /// Column offsets within R+1, sorted by (dx² + dz², dz, dx).
+    /// Column offsets to generate (the mesh disc dilated by 2), sorted by
+    /// (dx² + dz², dz, dx).
     offsets: Vec<IVec2>,
+    /// Per offset: Chebyshev distance to the mesh disc (0 = in it, ≤ 2).
+    rings: Vec<u8>,
     /// Camera column and chunk y at the last sweep.
     center: Option<(ColumnPos, i32)>,
     /// Generated (or restored from `saved`, flagged `true`; the store keeps
     /// those until they are inserted) columns waiting to be inserted.
     ready_columns: Vec<ReadyColumn>,
     ready_meshes: Vec<ChunkMesh>,
+    /// Light results (with their worker time) waiting to be applied.
+    ready_lights: Vec<(ColumnLight, Duration)>,
+    /// Chunks to remesh urgently (edit light fan-out): submitted at the
+    /// front of the board outside the cap, applied outside the budget.
+    urgent: FxHashSet<ChunkPos>,
+    /// Urgent mesh jobs in flight.
+    urgent_inflight: FxHashSet<ChunkPos>,
+    /// Stale columns to relight urgently (edit fallback).
+    urgent_light: Vec<ColumnPos>,
+    /// Applied light jobs' (worker time, visits), for the bench.
+    light_samples: Vec<(Duration, u32)>,
     next_ticket: u64,
     /// The last scan found nothing to do; cleared by any state change.
     idle: bool,
@@ -329,6 +455,10 @@ pub struct Streamer {
     saved: FxHashMap<ColumnPos, [Arc<Chunk>; COLUMN_CHUNKS]>,
     /// Mesher buffers for synchronous edit remeshes.
     edit_scratch: MeshScratch,
+    /// Queues for incremental relights.
+    relight_scratch: EditScratch,
+    /// [`RELIGHT_BUDGET`] (tests shrink it).
+    relight_budget: Duration,
 }
 
 /// A column ready to insert: (ticket, column, chunks, generation time,
@@ -343,9 +473,15 @@ impl Streamer {
             pool: WorkerPool::new(workers),
             columns: FxHashMap::default(),
             offsets: Vec::new(),
+            rings: Vec::new(),
             center: None,
             ready_columns: Vec::new(),
             ready_meshes: Vec::new(),
+            ready_lights: Vec::new(),
+            urgent: FxHashSet::default(),
+            urgent_inflight: FxHashSet::default(),
+            urgent_light: Vec::new(),
+            light_samples: Vec::new(),
             next_ticket: 1,
             idle: false,
             candidates: Vec::new(),
@@ -353,6 +489,8 @@ impl Streamer {
             outstanding: FxHashMap::default(),
             saved: FxHashMap::default(),
             edit_scratch: MeshScratch::default(),
+            relight_scratch: EditScratch::default(),
+            relight_budget: RELIGHT_BUDGET,
         };
         s.set_radius(cfg.radius);
         s
@@ -366,11 +504,13 @@ impl Streamer {
         self.pool.workers()
     }
 
-    /// Changes the mesh radius. Columns beyond the new R+3 are unloaded and
+    /// Changes the mesh radius. Columns beyond the new R+4 are unloaded and
     /// new work is scheduled on the next tick.
     pub fn set_radius(&mut self, r: u32) {
         self.cfg.radius = r.clamp(MIN_RADIUS, MAX_RADIUS);
-        self.offsets = column_offsets(self.cfg.radius);
+        let (offsets, rings) = column_offsets(self.cfg.radius).into_iter().unzip();
+        self.offsets = offsets;
+        self.rings = rings;
         self.center = None; // force a sweep
         self.idle = false;
     }
@@ -379,8 +519,35 @@ impl Streamer {
         self.stats
     }
 
+    /// Takes the (worker time, visits) of light jobs applied since the last
+    /// call (bench).
+    pub fn take_light_samples(&mut self) -> Vec<(Duration, u32)> {
+        std::mem::take(&mut self.light_samples)
+    }
+
+    /// Changes the settings baked into meshes (fancy/fast leaves): every
+    /// shown chunk is remeshed in the background, nearest first, while the
+    /// old meshes stay on screen.
+    pub fn set_mesh_opts(&mut self, world: &mut World, opts: MeshOpts) {
+        if world.mesh_opts() == opts {
+            return;
+        }
+        world.set_mesh_opts(opts);
+        for c in self.columns.values_mut() {
+            for m in &mut c.mesh {
+                *m = match *m {
+                    MeshState::Done => MeshState::Needed,
+                    MeshState::InFlight => MeshState::InFlightDirty,
+                    other => other,
+                };
+            }
+        }
+        self.idle = false;
+    }
+
     /// One frame of streaming; see the module docs for the steps.
     pub fn tick(&mut self, world: &mut World, view: &StreamView, sink: &mut impl MeshSink) {
+        debug_assert!(world.light_required(), "stream into a World::streamed()");
         let cam = (view.column(), view.chunk_y());
         self.stats.sweep_time = Duration::ZERO;
         if self.center != Some(cam) {
@@ -392,11 +559,14 @@ impl Streamer {
             self.center = Some(cam);
             self.idle = false;
         }
+        let t = Instant::now();
         while let Some(done) = self.pool.try_recv() {
             self.accept(done);
         }
+        self.stats.recv_time = t.elapsed();
         let start = Instant::now();
         self.apply_columns(world);
+        self.apply_lights(world);
         self.apply_meshes(view, sink, start);
         self.stats.apply_time = start.elapsed();
         let t = Instant::now();
@@ -422,15 +592,35 @@ impl Streamer {
         self.cfg.budget = budget;
     }
 
-    /// Every column to generate is loaded (or failed), and every chunk of a
-    /// column within R (and V) has its mesh applied, unless a neighbour
-    /// column failed (then the hole is the visible bug report).
+    /// Every column to generate is loaded (or failed), every column whose
+    /// light meshing needs is lit, every chunk of a column within R (and V)
+    /// has its mesh applied, unless a failure nearby makes that impossible
+    /// (then the hole is the visible bug report), and no urgent work waits.
+    /// Whether an edit's fallout is still on its way: urgent remeshes or
+    /// relights queued or in flight, or columns whose light is stale (bench:
+    /// frames until an edit has fully landed).
+    pub fn urgent_pending(&self) -> bool {
+        !self.urgent.is_empty()
+            || !self.urgent_light.is_empty()
+            || !self.urgent_inflight.is_empty()
+            || self
+                .columns
+                .values()
+                .any(|c| matches!(c.light, LightState::Stale | LightState::StaleInFlight))
+    }
+
     pub fn is_settled(&self) -> bool {
         let Some((center, cy)) = self.center else {
             return false;
         };
+        if !self.urgent.is_empty()
+            || !self.urgent_inflight.is_empty()
+            || !self.urgent_light.is_empty()
+        {
+            return false;
+        }
         let r2 = (self.cfg.radius * self.cfg.radius) as i32;
-        self.offsets.iter().all(|&d| {
+        self.offsets.iter().zip(&self.rings).all(|(&d, &ring)| {
             let col = ColumnPos(center.0 + d);
             let Some(c) = self.columns.get(&col) else {
                 return false;
@@ -438,23 +628,38 @@ impl Streamer {
             match c.state {
                 ColumnState::Generating { .. } => false,
                 ColumnState::Failed => true,
-                ColumnState::Loaded => d.length_squared() > r2 || self.column_complete(col, c, cy),
+                ColumnState::Loaded => {
+                    let unlit = ring <= 1
+                        && c.loaded_neighbours == 8
+                        && !matches!(c.light, LightState::Lit | LightState::Failed);
+                    !unlit && (d.length_squared() > r2 || self.column_complete(col, c, cy))
+                }
             }
         })
     }
 
     /// All wanted chunks of a loaded column are meshed, or they never can be
-    /// because a neighbour failed.
+    /// because generation failed within 2 columns or light within 1.
     fn column_complete(&self, col: ColumnPos, c: &Column, cam_cy: i32) -> bool {
-        if c.loaded_neighbours < 8 {
-            return NEIGHBOURS.iter().any(|d| {
-                self.columns
-                    .get(&ColumnPos(col.0 + *d))
-                    .is_some_and(|n| n.state == ColumnState::Failed)
-            });
+        if !c.mesh_ready() {
+            return self.blocked_by_failure(col);
         }
         self.wanted_chunks(cam_cy)
             .all(|y| c.mesh[y] == MeshState::Done)
+    }
+
+    /// A failure that keeps `col` from ever becoming mesh-ready.
+    fn blocked_by_failure(&self, col: ColumnPos) -> bool {
+        (-2..=2).any(|dz: i32| {
+            (-2..=2).any(|dx: i32| {
+                self.columns
+                    .get(&ColumnPos(col.0 + IVec2::new(dx, dz)))
+                    .is_some_and(|n| {
+                        n.state == ColumnState::Failed
+                            || (dx.abs() <= 1 && dz.abs() <= 1 && n.light == LightState::Failed)
+                    })
+            })
+        })
     }
 
     /// These chunks' snapshots changed (from `World::set_block`); remesh
@@ -475,54 +680,187 @@ impl Streamer {
         }
     }
 
-    /// Applies the remesh of one edit synchronously: marks the edited column
-    /// modified and meshes every dirty chunk now, on this thread, so the
-    /// whole edit (owner and border neighbours) lands in one frame with no
-    /// crack. A chunk whose column isn't ready falls back to [`Self::mark_dirty`].
-    /// In-flight background results for these chunks carry an older epoch
-    /// and are dropped as [`Upsert::Stale`]. Returns the chunks meshed.
+    /// Like [`Self::mark_dirty`], but through the urgent lane: submitted at
+    /// the front of the board next frame, outside the in-flight cap, and
+    /// applied outside the budget (an edit's light fan-out).
+    pub fn mark_dirty_urgent(&mut self, chunks: &[ChunkPos]) {
+        for &pos in chunks {
+            let known = self
+                .columns
+                .get(&ColumnPos::of_chunk(pos))
+                .is_some_and(|c| c.is_loaded() && (0..COLUMN_CHUNKS as i32).contains(&pos.0.y));
+            if known {
+                self.mark_dirty(&[pos]);
+                self.urgent.insert(pos);
+            }
+        }
+    }
+
+    /// Meshes chunk `pos` now on this thread if its column is mesh-ready.
+    fn remesh_now(&mut self, world: &World, pos: ChunkPos, sink: &mut impl MeshSink) -> bool {
+        let col = ColumnPos::of_chunk(pos);
+        if !self.columns.get(&col).is_some_and(Column::mesh_ready) {
+            return false;
+        }
+        let result = match world.mesh_plan(pos) {
+            MeshPlan::Job(nb) => {
+                let m = mesh_chunk(&nb.to_mesh_input(), &mut self.edit_scratch);
+                sink.upsert(&m)
+            }
+            MeshPlan::Empty { epoch } => sink.upsert(&ChunkMesh::empty(pos, epoch)),
+            MeshPlan::Absent => return false,
+            MeshPlan::Unlit => {
+                debug_assert!(false, "{pos:?} mesh-ready but unlit");
+                return false;
+            }
+        };
+        self.count_upsert(result);
+        let c = self.columns.get_mut(&col).expect("checked above");
+        let m = &mut c.mesh[pos.0.y as usize];
+        *m = match *m {
+            MeshState::Done | MeshState::Needed => MeshState::Done,
+            MeshState::InFlight | MeshState::InFlightDirty => MeshState::InFlight,
+        };
+        self.urgent.remove(&pos);
+        true
+    }
+
+    /// Applies edits (already made with `World::set_block`) to light and
+    /// meshes; see `docs/design/phase5a-lighting.md` §7.
+    ///
+    /// 1. **Light:** relit incrementally on this thread when the edits fit
+    ///    in 2 × 2 columns and those plus the ring around them are all
+    ///    `Lit`, within [`RELIGHT_BUDGET`]; otherwise (or past the budget)
+    ///    those columns go `Stale` and get urgent light jobs (light catches
+    ///    up a few frames later).
+    /// 2. **Block-dirty chunks** (`block_dirty`, ≤ 8 per edit) are meshed
+    ///    now, together, so the edit lands in one frame with no crack.
+    /// 3. **Light-only dirty chunks** are meshed now, nearest first, until
+    ///    [`EDIT_SYNC_BUDGET`] is spent; the rest go to the urgent lane.
+    ///
+    /// A chunk whose column isn't mesh-ready falls back to
+    /// [`Self::mark_dirty`]. In-flight background results for these chunks
+    /// carry an older epoch and are dropped as [`Upsert::Stale`].
     pub fn apply_edit(
         &mut self,
         world: &mut World,
-        edited: IVec3,
-        dirty: &[ChunkPos],
+        edits: &[EditRecord],
+        block_dirty: &[ChunkPos],
         sink: &mut impl MeshSink,
-    ) -> u32 {
+    ) -> EditReport {
         let start = Instant::now();
-        self.mark_modified(ColumnPos::of_block(edited.x, edited.z));
-        let mut meshed = 0;
-        for &pos in dirty {
-            let col = ColumnPos::of_chunk(pos);
-            let ready = self
-                .columns
-                .get(&col)
-                .is_some_and(|c| c.is_loaded() && c.loaded_neighbours == 8);
-            if !ready {
-                self.mark_dirty(&[pos]);
-                continue;
-            }
-            let result = match world.mesh_plan(pos) {
-                MeshPlan::Job(nb) => {
-                    let m = mesh_chunk(&nb.to_mesh_input(), &mut self.edit_scratch);
-                    sink.upsert(&m)
+        let mut report = EditReport::default();
+        let mut cols: Vec<ColumnPos> = edits
+            .iter()
+            .map(|e| ColumnPos::of_block(e.pos.x, e.pos.z))
+            .collect();
+        cols.sort_unstable();
+        cols.dedup();
+        for &c in &cols {
+            self.mark_modified(c);
+        }
+        let around = |c: ColumnPos| {
+            NEIGHBOURS
+                .iter()
+                .chain(&[IVec2::ZERO])
+                .map(move |d| ColumnPos(c.0 + *d))
+        };
+        // The relight view: the edited columns' box (at most 2 × 2) plus a
+        // ring, all of it lit.
+        let view = view_columns(edits).filter(|&(west, sides)| {
+            edits.len() <= INCREMENTAL_MAX
+                && (0..sides.y).all(|dz| {
+                    (0..sides.x).all(|dx| {
+                        self.columns
+                            .get(&ColumnPos(west.0 + IVec2::new(dx, dz)))
+                            .is_some_and(|c| c.is_loaded() && c.light == LightState::Lit)
+                    })
+                })
+        });
+        let mut light_dirty = Vec::new();
+        // Columns whose light must be recomputed by urgent light jobs.
+        let mut stale: Vec<ColumnPos> = Vec::new();
+        if let Some((west, sides)) = view {
+            let t = Instant::now();
+            let deadline = start + self.relight_budget;
+            match relight_edits(world, edits, &mut self.relight_scratch, Some(deadline)) {
+                Ok(r) => {
+                    report.relight = t.elapsed();
+                    report.light_chunks = r.dirty.len() as u32;
+                    report.visits = r.visits;
+                    light_dirty = r.dirty;
+                    if !r.complete {
+                        // Half-settled: what was written is remeshed below,
+                        // and light jobs redo the whole view.
+                        report.fallback = true;
+                        report.over_budget = true;
+                        for dz in 0..sides.y {
+                            for dx in 0..sides.x {
+                                stale.push(ColumnPos(west.0 + IVec2::new(dx, dz)));
+                            }
+                        }
+                    }
                 }
-                MeshPlan::Empty { epoch } => sink.upsert(&ChunkMesh::empty(pos, epoch)),
-                MeshPlan::Absent => continue,
+                Err(e) => {
+                    log::error!("edit relight refused ({e:?}); relighting by jobs");
+                    report.fallback = true;
+                    stale.extend(cols.iter().flat_map(|&c| around(c)));
+                }
+            }
+        } else if !edits.is_empty() {
+            report.fallback = true;
+            stale.extend(cols.iter().flat_map(|&c| around(c)));
+        }
+        stale.sort_unstable();
+        stale.dedup();
+        for n in stale {
+            let Some(nc) = self.columns.get_mut(&n) else {
+                continue;
             };
-            self.count_upsert(result);
-            meshed += 1;
-            let c = self.columns.get_mut(&col).expect("checked above");
-            let m = &mut c.mesh[pos.0.y as usize];
-            *m = match *m {
-                MeshState::Done | MeshState::Needed => MeshState::Done,
-                MeshState::InFlight | MeshState::InFlightDirty => MeshState::InFlight,
-            };
+            match nc.light {
+                LightState::Lit | LightState::Stale if nc.is_loaded() => {
+                    nc.light = LightState::Stale;
+                    self.urgent_light.push(n);
+                }
+                // In flight: the edit epoch discards the result, which is
+                // then resubmitted. Unlit: the normal stage lights it.
+                _ => {}
+            }
+        }
+
+        let mut sync = 0;
+        for &pos in block_dirty {
+            if self.remesh_now(world, pos, sink) {
+                sync += 1;
+            } else {
+                self.mark_dirty(&[pos]);
+            }
+        }
+        let centre = edits
+            .first()
+            .map_or(IVec3::ZERO, |e| ChunkPos::of_block(e.pos).0);
+        light_dirty.retain(|p| !block_dirty.contains(p));
+        light_dirty.sort_unstable_by_key(|p| ((p.0 - centre).length_squared(), *p));
+        let mut urgent = 0;
+        for pos in light_dirty {
+            if start.elapsed() < EDIT_SYNC_BUDGET && self.remesh_now(world, pos, sink) {
+                sync += 1;
+            } else {
+                self.mark_dirty_urgent(&[pos]);
+                urgent += 1;
+            }
         }
         self.idle = false;
-        self.stats.edit_remeshed += meshed as u64;
-        self.stats.last_edit_chunks = meshed;
-        self.stats.last_edit_time = start.elapsed();
-        meshed
+        report.sync_chunks = sync;
+        report.urgent_chunks = urgent;
+        report.total = start.elapsed();
+        self.stats.edit_remeshed += sync as u64;
+        self.stats.last_edit_chunks = sync;
+        self.stats.last_edit_time = report.total;
+        self.stats.last_relight = report.relight;
+        self.stats.last_light_chunks = report.light_chunks;
+        self.stats.last_urgent_chunks = urgent;
+        report
     }
 
     /// Marks a column edited: on unload its chunks go to the modified-column
@@ -596,7 +934,7 @@ impl Streamer {
         (0..COLUMN_CHUNKS).filter(move |&y| (y as i32 - cam_cy).abs() <= v)
     }
 
-    /// Unloads every column beyond R+3 of `center` and pulls their queued
+    /// Unloads every column beyond R+4 of `center` and pulls their queued
     /// jobs off the board.
     fn sweep(&mut self, center: ColumnPos, world: &mut World, sink: &mut impl MeshSink) {
         let keep = (self.cfg.radius + UNLOAD_MARGIN) as i32;
@@ -609,11 +947,34 @@ impl Streamer {
         for col in far {
             self.unload(col, world, sink);
         }
+        // Meshes beyond the mesh disc are never visible (the fog ends inside
+        // it, `atmosphere::fog_range`): drop them, so GPU memory follows the
+        // disc rather than the unload ring (about 2× the quads in flight).
+        // They are remeshed if the camera comes back. In-flight ones are
+        // left alone (dropped at a later sweep).
+        let r2 = (self.cfg.radius * self.cfg.radius) as i32;
+        for (col, c) in &mut self.columns {
+            if !c.is_loaded() || (col.0 - center.0).length_squared() <= r2 {
+                continue;
+            }
+            for (cy, m) in c.mesh.iter_mut().enumerate() {
+                if *m == MeshState::Done {
+                    sink.remove(col.chunk(cy as i32));
+                    *m = MeshState::Needed;
+                }
+            }
+        }
         let columns = &self.columns;
         let removed = self.pool.retain_queued(|job| match job {
             Job::Generate { ticket, col, .. } => columns
                 .get(col)
                 .is_some_and(|c| c.state == ColumnState::Generating { ticket: *ticket }),
+            Job::Light(j) => columns.get(&j.col).is_some_and(|c| {
+                c.is_loaded()
+                    && c.load_epoch == j.load_epoch
+                    && c.light_ticket == j.epoch
+                    && matches!(c.light, LightState::InFlight | LightState::StaleInFlight)
+            }),
             Job::Mesh(nb) => columns
                 .get(&ColumnPos::of_chunk(nb.pos))
                 .is_some_and(|c| c.is_loaded() && nb.epoch >= c.load_epoch),
@@ -652,11 +1013,13 @@ impl Streamer {
                     }
                 }
             }
+            let lit = has_light(c.light);
             for d in NEIGHBOURS {
                 if let Some(n) = self.columns.get_mut(&ColumnPos(col.0 + d))
                     && n.is_loaded()
                 {
                     n.loaded_neighbours -= 1;
+                    n.lit_neighbours -= lit as u8;
                 }
             }
         }
@@ -673,6 +1036,7 @@ impl Streamer {
             }) => self
                 .ready_columns
                 .push((ticket, col, column, done.busy, false)),
+            Ok(Output::Light(l)) => self.ready_lights.push((l, done.busy)),
             Ok(Output::Mesh(m)) => {
                 self.forget_outstanding(m.pos, m.epoch);
                 self.ready_meshes.push(m);
@@ -684,6 +1048,16 @@ impl Streamer {
                         && c.state == (ColumnState::Generating { ticket })
                     {
                         c.state = ColumnState::Failed;
+                    }
+                }
+                JobTarget::Light { col, epoch } => {
+                    log::error!("lighting column {col:?} panicked: {}", p.what);
+                    if let Some(c) = self.columns.get_mut(&col)
+                        && c.light_ticket == epoch
+                        && matches!(c.light, LightState::InFlight | LightState::StaleInFlight)
+                    {
+                        // Never ready: its neighbours' meshes stay a visible hole.
+                        c.light = LightState::Failed;
                     }
                 }
                 JobTarget::Chunk { pos, epoch } => {
@@ -718,7 +1092,7 @@ impl Streamer {
                 dense += chunk.as_dense().is_some() as u8;
                 world.insert_chunk_arc(col.chunk(cy as i32), chunk);
             }
-            let mut own = 0;
+            let (mut own, mut lit) = (0, 0);
             for d in NEIGHBOURS {
                 let Some(n) = self.columns.get_mut(&ColumnPos(col.0 + d)) else {
                     continue;
@@ -728,6 +1102,10 @@ impl Streamer {
                 }
                 n.loaded_neighbours += 1;
                 own += 1;
+                // A neighbour keeps its light across our unload and reload:
+                // light is a function of blocks, and ours come back the same
+                // (deterministic generation, or the modified-column store).
+                lit += has_light(n.light) as u8;
                 // Its padding now includes our chunks. Under the readiness
                 // rule it can only have meshes if we were loaded before
                 // (unload, reload); remesh them so they match our data.
@@ -743,6 +1121,8 @@ impl Streamer {
             c.state = ColumnState::Loaded;
             c.load_epoch = world.epoch();
             c.loaded_neighbours = own;
+            c.lit_neighbours = lit;
+            c.light = LightState::Needed;
             c.dense = dense;
             c.mesh = [MeshState::Needed; COLUMN_CHUNKS];
             if !restored {
@@ -753,11 +1133,110 @@ impl Streamer {
         }
     }
 
-    /// Applies finished meshes nearest-first until the time or byte budget is
-    /// spent (always at least one). The rest wait for the next frame.
+    /// Applies finished light jobs (8 `Arc` swaps each), or discards the
+    /// stale ones for resubmission. See `docs/design/phase5a-lighting.md`
+    /// §6.4.
+    fn apply_lights(&mut self, world: &mut World) {
+        for (cl, busy) in std::mem::take(&mut self.ready_lights) {
+            self.apply_light(world, cl, busy);
+        }
+    }
+
+    fn apply_light(&mut self, world: &mut World, cl: ColumnLight, busy: Duration) {
+        let col = cl.col;
+        let owned = self.columns.get(&col).is_some_and(|c| {
+            c.is_loaded()
+                && c.load_epoch == cl.load_epoch
+                && c.light_ticket == cl.epoch
+                && matches!(c.light, LightState::InFlight | LightState::StaleInFlight)
+        });
+        if !owned {
+            // An earlier load's or job's result: the current one owns the state.
+            self.stats.light_discarded += 1;
+            return;
+        }
+        // Every block it read is still what the world holds.
+        let fresh = NEIGHBOURS.iter().chain(&[IVec2::ZERO]).all(|d| {
+            let n = ColumnPos(col.0 + *d);
+            world.last_edit_epoch(n) <= cl.epoch
+                && self
+                    .columns
+                    .get(&n)
+                    .is_some_and(|nc| nc.is_loaded() && nc.load_epoch <= cl.epoch)
+        });
+        self.idle = false;
+        let c = self.columns.get_mut(&col).expect("checked above");
+        if !fresh {
+            self.stats.light_discarded += 1;
+            if c.light == LightState::InFlight {
+                c.light = LightState::Needed;
+            } else {
+                c.light = LightState::Stale;
+                self.urgent_light.push(col);
+            }
+            return;
+        }
+        let first = c.light == LightState::InFlight;
+        c.light = LightState::Lit;
+        self.stats.light_applied += 1;
+        self.stats.light_ns += busy.as_nanos() as u64;
+        self.stats.light_visits += cl.visits as u64;
+        self.light_samples.push((busy, cl.visits));
+        let mut changed = Vec::new();
+        for (cy, light) in cl.chunks.into_iter().enumerate() {
+            let pos = col.chunk(cy as i32);
+            if !first && world.light(pos).is_some_and(|old| **old == *light) {
+                continue;
+            }
+            changed.push(pos);
+            world.set_light(pos, light);
+        }
+        if first {
+            // No neighbour could be mesh-ready without this column's light,
+            // so no shown mesh needs redoing.
+            for d in NEIGHBOURS {
+                if let Some(n) = self.columns.get_mut(&ColumnPos(col.0 + d))
+                    && n.is_loaded()
+                {
+                    n.lit_neighbours += 1;
+                }
+            }
+        } else {
+            // A relight after an edit fallback: remesh what changed and every
+            // chunk whose padding sees it.
+            let mut dirty = Vec::new();
+            for pos in changed {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            dirty.push(pos.offset(IVec3::new(dx, dy, dz)));
+                        }
+                    }
+                }
+            }
+            dirty.sort_unstable();
+            dirty.dedup();
+            self.mark_dirty_urgent(&dirty);
+        }
+    }
+
+    /// Applies finished meshes: urgent ones (edit fan-out) first and outside
+    /// the budget, then nearest-first until the time or byte budget is spent
+    /// (always at least one). The rest wait for the next frame.
     fn apply_meshes(&mut self, view: &StreamView, sink: &mut impl MeshSink, start: Instant) {
         if self.ready_meshes.is_empty() {
             return;
+        }
+        if !self.urgent_inflight.is_empty() {
+            let mut i = 0;
+            while i < self.ready_meshes.len() {
+                if self.urgent_inflight.remove(&self.ready_meshes[i].pos) {
+                    let m = self.ready_meshes.swap_remove(i);
+                    self.apply_mesh(&m, sink);
+                } else {
+                    i += 1;
+                }
+            }
         }
         let cam = ChunkPos::of_block(view.cam_block).0;
         // Farthest first, so popping from the back yields the nearest.
@@ -766,39 +1245,125 @@ impl Streamer {
         let mut bytes = 0usize;
         let budget = self.cfg.budget;
         while let Some(m) = self.ready_meshes.pop() {
-            let col = ColumnPos::of_chunk(m.pos);
-            if !mesh_result_applies(self.columns.get(&col), m.epoch) {
-                self.stats.stale_dropped += 1;
-                continue;
-            }
-            // Retrying a refused mesh would fail the same way every frame
-            // (the sink logs why), so it counts as done but is reported. A
-            // stale one lost to a newer synchronous edit remesh.
-            let result = sink.upsert(&m);
-            self.count_upsert(result);
-            let c = self.columns.get_mut(&col).expect("checked above");
-            let state = &mut c.mesh[m.pos.0.y as usize];
-            *state = match *state {
-                MeshState::InFlightDirty => MeshState::Needed,
-                _ => MeshState::Done,
-            };
-            if m.quads.is_empty() {
-                self.stats.empty_meshes += 1;
-            } else {
-                self.stats.chunks_meshed += 1;
-            }
-            self.idle = false;
-            bytes += m.quads.len() * size_of::<crate::mesh::Quad>();
-            if bytes >= budget.bytes || start.elapsed() >= budget.time {
-                break;
+            if self.apply_mesh(&m, sink) {
+                bytes += m.quads.len() * size_of::<crate::mesh::Quad>();
+                if bytes >= budget.bytes || start.elapsed() >= budget.time {
+                    break;
+                }
             }
         }
+    }
+
+    /// Applies one mesh result; false if it was stale.
+    fn apply_mesh(&mut self, m: &ChunkMesh, sink: &mut impl MeshSink) -> bool {
+        let col = ColumnPos::of_chunk(m.pos);
+        if !mesh_result_applies(self.columns.get(&col), m.epoch) {
+            self.stats.stale_dropped += 1;
+            return false;
+        }
+        // Retrying a refused mesh would fail the same way every frame (the
+        // sink logs why), so it counts as done but is reported. A stale one
+        // lost to a newer synchronous edit remesh.
+        let result = sink.upsert(m);
+        self.count_upsert(result);
+        let c = self.columns.get_mut(&col).expect("checked above");
+        let state = &mut c.mesh[m.pos.0.y as usize];
+        *state = match *state {
+            MeshState::InFlightDirty => MeshState::Needed,
+            _ => MeshState::Done,
+        };
+        if m.quads.is_empty() {
+            self.stats.empty_meshes += 1;
+        } else {
+            self.stats.chunks_meshed += 1;
+        }
+        self.idle = false;
+        true
+    }
+
+    /// Submits urgent work at the front of the board, outside the cap:
+    /// relights of stale columns (edit fallback), then the edit fan-out's
+    /// remeshes. Chunks whose column isn't mesh-ready are left to the scan.
+    fn schedule_urgent(&mut self, world: &World, sink: &mut impl MeshSink) {
+        if self.urgent.is_empty() && self.urgent_light.is_empty() {
+            return;
+        }
+        let mut jobs = Vec::new();
+        let mut lights = std::mem::take(&mut self.urgent_light);
+        lights.sort_unstable();
+        lights.dedup();
+        for col in lights {
+            let Some(c) = self.columns.get(&col) else {
+                continue;
+            };
+            if !(c.is_loaded() && c.light == LightState::Stale && c.loaded_neighbours == 8) {
+                continue; // in flight (resubmitted on discard), or not ready
+            }
+            let job = LightJob::capture(world, col, c.load_epoch);
+            let c = self.columns.get_mut(&col).expect("checked above");
+            c.light = LightState::StaleInFlight;
+            c.light_ticket = job.epoch;
+            self.stats.relight_jobs += 1;
+            jobs.push(Job::Light(job));
+        }
+        let mut urgent: Vec<ChunkPos> = self.urgent.iter().copied().collect();
+        urgent.sort_unstable();
+        for pos in urgent {
+            let col = ColumnPos::of_chunk(pos);
+            let state = match self.columns.get(&col) {
+                Some(c) if c.mesh_ready() => c.mesh[pos.0.y as usize],
+                // Unloaded, or not ready: the normal scan takes it later.
+                _ => {
+                    self.urgent.remove(&pos);
+                    continue;
+                }
+            };
+            match state {
+                MeshState::Needed => {}
+                // A result is on its way; it comes back `Needed`.
+                MeshState::InFlight | MeshState::InFlightDirty => continue,
+                MeshState::Done => {
+                    self.urgent.remove(&pos);
+                    continue;
+                }
+            }
+            self.urgent.remove(&pos);
+            match world.mesh_plan(pos) {
+                MeshPlan::Job(nb) => {
+                    self.debug_check_ready(col);
+                    let load_epoch = self.columns[&col].load_epoch;
+                    self.outstanding
+                        .entry(pos)
+                        .or_default()
+                        .push((load_epoch, nb.epoch));
+                    jobs.push(Job::Mesh(nb));
+                    self.urgent_inflight.insert(pos);
+                    self.columns.get_mut(&col).unwrap().mesh[pos.0.y as usize] =
+                        MeshState::InFlight;
+                }
+                MeshPlan::Empty { epoch } => {
+                    let r = sink.upsert(&ChunkMesh::empty(pos, epoch));
+                    self.count_upsert(r);
+                    self.columns.get_mut(&col).unwrap().mesh[pos.0.y as usize] = MeshState::Done;
+                }
+                MeshPlan::Absent => {}
+                MeshPlan::Unlit => {
+                    // Readiness says lit: a bug. Leave it to the scan, which
+                    // retries every frame (never meshed as open sky).
+                    debug_assert!(false, "{pos:?} mesh-ready but unlit");
+                    log::error!("chunk {pos:?} is mesh-ready but unlit");
+                }
+            }
+        }
+        self.pool.submit_front(jobs);
+        self.idle = false;
     }
 
     /// Scans for wanted work and submits the most urgent jobs. The scan runs
     /// even when no job slot is free, so `pending` stays current while
     /// streaming is busiest (and buried chunks still resolve).
     fn schedule(&mut self, world: &World, view: &StreamView, sink: &mut impl MeshSink) {
+        self.schedule_urgent(world, sink);
         if self.idle {
             return;
         }
@@ -821,80 +1386,144 @@ impl Streamer {
         let center = view.column();
         let mut jobs = Vec::with_capacity(n);
         for i in 0..n {
-            let cand = self.candidates[i];
-            let col = ColumnPos(center.0 + IVec2::new(cand.dx, cand.dz));
-            if cand.kind == 1 {
-                let ticket = self.next_ticket;
-                self.next_ticket += 1;
-                let mut column = Column::generating(ticket);
-                if let Some(chunks) = self.saved.get(&col).cloned() {
-                    // An edited column comes back from the store, no job.
-                    // The store keeps it until `apply_columns` inserts it:
-                    // swept away and wanted again before that, it must
-                    // restore again, not regenerate (that lost the edits).
-                    column.modified = true;
-                    self.columns.insert(col, column);
-                    self.ready_columns.push((
-                        ticket,
-                        col,
-                        GeneratedColumn { chunks },
-                        Duration::ZERO,
-                        true,
-                    ));
-                    continue;
-                }
-                self.columns.insert(col, column);
-                jobs.push(Job::Generate {
-                    ticket,
-                    col,
-                    source: self.source.clone(),
-                });
-            } else {
-                let pos = col.chunk(cand.cy);
-                match world.mesh_plan(pos) {
-                    MeshPlan::Job(nb) => {
-                        self.debug_check_ready(col);
-                        let load_epoch = self.columns[&col].load_epoch;
-                        let out = self.outstanding.entry(pos).or_default();
-                        debug_assert!(
-                            !out.iter().any(|&(l, _)| l == load_epoch),
-                            "two mesh jobs in flight for {pos:?}"
-                        );
-                        out.push((load_epoch, nb.epoch));
-                        jobs.push(Job::Mesh(nb));
-                        self.columns.get_mut(&col).unwrap().mesh[cand.cy as usize] =
-                            MeshState::InFlight;
-                    }
-                    MeshPlan::Empty { epoch } => {
-                        // The scan already handles these; only reachable if
-                        // the world changed in between, which it can't here.
-                        sink.upsert(&ChunkMesh::empty(pos, epoch));
-                        self.columns.get_mut(&col).unwrap().mesh[cand.cy as usize] =
-                            MeshState::Done;
-                    }
-                    MeshPlan::Absent => debug_assert!(false, "meshing absent chunk {pos:?}"),
-                }
-            }
+            self.schedule_one(i, center, world, sink, &mut jobs);
         }
         // One lock and one round of wake-ups: per-job submits made the
         // waking workers fight the main thread for the board lock.
         self.pool.submit_batch(jobs);
     }
 
-    /// Collects candidates: absent columns within R+1 to generate, and
-    /// `Needed` chunks of ready columns within R to mesh. Chunks that can't
-    /// have faces are resolved on the spot (an empty mesh costs no job).
+    /// Submits candidate `i` of this frame's scan: captures its job into
+    /// `jobs` (or restores an edited column from the store) and moves its
+    /// state to in flight.
+    fn schedule_one(
+        &mut self,
+        i: usize,
+        center: ColumnPos,
+        world: &World,
+        sink: &mut impl MeshSink,
+        jobs: &mut Vec<(Job, Lane)>,
+    ) {
+        let cand = self.candidates[i];
+        let col = ColumnPos(center.0 + IVec2::new(cand.dx, cand.dz));
+        // Near and in view: someone is looking at the hole.
+        let lane = if cand.tier <= 1 {
+            Lane::Interactive
+        } else {
+            Lane::Bulk
+        };
+        if cand.kind == 1 {
+            let c = &self.columns[&col];
+            let job = LightJob::capture(world, col, c.load_epoch);
+            let c = self.columns.get_mut(&col).expect("a scanned column");
+            c.light = match c.light {
+                LightState::Stale => LightState::StaleInFlight,
+                _ => LightState::InFlight,
+            };
+            c.light_ticket = job.epoch;
+            jobs.push((Job::Light(job), lane));
+        } else if cand.kind == 2 {
+            let ticket = self.next_ticket;
+            self.next_ticket += 1;
+            let mut column = Column::generating(ticket);
+            if let Some(chunks) = self.saved.get(&col).cloned() {
+                // An edited column comes back from the store, no job. The
+                // store keeps it until `apply_columns` inserts it: swept away
+                // and wanted again before that, it must restore again, not
+                // regenerate (that lost the edits).
+                column.modified = true;
+                self.columns.insert(col, column);
+                self.ready_columns.push((
+                    ticket,
+                    col,
+                    GeneratedColumn { chunks },
+                    Duration::ZERO,
+                    true,
+                ));
+                return;
+            }
+            self.columns.insert(col, column);
+            jobs.push((
+                Job::Generate {
+                    ticket,
+                    col,
+                    source: self.source.clone(),
+                },
+                lane,
+            ));
+        } else {
+            let pos = col.chunk(cand.cy);
+            match world.mesh_plan(pos) {
+                MeshPlan::Job(nb) => {
+                    self.debug_check_ready(col);
+                    let load_epoch = self.columns[&col].load_epoch;
+                    let out = self.outstanding.entry(pos).or_default();
+                    debug_assert!(
+                        !out.iter().any(|&(l, _)| l == load_epoch),
+                        "two mesh jobs in flight for {pos:?}"
+                    );
+                    out.push((load_epoch, nb.epoch));
+                    jobs.push((Job::Mesh(nb), lane));
+                    self.columns.get_mut(&col).unwrap().mesh[cand.cy as usize] =
+                        MeshState::InFlight;
+                }
+                MeshPlan::Empty { epoch } => {
+                    // The scan already handles these; only reachable if the
+                    // world changed in between, which it can't here.
+                    sink.upsert(&ChunkMesh::empty(pos, epoch));
+                    self.columns.get_mut(&col).unwrap().mesh[cand.cy as usize] = MeshState::Done;
+                }
+                MeshPlan::Absent => debug_assert!(false, "meshing absent chunk {pos:?}"),
+                MeshPlan::Unlit => {
+                    // Stays `Needed`: retried next scan, never shown as open
+                    // sky. Readiness says lit, so this is a bug.
+                    debug_assert!(false, "{pos:?} mesh-ready but unlit");
+                    log::error!("chunk {pos:?} is mesh-ready but unlit");
+                }
+            }
+        }
+    }
+
+    /// Collects candidates: absent columns within the generation ring to
+    /// generate, loaded columns within ring 1 whose 8 neighbours are loaded
+    /// to light, and `Needed` chunks of mesh-ready columns within R to mesh.
+    /// Chunks that can't have faces are resolved on the spot (an empty mesh
+    /// costs no job).
     fn scan(&mut self, world: &World, view: &StreamView, sink: &mut impl MeshSink) {
         self.candidates.clear();
         let center = view.column();
         let cam_cy = view.chunk_y();
         let r2 = (self.cfg.radius * self.cfg.radius) as i32;
         let v = self.cfg.vertical as i32;
-        for &d in &self.offsets {
+        for (&d, &ring) in self.offsets.iter().zip(&self.rings) {
             let col = ColumnPos(center.0 + d);
             let d2 = d.length_squared();
             let near = d2 <= 4;
             let Some(c) = self.columns.get_mut(&col) else {
+                let tier = if near {
+                    0
+                } else if column_in_view(view, col) {
+                    1
+                } else {
+                    2
+                };
+                self.candidates.push(Candidate {
+                    tier,
+                    dist2: d2,
+                    kind: 2,
+                    dz: d.y,
+                    dx: d.x,
+                    cy: 0,
+                });
+                continue;
+            };
+            if !c.is_loaded() {
+                continue;
+            }
+            if ring <= 1
+                && c.loaded_neighbours == 8
+                && matches!(c.light, LightState::Needed | LightState::Stale)
+            {
                 let tier = if near {
                     0
                 } else if column_in_view(view, col) {
@@ -910,9 +1539,8 @@ impl Streamer {
                     dx: d.x,
                     cy: 0,
                 });
-                continue;
-            };
-            if !c.is_loaded() || c.loaded_neighbours < 8 || d2 > r2 {
+            }
+            if !c.mesh_ready() || d2 > r2 {
                 continue;
             }
             for cy in 0..COLUMN_CHUNKS as i32 {
@@ -946,16 +1574,29 @@ impl Streamer {
         }
     }
 
-    /// Invariant 2: a chunk is only meshed once all 8 neighbour columns are
-    /// loaded. Recomputed from the map in debug builds.
+    /// Invariant 2: a chunk is only meshed once it and all 8 neighbour
+    /// columns have light. Recomputed from the map in debug builds, along
+    /// with the `lit_neighbours` counter.
     fn debug_check_ready(&self, col: ColumnPos) {
-        debug_assert!(
-            NEIGHBOURS.iter().all(|d| self
-                .columns
-                .get(&ColumnPos(col.0 + *d))
-                .is_some_and(Column::is_loaded)),
-            "meshing {col:?} before its neighbours loaded"
-        );
+        if cfg!(debug_assertions) {
+            let lit = NEIGHBOURS
+                .iter()
+                .filter(|d| {
+                    self.columns
+                        .get(&ColumnPos(col.0 + **d))
+                        .is_some_and(|n| n.is_loaded() && has_light(n.light))
+                })
+                .count();
+            let c = &self.columns[&col];
+            assert_eq!(
+                lit as u8, c.lit_neighbours,
+                "{col:?}: lit_neighbours drifted"
+            );
+            assert!(
+                has_light(c.light) && lit == 8,
+                "meshing {col:?} before it and its neighbours have light"
+            );
+        }
     }
 
     fn forget_outstanding(&mut self, pos: ChunkPos, epoch: u64) {
@@ -970,10 +1611,16 @@ impl Streamer {
     fn update_stats(&mut self, world: &World) {
         let s = &mut self.stats;
         s.loaded_columns = self.columns.values().filter(|c| c.is_loaded()).count();
+        s.lit_columns = self.columns.values().filter(|c| has_light(c.light)).count();
+        s.light_jobs = self
+            .columns
+            .values()
+            .filter(|c| matches!(c.light, LightState::InFlight | LightState::StaleInFlight))
+            .count();
         s.loaded_chunks = s.loaded_columns * COLUMN_CHUNKS;
         s.dense_chunks = self.columns.values().map(|c| c.dense as usize).sum();
         s.in_flight = self.pool.in_flight();
-        s.ready = self.ready_columns.len() + self.ready_meshes.len();
+        s.ready = self.ready_columns.len() + self.ready_meshes.len() + self.ready_lights.len();
         s.busy_ns = self.pool.busy_ns_total();
         s.saved_columns = self.saved.len();
         s.block_bytes = (s.dense_chunks * CHUNK_VOLUME) as u64
@@ -982,26 +1629,33 @@ impl Streamer {
     }
 }
 
-/// Whether column offset `d` must be generated for mesh radius `r`: it is
-/// within the mesh disc `dx² + dz² ≤ r²` or next to (8-neighbourhood) a
-/// column that is.
+/// Chebyshev distance from column offset `d` to the mesh disc
+/// `dx² + dz² ≤ r²`, if at most 2: 0 = meshed, 1 = lit (a meshed column's
+/// neighbour), 2 = generated only (a lit column's neighbour).
+fn ring_of(d: IVec2, r: i32) -> Option<u8> {
+    (0..=2)
+        .find(|&k: &i32| {
+            (-k..=k).any(|dz| (-k..=k).any(|dx| (d + IVec2::new(dx, dz)).length_squared() <= r * r))
+        })
+        .map(|k| k as u8)
+}
+
+/// Whether column offset `d` must be generated for mesh radius `r`.
+#[cfg(test)]
 fn generate_wanted(d: IVec2, r: i32) -> bool {
-    NEIGHBOURS
-        .iter()
-        .chain(&[IVec2::ZERO])
-        .any(|n| (d + *n).length_squared() <= r * r)
+    ring_of(d, r).is_some()
 }
 
 /// Column offsets to generate for mesh radius `r` (the mesh disc dilated by
-/// one column), nearest first; ties by (dz, dx), so the order is
-/// deterministic. The mesh disc is a prefix of it.
-fn column_offsets(r: u32) -> Vec<IVec2> {
+/// two columns) with their ring, nearest first; ties by (dz, dx), so the
+/// order is deterministic. The mesh disc is a prefix of it.
+fn column_offsets(r: u32) -> Vec<(IVec2, u8)> {
     let r = r as i32;
-    let mut v: Vec<IVec2> = (-r - 1..=r + 1)
-        .flat_map(|dz| (-r - 1..=r + 1).map(move |dx| IVec2::new(dx, dz)))
-        .filter(|&d| generate_wanted(d, r))
+    let mut v: Vec<(IVec2, u8)> = (-r - 2..=r + 2)
+        .flat_map(|dz| (-r - 2..=r + 2).map(move |dx| IVec2::new(dx, dz)))
+        .filter_map(|d| ring_of(d, r).map(|k| (d, k)))
         .collect();
-    v.sort_by_key(|d| (d.length_squared(), d.y, d.x));
+    v.sort_by_key(|(d, _)| (d.length_squared(), d.y, d.x));
     v
 }
 
@@ -1029,10 +1683,10 @@ mod tests {
     use super::*;
     use crate::block::Block;
     use crate::chunk::{dense_filled, local_index};
+    use crate::light::column::LightJob;
     use crate::mesh::{MeshScratch, mesh_chunk};
     use crate::worldgen::GenScratch;
     use glam::{DVec3, UVec3};
-    use rustc_hash::FxHashSet;
 
     /// Cheap fake terrain: stone up to a height that varies by column, with
     /// a few blocks poking up so meshes differ between neighbours.
@@ -1129,34 +1783,57 @@ mod tests {
         }
     }
 
+    /// The pool covers the disc plus two columns (meshes beyond R are
+    /// dropped at each sweep), not the unload ring.
     #[test]
-    fn offsets_are_sorted_and_cover_every_neighbour() {
+    fn quad_reservation() {
+        assert_eq!(
+            reserve_quads_for(24),
+            columns_within(26) as u64 * QUADS_PER_COLUMN_EST
+        );
+        assert!(columns_within(26) < columns_within(24 + UNLOAD_MARGIN));
+    }
+
+    #[test]
+    fn offsets_are_sorted_and_cover_two_rings() {
         for r in [2, 5, 12] {
             let v = column_offsets(r);
             let r = r as i32;
-            assert_eq!(v[0], IVec2::ZERO);
-            assert!(v.windows(2).all(|w| (w[0].length_squared(), w[0].y, w[0].x)
-                < (w[1].length_squared(), w[1].y, w[1].x)));
-            let set: FxHashSet<_> = v.iter().map(|d| (d.x, d.y)).collect();
-            for dz in -r - 3..=r + 3 {
-                for dx in -r - 3..=r + 3 {
+            assert_eq!(v[0], (IVec2::ZERO, 0));
+            let key = |d: IVec2| (d.length_squared(), d.y, d.x);
+            assert!(v.windows(2).all(|w| key(w[0].0) < key(w[1].0)));
+            let set: FxHashMap<_, u8> = v.iter().map(|(d, k)| ((d.x, d.y), *k)).collect();
+            for dz in -r - 4..=r + 4 {
+                for dx in -r - 4..=r + 4 {
                     let d = IVec2::new(dx, dz);
-                    // Every neighbour of a meshed column is generated...
+                    // Every column within 2 of a meshed one is generated, and
+                    // within 1 it is in ring ≤ 1 (lit).
                     if d.length_squared() <= r * r {
-                        for n in NEIGHBOURS {
-                            assert!(set.contains(&(dx + n.x, dz + n.y)), "r {r} {d}");
+                        assert_eq!(set.get(&(dx, dz)), Some(&0));
+                        for ez in -2..=2i32 {
+                            for ex in -2..=2i32 {
+                                let ring = set.get(&(dx + ex, dz + ez)).copied();
+                                assert!(
+                                    ring.is_some_and(|k| k as i32 <= ex.abs().max(ez.abs())),
+                                    "r {r} {d}"
+                                );
+                            }
                         }
                     }
-                    // ...nothing else is, and all of it is kept until R+3.
-                    assert_eq!(set.contains(&(dx, dz)), generate_wanted(d, r));
-                    if set.contains(&(dx, dz)) {
-                        assert!(d.length_squared() <= (r + 3) * (r + 3) - 2 * r);
+                    // ...nothing else is, and all of it is kept until R+4.
+                    assert_eq!(set.contains_key(&(dx, dz)), generate_wanted(d, r));
+                    if set.contains_key(&(dx, dz)) {
+                        let keep = r + UNLOAD_MARGIN as i32;
+                        assert!(d.length_squared() <= keep * keep, "r {r} {d}");
                     }
                 }
             }
             assert_eq!(column_offsets(r as u32), v, "deterministic");
             // The mesh disc is a prefix.
-            let disc = v.iter().take_while(|d| d.length_squared() <= r * r).count();
+            let disc = v
+                .iter()
+                .take_while(|(d, _)| d.length_squared() <= r * r)
+                .count();
             assert_eq!(disc, columns_within(r as u32));
         }
     }
@@ -1214,7 +1891,7 @@ mod tests {
         let mut shown = Vec::new();
         for workers in [1, 4] {
             let mut s = streamer(3, workers);
-            let mut w = World::new();
+            let mut w = World::streamed();
             let mut sink = Sink::default();
             s.settle(&mut w, &view, &mut sink);
             assert_consistent(&s, &w, &sink, &view);
@@ -1236,7 +1913,7 @@ mod tests {
     #[test]
     fn moving_away_and_back_is_bounded_and_exact() {
         let mut s = streamer(MIN_RADIUS, 4);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Sink::default();
         let bound = columns_within(MIN_RADIUS + UNLOAD_MARGIN);
         let path: Vec<f64> = (0..=14)
@@ -1254,9 +1931,13 @@ mod tests {
         let view = view_at(5.0, 5.0, 0.0);
         s.settle(&mut w, &view, &mut sink);
         assert_consistent(&s, &w, &sink, &view);
-        // Nothing outside R+3 is resident in the sink either.
+        // Nothing unloaded is resident in the sink, nor anything beyond
+        // the mesh disc (dropped at the sweep: GPU memory follows R).
+        let r2 = (MIN_RADIUS * MIN_RADIUS) as i32;
         for p in sink.meshes.keys() {
             assert!(w.chunk(*p).is_some(), "{p:?} shown but unloaded");
+            let d = ColumnPos::of_chunk(*p).0 - view.column().0;
+            assert!(d.length_squared() <= r2, "{p:?} shown beyond R");
         }
     }
 
@@ -1264,7 +1945,7 @@ mod tests {
     #[test]
     fn hysteresis() {
         let mut s = streamer(3, 2);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Sink::default();
         s.settle(&mut w, &view_at(31.0, 5.0, 0.0), &mut sink);
         let loaded = s.stats().loaded_columns;
@@ -1280,7 +1961,7 @@ mod tests {
     #[test]
     fn edits_during_flight_are_reflected() {
         let mut s = streamer(3, 4);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Sink::default();
         let view = view_at(16.0, 16.0, 0.0);
         // Load the 3×3 around the camera, then edit while meshing.
@@ -1308,7 +1989,7 @@ mod tests {
     #[test]
     fn set_radius_shrinks_and_grows() {
         let mut s = streamer(6, 4);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Sink::default();
         let view = view_at(5.0, 5.0, 0.0);
         s.settle(&mut w, &view, &mut sink);
@@ -1331,7 +2012,7 @@ mod tests {
     fn camera_outside_the_world_height_still_meshes_the_terrain() {
         for y in [300.5, 600.5, 5000.5, -300.5] {
             let mut s = streamer(4, 4);
-            let mut w = World::new();
+            let mut w = World::streamed();
             let mut sink = Sink::default();
             let view = view_at_y(5.0, y, 5.0, 0.0);
             s.settle(&mut w, &view, &mut sink);
@@ -1362,7 +2043,7 @@ mod tests {
             }
         }
         let mut s = streamer(4, 2);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Refusing(Sink::default());
         let view = view_at(5.0, 5.0, 0.0);
         s.settle(&mut w, &view, &mut sink);
@@ -1375,7 +2056,7 @@ mod tests {
     #[test]
     fn nearest_hole_all_around_matches_brute_force() {
         let mut s = streamer(6, 2);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Sink::default();
         let view = view_at(5.0, 5.0, 0.0); // looking +X
         s.settle(&mut w, &view, &mut sink);
@@ -1401,7 +2082,7 @@ mod tests {
     #[test]
     fn holes_are_reported_before_settling() {
         let mut s = streamer(3, 1);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Sink::default();
         let view = view_at(5.0, 5.0, 0.0);
         s.tick(&mut w, &view, &mut sink);
@@ -1410,10 +2091,317 @@ mod tests {
         assert_eq!(s.nearest_hole(&view), None);
     }
 
+    fn rec(p: IVec3, d: &crate::world::DirtyChunks) -> EditRecord {
+        EditRecord { pos: p, old: d.old }
+    }
+
+    /// Terrain with light worth checking: TestGen's ground plus a leaf
+    /// canopy, an overhang, a cave pocket and glowstone at column corners.
+    struct LitGen;
+    impl ColumnSource for LitGen {
+        fn generate_column(&self, col: ColumnPos, g: &mut GenScratch) -> GeneratedColumn {
+            let base = TestGen.generate_column(col, g);
+            let mut chunks: Vec<Chunk> = base.chunks.iter().map(|c| (**c).clone()).collect();
+            let h = |x: i32, z: i32| crate::noise::hash32(x as u32, z as u32, 0x1E7);
+            let mut set = |x: u32, y: u32, z: u32, b: Block| {
+                chunks[(y / 32) as usize].set(UVec3::new(x, y % 32, z), b);
+            };
+            let k = h(col.0.x, col.0.y);
+            // Glowstone at the column's (0, 0) corner, in a small pocket.
+            for y in 30..34 {
+                set(0, y, 0, Block::Air);
+                set(1, y, 0, Block::Air);
+            }
+            set(0, 31, 0, Block::Glowstone);
+            // A canopy and an overhang.
+            let (cx, cz) = (4 + k % 20, 4 + (k >> 8) % 20);
+            for dz in 0..5 {
+                for dx in 0..5 {
+                    set(cx + dx, 52, cz + dz, Block::Leaves);
+                    set(cx + dx, 50, cz + dz + 2, Block::Stone);
+                }
+            }
+            if k % 3 == 0 {
+                set(16, 45, 16, Block::Lamp);
+            }
+            GeneratedColumn {
+                chunks: std::array::from_fn(|i| Arc::new(chunks[i].clone())),
+            }
+        }
+    }
+
+    /// Every column within R has exactly the light a fresh job computes.
+    fn assert_light_exact(s: &Streamer, w: &World, view: &StreamView) {
+        let r2 = (s.cfg.radius * s.cfg.radius) as i32;
+        let mut scratch = crate::light::column::LightScratch::default();
+        for d in &s.offsets {
+            if d.length_squared() > r2 {
+                continue;
+            }
+            let col = ColumnPos(view.column().0 + *d);
+            let fresh =
+                crate::light::column::light_column(&LightJob::capture(w, col, 0), &mut scratch);
+            for (cy, l) in fresh.chunks.iter().enumerate() {
+                let pos = col.chunk(cy as i32);
+                let have = w.light(pos).unwrap_or_else(|| panic!("{pos:?} unlit"));
+                let chunk = w.chunk(pos).unwrap();
+                for i in 0..CHUNK_VOLUME {
+                    let b = chunk.get_index(i);
+                    assert_eq!(have.effective(b, i), l.effective(b, i), "{pos:?} voxel {i}");
+                }
+            }
+        }
+    }
+
+    fn lit_streamer(r: u32, workers: usize) -> Streamer {
+        Streamer::new(StreamConfig::new(r, workers), Arc::new(LitGen), workers)
+    }
+
+    /// Light is the same whatever the worker count and the order columns
+    /// arrived in (two approach paths), and exact.
+    #[test]
+    fn light_is_load_order_independent() {
+        let view = view_at(40.0, -70.0, 30.0);
+        let mut seen: Vec<Vec<(ChunkPos, crate::light::ChunkLight)>> = Vec::new();
+        for (workers, path) in [(1, 0), (2, 1), (7, 0), (7, 1)] {
+            let mut s = lit_streamer(3, workers);
+            let mut w = World::streamed();
+            let mut sink = Sink::default();
+            // Approach from far east or far north, ticking so results arrive
+            // in different orders.
+            for i in (1..6).rev() {
+                let off = i as f64 * 32.0;
+                let v = if path == 0 {
+                    view_at(40.0 + off, -70.0, 30.0)
+                } else {
+                    view_at(40.0, -70.0 - off, 30.0)
+                };
+                for _ in 0..3 {
+                    s.tick(&mut w, &v, &mut sink);
+                }
+            }
+            s.settle(&mut w, &view, &mut sink);
+            assert_consistent(&s, &w, &sink, &view);
+            assert_light_exact(&s, &w, &view);
+            let mut v: Vec<_> = s
+                .offsets
+                .iter()
+                .filter(|d| d.length_squared() <= 9)
+                .flat_map(|d| {
+                    let col = ColumnPos(view.column().0 + *d);
+                    (0..COLUMN_CHUNKS as i32).map(move |cy| col.chunk(cy))
+                })
+                .map(|p| (p, (**w.light(p).unwrap()).clone()))
+                .collect();
+            v.sort_by_key(|e| e.0);
+            seen.push(v);
+        }
+        for v in &seen[1..] {
+            assert!(*v == seen[0], "light differs between runs");
+        }
+    }
+
+    /// Player-style edits relight incrementally; the light and every shown
+    /// mesh match a fresh computation after the urgent lane lands.
+    #[test]
+    fn incremental_edits_keep_light_and_meshes_exact() {
+        let mut s = lit_streamer(3, 2);
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        let edits = [
+            (IVec3::new(5, 41, 5), Block::Glowstone),
+            (IVec3::new(31, 40, 31), Block::Air),
+            (IVec3::new(31, 39, 31), Block::Air),
+            (IVec3::new(5, 41, 5), Block::Air),
+            (IVec3::new(0, 42, 33), Block::Lamp),
+        ];
+        for (p, b) in edits {
+            let Some(d) = w.set_block(p, b) else { continue };
+            let rep = s.apply_edit(&mut w, &[rec(p, &d)], d.as_slice(), &mut sink);
+            assert!(!rep.fallback, "{p}: {rep:?}");
+            assert!(rep.light_chunks >= 1 || b == Block::Air);
+        }
+        s.settle(&mut w, &view, &mut sink);
+        assert_light_exact(&s, &w, &view);
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// An edit while light jobs are in flight discards their results; they
+    /// are resubmitted and the final light is exact.
+    #[test]
+    fn edit_during_light_flight_is_discarded() {
+        let mut s = lit_streamer(3, 1);
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        // Tick until some light job is in flight, then edit around it.
+        let mut edited = false;
+        for _ in 0..2000 {
+            s.tick(&mut w, &view, &mut sink);
+            std::thread::sleep(Duration::from_micros(200));
+            let inflight: Vec<ColumnPos> = s
+                .columns
+                .iter()
+                .filter(|(_, c)| c.light == LightState::InFlight)
+                .map(|(p, _)| *p)
+                .collect();
+            if let Some(col) = inflight.first() {
+                let o = col.origin();
+                let p = IVec3::new(o.x + 3, 47, o.y + 3);
+                if let Some(d) = w.set_block(p, Block::Glowstone) {
+                    s.apply_edit(&mut w, &[rec(p, &d)], d.as_slice(), &mut sink);
+                    edited = true;
+                    break;
+                }
+            }
+        }
+        assert!(edited, "never caught a light job in flight");
+        s.settle(&mut w, &view, &mut sink);
+        assert!(s.stats().light_discarded >= 1);
+        assert_light_exact(&s, &w, &view);
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// An edit next to an unlit column falls back: the lit columns around it
+    /// go stale, urgent jobs relight them, and the light ends exact.
+    #[test]
+    fn fallback_relights_through_urgent_jobs() {
+        let mut s = lit_streamer(4, 2);
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        // A fill over 3 columns can't relight incrementally.
+        let rep = dig(&mut s, &mut w, &mut sink, 28..68, 44..48);
+        assert!(rep.fallback);
+        assert!(s.columns.values().any(|c| c.light == LightState::Stale));
+        s.settle(&mut w, &view, &mut sink);
+        assert!(s.stats().relight_jobs >= 1);
+        assert!(s.columns.values().all(|c| c.light != LightState::Stale));
+        assert_light_exact(&s, &w, &view);
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// Sets `points` to `b` through `apply_edit`, as one batch.
+    fn fill(
+        s: &mut Streamer,
+        w: &mut World,
+        sink: &mut Sink,
+        points: impl IntoIterator<Item = IVec3>,
+        b: Block,
+    ) -> EditReport {
+        let (mut recs, mut dirty) = (Vec::new(), Vec::new());
+        for p in points {
+            if let Some(d) = w.set_block(p, b) {
+                recs.push(rec(p, &d));
+                dirty.extend_from_slice(d.as_slice());
+            }
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        s.apply_edit(w, &recs, &dirty, sink)
+    }
+
+    /// Fills `x` × `y` at z 10 with air.
+    fn dig(
+        s: &mut Streamer,
+        w: &mut World,
+        sink: &mut Sink,
+        xs: std::ops::Range<i32>,
+        ys: std::ops::Range<i32>,
+    ) -> EditReport {
+        let points = xs.flat_map(move |x| ys.clone().map(move |y| IVec3::new(x, y, 10)));
+        fill(s, w, sink, points, Block::Air)
+    }
+
+    /// A fill across a column border (2 columns) relights incrementally:
+    /// no column goes stale, no light job runs, and the light is exact at
+    /// once, before any further tick.
+    #[test]
+    fn cross_border_fill_relights_incrementally() {
+        let mut s = lit_streamer(4, 2);
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        let jobs = s.stats().relight_jobs;
+        let rep = dig(&mut s, &mut w, &mut sink, 24..40, 30..48);
+        assert!(!rep.fallback && rep.light_chunks > 0, "{rep:?}");
+        assert!(s.columns.values().all(|c| c.light != LightState::Stale));
+        assert_light_exact(&s, &w, &view);
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(s.stats().relight_jobs, jobs);
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// A relight past its budget stops, hands the whole view to urgent
+    /// light jobs, and the light still ends exact.
+    #[test]
+    fn relight_over_budget_falls_back() {
+        let mut s = lit_streamer(4, 2);
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        s.relight_budget = Duration::ZERO;
+        // Emitters in open air flood thousands of cells.
+        let lamps = (0..4).map(|i| IVec3::new(4 + 7 * i, 70, 4 + 7 * i));
+        let rep = fill(&mut s, &mut w, &mut sink, lamps, Block::Glowstone);
+        assert!(rep.over_budget && rep.fallback, "{rep:?}");
+        assert!(s.columns.values().any(|c| c.light == LightState::Stale));
+        s.settle(&mut w, &view, &mut sink);
+        assert!(s.columns.values().all(|c| c.light != LightState::Stale));
+        assert_light_exact(&s, &w, &view);
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// Urgent remeshes jump the in-flight cap.
+    #[test]
+    fn urgent_meshes_ignore_the_cap() {
+        let (mut s, mut w, mut sink, view) = settled(1);
+        s.cfg.max_in_flight = 0;
+        let pos = ChunkPos::new(0, 1, 0);
+        s.mark_dirty_urgent(&[pos]);
+        s.tick(&mut w, &view, &mut sink);
+        assert_eq!(s.pool.in_flight(), 1, "submitted despite a zero cap");
+        assert!(s.urgent_inflight.contains(&pos));
+        s.cfg.max_in_flight = 64;
+        s.settle(&mut w, &view, &mut sink);
+        assert!(s.urgent_inflight.is_empty() && s.urgent.is_empty());
+        assert_consistent(&s, &w, &sink, &view);
+    }
+
+    /// Switching fancy/fast leaves remeshes every shown chunk.
+    #[test]
+    fn mesh_opts_change_remeshes_everything() {
+        let mut s = lit_streamer(3, 2);
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        let fancy_cutout: u32 = sink.meshes.values().map(|m| m.cutout_quads()).sum();
+        assert!(fancy_cutout > 0);
+        s.set_mesh_opts(
+            &mut w,
+            MeshOpts {
+                fancy_leaves: false,
+                ao: true,
+            },
+        );
+        s.settle(&mut w, &view, &mut sink);
+        assert_consistent(&s, &w, &sink, &view);
+        assert_eq!(
+            sink.meshes.values().map(|m| m.cutout_quads()).sum::<u32>(),
+            0
+        );
+    }
+
     /// Settles a 3-radius world around (16, 16) and returns its parts.
     fn settled(workers: usize) -> (Streamer, World, Sink, StreamView) {
         let mut s = streamer(3, workers);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Sink::default();
         let view = view_at(16.0, 16.0, 0.0);
         s.settle(&mut w, &view, &mut sink);
@@ -1431,8 +2419,10 @@ mod tests {
         let dirty = w.set_block(p, Block::Air).unwrap();
         assert!(dirty.as_slice().len() >= 4, "{:?}", dirty.as_slice());
         let before = sink.upserts;
-        let n = s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink);
-        assert_eq!(n as usize, dirty.as_slice().len());
+        let rep = s.apply_edit(&mut w, &[rec(p, &dirty)], dirty.as_slice(), &mut sink);
+        let n = rep.sync_chunks;
+        assert!(n as usize >= dirty.as_slice().len());
+        assert!(!rep.fallback && rep.urgent_chunks == 0, "{rep:?}");
         assert_eq!(sink.upserts - before, n as u64);
         // Consistent right away, without another tick.
         assert_consistent(&s, &w, &sink, &view);
@@ -1455,7 +2445,7 @@ mod tests {
         assert_eq!(s.columns[&col].mesh[pos.0.y as usize], MeshState::InFlight);
         // Now an edit, remeshed synchronously.
         let dirty = w.set_block(p, Block::Air).unwrap();
-        s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink);
+        s.apply_edit(&mut w, &[rec(p, &dirty)], dirty.as_slice(), &mut sink);
         let rejected = s.stats().rejected;
         s.settle(&mut w, &view, &mut sink);
         assert!(s.stats().stale_dropped >= 1);
@@ -1468,7 +2458,7 @@ mod tests {
     #[test]
     fn edit_beside_unready_column_falls_back() {
         let mut s = streamer(3, 1);
-        let mut w = World::new();
+        let mut w = World::streamed();
         let mut sink = Sink::default();
         // Load one column by hand (no neighbours).
         let col = ColumnPos::new(0, 0);
@@ -1483,7 +2473,9 @@ mod tests {
         s.apply_columns(&mut w);
         let p = IVec3::new(5, 40, 5);
         let dirty = w.set_block(p, Block::Air).unwrap();
-        assert_eq!(s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink), 0);
+        let rep = s.apply_edit(&mut w, &[rec(p, &dirty)], dirty.as_slice(), &mut sink);
+        assert_eq!(rep.sync_chunks, 0);
+        assert!(rep.fallback, "neighbours aren't lit");
         let pos = ChunkPos::of_block(p);
         assert_eq!(s.columns[&col].mesh[pos.0.y as usize], MeshState::Needed);
         assert!(s.columns[&col].modified);
@@ -1496,7 +2488,7 @@ mod tests {
         let (mut s, mut w, mut sink, view) = settled(2);
         let p = IVec3::new(5, 41, 5);
         let dirty = w.set_block(p, Block::Log).unwrap();
-        s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink);
+        s.apply_edit(&mut w, &[rec(p, &dirty)], dirty.as_slice(), &mut sink);
         // Far enough that no column stays loaded by the hysteresis (R+3).
         let far = view_at(16.0 + 32.0 * 20.0, 16.0, 0.0);
         s.settle(&mut w, &far, &mut sink);
@@ -1538,7 +2530,7 @@ mod tests {
         let (mut s, mut w, mut sink, view) = settled(2);
         let p = IVec3::new(5, 41, 5);
         let dirty = w.set_block(p, Block::Log).unwrap();
-        s.apply_edit(&mut w, p, dirty.as_slice(), &mut sink);
+        s.apply_edit(&mut w, &[rec(p, &dirty)], dirty.as_slice(), &mut sink);
         let far = view_at(16.0 + 32.0 * 20.0, 16.0, 0.0);
         s.settle(&mut w, &far, &mut sink);
         assert_eq!(s.stats().saved_columns, 1);

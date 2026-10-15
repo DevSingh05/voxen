@@ -1,0 +1,24 @@
+# The day/night cycle (Phase 5a): the spawn view at sunrise, noon, sunset and
+# midnight (F3 on, showing the time and light levels), then time running.
+# Scripts start paused at noon (or --time).
+spawn
+look 45 -5
+time 06:00
+expect time 06:00
+expect time 0
+shot shots/day_0600.png
+time 12:00
+expect time 6000
+shot shots/day_1200.png
+time 18:00
+shot shots/day_1800.png
+time 00:00
+f3 on
+shot shots/day_0000.png
+f3 off
+time run
+tick 20
+expect time 18020
+time pause
+tick 20
+expect time 18020

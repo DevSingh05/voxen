@@ -30,6 +30,16 @@ pub mod keys {
     pub const TOGGLE_FLY: KeyCode = KeyCode::KeyF;
     pub const HIDE_HUD: KeyCode = KeyCode::F1;
     pub const DEBUG: KeyCode = KeyCode::F3;
+    /// Time +1 hour (Shift: −1 hour).
+    pub const TIME_SKIP: KeyCode = KeyCode::F6;
+    /// Pause/run time.
+    pub const TIME_PAUSE: KeyCode = KeyCode::F7;
+    /// Ambient occlusion on/off.
+    pub const TOGGLE_AO: KeyCode = KeyCode::F8;
+    /// Fancy/fast leaves (remeshes in the background).
+    pub const TOGGLE_LEAVES: KeyCode = KeyCode::F9;
+    /// Brightness 0 → 0.5 → 1.
+    pub const BRIGHTNESS: KeyCode = KeyCode::F10;
     pub const SLOTS: [KeyCode; 9] = [
         KeyCode::Digit1,
         KeyCode::Digit2,

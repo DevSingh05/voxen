@@ -1,6 +1,7 @@
 // Block shader. Vertex pulling: there are no vertex buffers. Each 16-byte quad
 // in the `quads` pool expands to 4 vertices; see docs/design/phase2-chunks.md
-// §7 for the bit layout (mirrored by `Quad::pack` in mesh.rs).
+// §7 for the bit layout (mirrored by `Quad::pack` in mesh.rs). Lighting, the
+// sky and the day/night cycle: docs/design/phase5a-lighting.md §10.
 
 // Must match `CameraUniform` in renderer.rs (a test checks the field order).
 struct Camera {
@@ -20,6 +21,19 @@ struct Camera {
     // x = fog start, y = fog end (blocks), z = 1/(end - start),
     // w = 1 underwater: spherical distance instead of horizontal.
     fog: vec4<f32>,
+    // xyz = unit sun direction, w = star brightness (0 by day, 0.5 at night).
+    sun_dir: vec4<f32>,
+    // rgb = sky-light multiplier at this time (perceptual), w = minimum
+    // ambient (perceptual).
+    sky_light: vec4<f32>,
+    // rgb = block-light tint scale, w = brightness ("gamma") in [0, 1].
+    block_light: vec4<f32>,
+    // rgb = sunset glow colour × strength (linear), w = its HG anisotropy.
+    glow: vec4<f32>,
+    // x = reserved (AO is baked into meshes: off = every corner 3),
+    // y = pixel angle (2·tan(fov/2)/height),
+    // z = sky rotation (radians), w = 1 if sky bodies are drawn (0 underwater).
+    misc: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -43,26 +57,23 @@ const CORNERS = array<vec3<f32>, 24>(
 const UVS = array<vec2<f32>, 4>(vec2(0., 1.), vec2(1., 1.), vec2(1., 0.), vec2(0., 0.));
 // Fixed per-face brightness (`Face::shade`), Minecraft-style.
 const SHADE = array<f32, 6>(0.6, 0.6, 1.0, 0.5, 0.8, 0.8);
+// Texture layers of the sky bodies (`Tex::Sun`, `Tex::Moon`; a test checks).
+const SUN_LAYER: i32 = 16;
+const MOON_LAYER: i32 = 17;
+// The sun path's tilt toward +Z (`atmosphere::SUN_TILT_DEG`), as sin/cos.
+const TILT_SIN: f32 = 0.34202014;
+const TILT_COS: f32 = 0.93969262;
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) layer: u32,
-    @location(2) shade: f32,
     // Eye → vertex, in blocks; drives fog.
-    @location(3) view: vec3<f32>,
+    @location(2) view: vec3<f32>,
+    // x = sky level, y = block level (0..15, fractional), z = AO factor ×
+    // the face's fixed shade (one varying for both).
+    @location(3) light: vec3<f32>,
 };
-
-// Brightness for a 2-bit AO value (3 = unoccluded). Placeholder curve until
-// Phase 5; it must stay 1.0 at 3 so unlit output matches Phase 1.
-fn ao_factor(ao: u32) -> f32 {
-    return 0.4 + 0.2 * f32(ao);
-}
-
-// Brightness for a 4-bit light level. Placeholder until Phase 5.
-fn light_factor(level: u32) -> f32 {
-    return f32(level) / 15.0;
-}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> VertexOut {
@@ -92,13 +103,57 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -
     out.view = rel - camera.eye_frac.xyz;
     out.uv = UVS[corner] * vec2(w, h); // the sampler repeats
     out.layer = extractBits(q.y, 0u, 16u);
+    // Per corner: 2-bit AO, and light as integer level (word 3) plus two
+    // fraction bits (word 2), i.e. the 4-sample smooth-light sum / 4.
     let ao = extractBits(q.z, corner * 2u, 2u);
-    let sky = extractBits(q.w, corner * 8u + 4u, 4u);
-    out.shade = SHADE[face] * ao_factor(ao) * light_factor(sky);
+    let sky = extractBits(q.w, corner * 8u + 4u, 4u) * 4u + extractBits(q.z, 8u + corner * 4u, 2u);
+    let blk = extractBits(q.w, corner * 8u, 4u) * 4u + extractBits(q.z, 10u + corner * 4u, 2u);
+    // Minecraft's AO steps (1, 0.8, 0.6, 0.4) act on gamma-space colour;
+    // linearised here so they read the same on our linear albedo.
+    let ao_f = pow(0.4 + 0.2 * f32(ao), 2.2);
+    out.light = vec3(f32(sky) / 4.0, f32(blk) / 4.0, ao_f * SHADE[face]);
     return out;
 }
 
-// Sky colour along `dir`: horizon to zenith; below the horizon stays at the
+// Minecraft's light-level curve.
+fn bright(l: f32) -> f32 {
+    let f = l / 15.0;
+    return f / (4.0 - 3.0 * f);
+}
+
+// Block light's warm tint.
+fn warm(b: f32) -> vec3<f32> {
+    return vec3(b, b * ((b * 0.6 + 0.4) * 0.6 + 0.4), b * (b * b * 0.6 + 0.4));
+}
+
+// Rec. 709 luma weights, for the ambient floor.
+const LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+// Linear light multiplier for sky level `sky` and block level `blk`, per
+// fragment (a per-vertex curve washed gradients out). Minecraft's order, in
+// perceptual space: sky scaled by the time of day plus warm block light,
+// clamped, the brightness slider after the sum; then the ambient floor and
+// linearisation for the sRGB target. Mirrored by `atmosphere::light_mult`.
+fn light_mult(sky: f32, blk: f32) -> vec3<f32> {
+    var p = bright(sky) * camera.sky_light.rgb + warm(bright(blk)) * camera.block_light.rgb;
+    p = clamp(p, vec3(0.0), vec3(1.0));
+    let g = camera.block_light.w;
+    let q = (1.0 - p) * (1.0 - p);
+    p = mix(p, 1.0 - q * q, g); // 1 − (1 − p)⁴: Minecraft's brightness lift
+    // The floor lifts luminance with grey (a per-channel max turned the warm
+    // edge of block light magenta), and the slider scales it (×0.75 at 0,
+    // ×1 at the default 0.5, ×1.25 at 1), so brightness lifts unlit caves.
+    let floor = camera.sky_light.w * (0.75 + 0.5 * g);
+    p = min(p + max(floor - dot(p, LUMA), 0.0), vec3(1.0));
+    return pow(p, vec3(2.2));
+}
+
+// Albedo × light × AO × face shade.
+fn lit(albedo: vec3<f32>, in: VertexOut) -> vec3<f32> {
+    return albedo * light_mult(in.light.x, in.light.y) * in.light.z;
+}
+
+// Sky gradient along `dir`: horizon to zenith; below the horizon stays at the
 // horizon colour. Mirrored by `atmosphere::sky_color`. The curve 1 - (1 - y)²
 // rises quickly but with a finite slope (2) at the horizon; `sqrt` had an
 // infinite one there, which showed as a bright crease line.
@@ -106,6 +161,34 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     let s = 1.0 - clamp(dir.y, 0.0, 1.0);
     let t = 1.0 - s * s;
     return mix(camera.sky_horizon.rgb, camera.sky_zenith.rgb, t);
+}
+
+// Henyey-Greenstein phase, normalised to 1 toward the sun.
+fn hg(cos_t: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * cos_t, 1.5) * (1.0 - g) / (1.0 + g);
+}
+
+// Sunlight scattered around the sun at every elevation: a tight bright
+// core and a wide faint skirt, by angle from the sun.
+const HALO = vec3(1.0, 0.9, 0.7);
+
+// The gradient plus the sunset glow, strongest near the sun and the horizon,
+// and the sun's halo. Fog uses it too, so fog turns orange toward a setting
+// sun and terrain fogged in front of the sun matches the halo behind it.
+fn sky_base(dir: vec3<f32>) -> vec3<f32> {
+    var c = sky(dir);
+    let s = camera.sun_dir.xyz;
+    let ct = dot(dir, s);
+    let band = pow(1.0 - clamp(dir.y, 0.0, 1.0), 3.0);
+    c += camera.glow.rgb * band * (hg(ct, camera.glow.w) + 0.25 * hg(ct, 0.3));
+    // Off underwater and once the sun has set (`misc.w` = sky bodies on).
+    let up = camera.misc.w * smoothstep(-0.05, 0.05, s.y);
+    if up > 0.0 && ct > 0.5 {
+        let a = sqrt(2.0 * (1.0 - ct)); // ≈ the angle to the sun
+        c += HALO * up * (0.3 * exp(-a / 0.05) + 0.06 * exp(-a / 0.25));
+    }
+    return c;
 }
 
 // Cylindrical distance fog toward the sky colour along the same ray, so a
@@ -116,21 +199,46 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
 fn apply_fog(c: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
     let d = select(length(view.xz), length(view), camera.fog.w > 0.5);
     let f = smoothstep(camera.fog.x, camera.fog.y, d);
-    return mix(c, sky(normalize(view)), f);
+    // Most fragments are nearer than the fog start: skip the sky colour (a
+    // coherent branch, by distance).
+    if f <= 0.0 {
+        return c;
+    }
+    return mix(c, sky_base(normalize(view)), f);
 }
 
+// Opaque pass. Never `discard` here: on tile-based GPUs it disables hidden
+// surface removal for the whole draw.
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
-    return vec4<f32>(apply_fog(color.rgb * in.shade, in.view), 1.0);
+    return vec4<f32>(apply_fog(lit(color.rgb, in), in.view), 1.0);
+}
+
+// Cutout pass (fancy leaves): alpha-tested, depth-written, after the opaque
+// pass. The sample comes before the discard (uniform control flow).
+@fragment
+fn fs_cutout(in: VertexOut) -> @location(0) vec4<f32> {
+    let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
+    if color.a < 0.5 {
+        discard;
+    }
+    return vec4<f32>(apply_fog(lit(color.rgb, in), in.view), 1.0);
 }
 
 // Translucent pass (water): same vertex stage, texture alpha kept for
 // blending. Drawn after the sky with depth writes off.
+//
+// Distant water turns opaque before the fog starts: at a grazing view the
+// seabed behind it is much farther away and already fogged toward the sky,
+// and the unfogged surface blended over it drew a flat lavender band along
+// the horizon at sunset. Not underwater (`fog.w`), where the fog is short.
 @fragment
 fn fs_water(in: VertexOut) -> @location(0) vec4<f32> {
     let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
-    return vec4<f32>(apply_fog(color.rgb * in.shade, in.view), color.a);
+    let d = length(in.view.xz);
+    let far = smoothstep(0.5 * camera.fog.x, camera.fog.x, d) * (1.0 - camera.fog.w);
+    return vec4<f32>(apply_fog(lit(color.rgb, in), in.view), mix(color.a, 1.0, far));
 }
 
 struct SkyOut {
@@ -150,10 +258,178 @@ fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOut {
     return out;
 }
 
+// PCG integer hash (wrapping u32 arithmetic).
+fn pcg(v: u32) -> u32 {
+    let s = v * 747796405u + 2891336453u;
+    let w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+// A square pixel-art body (sun or moon) of half-size `size` (tangent units)
+// centred on direction `s`, kept upright against the horizon (a basis tied
+// to the tilted sun path turned it ~25° at sunrise). `px` is a pixel's size
+// in tangent units. Texels are sampled "sharp bilinear": flat inside, a
+// one-pixel blend across texel edges, so the edge doesn't crawl as the sky
+// turns. Returns premultiplied colour (linear) and coverage.
+fn body(dir: vec3<f32>, s: vec3<f32>, size: f32, layer: i32, px: f32) -> vec4<f32> {
+    let d = dot(dir, s);
+    if d <= 0.0 {
+        return vec4(0.0);
+    }
+    // The path's tilt keeps the body off the zenith, so s.xz is never 0.
+    let u = normalize(vec3(-s.z, 0.0, s.x));
+    let v = cross(u, s);
+    let p = vec2(dot(dir, u), dot(dir, v)) / d;
+    if max(abs(p.x), abs(p.y)) >= size + px {
+        return vec4(0.0);
+    }
+    // Texel coordinates with centres at integers; flip v so the tile's top
+    // row is up.
+    let tc = (vec2(p.x, -p.y) / size * 0.5 + 0.5) * 16.0 - 0.5;
+    let texel_px = (size / 8.0) / px;
+    let base = floor(tc);
+    let f = clamp((tc - base - 0.5) * texel_px + 0.5, vec2(0.0), vec2(1.0));
+    let i0 = vec2<i32>(base);
+    var acc = vec4(0.0);
+    for (var k = 0; k < 4; k++) {
+        let o = vec2(k & 1, k >> 1u);
+        let t = i0 + o;
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        if w > 0.0 && all(t >= vec2(0)) && all(t <= vec2(15)) {
+            let c = textureLoad(block_textures, t, layer, 0);
+            acc += vec4(c.rgb * c.a, c.a) * w;
+        }
+    }
+    return acc;
+}
+
+// Into the sun path's frame: undo the tilt, then the day's rotation. Linear,
+// so it also turns screen-space derivatives of a direction.
+fn sky_frame(dir: vec3<f32>) -> vec3<f32> {
+    let t = vec3(dir.x, TILT_COS * dir.y + TILT_SIN * dir.z, -TILT_SIN * dir.y + TILT_COS * dir.z);
+    let a = -camera.misc.z;
+    return vec3(cos(a) * t.x - sin(a) * t.y, sin(a) * t.x + cos(a) * t.y, t.z);
+}
+
+// The direction of point `uv` (in [-1, 1]²) on cube face `face`.
+fn cube_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
+    let sgn = select(-1.0, 1.0, (face & 1u) == 0u);
+    switch face >> 1u {
+        case 0u: {
+            return vec3(sgn, uv.x, uv.y);
+        }
+        case 1u: {
+            return vec3(uv.x, sgn, uv.y);
+        }
+        default: {
+            return vec3(uv.x, uv.y, sgn);
+        }
+    }
+}
+
+// Stable stars: the sky direction, turned with the sky, is mapped onto a cube
+// of 192×192 cells per face; 3% of cells hold a star with a hashed position,
+// size and tint. Each star is a point of fixed energy (∝ its area) spread
+// over the pixel grid by a box of at least 2 pixels, integrated exactly per
+// pixel: the summed and the peak brightness don't depend on where the star
+// falls between pixel centres, so stars neither pulse as the sky turns nor
+// shimmer when the camera moves. `dx`/`dy` are the view ray's screen-space
+// derivatives (one pixel). The pixel's cell and its 8 neighbours are
+// checked, so a star's footprint may cross into the next cell.
+fn stars(dir: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> vec3<f32> {
+    let b = camera.sun_dir.w * smoothstep(0.0, 0.1, dir.y);
+    if b <= 0.0 {
+        return vec3(0.0);
+    }
+    let sd = sky_frame(dir);
+    let sx = sky_frame(dx);
+    let sy = sky_frame(dy);
+    let lx = dot(sx, sx);
+    let ly = dot(sy, sy);
+    // Radians per pixel.
+    let pix = sqrt(0.5 * (lx + ly));
+    let m = abs(sd);
+    var face: u32;
+    var uv: vec2<f32>;
+    if m.x >= m.y && m.x >= m.z {
+        face = select(1u, 0u, sd.x > 0.0);
+        uv = sd.yz / m.x;
+    } else if m.y >= m.z {
+        face = select(3u, 2u, sd.y > 0.0);
+        uv = sd.xz / m.y;
+    } else {
+        face = select(5u, 4u, sd.z > 0.0);
+        uv = sd.xy / m.z;
+    }
+    let cells = 192.0;
+    let g = (uv * 0.5 + 0.5) * cells;
+    let home = vec2<i32>(clamp(floor(g), vec2(0.0), vec2(cells - 1.0)));
+    var acc = vec3(0.0);
+    for (var k = 0; k < 9; k++) {
+        let cell = home + vec2(k % 3 - 1, k / 3 - 1);
+        if any(cell < vec2(0)) || any(cell >= vec2(i32(cells))) {
+            continue;
+        }
+        let cu = vec2<u32>(cell);
+        let h = pcg(face * 0x9E3779B9u ^ pcg(cu.x * 0x85EBCA6Bu ^ pcg(cu.y + 0x27D4EB2Fu)));
+        if h % 1000u >= 30u {
+            continue;
+        }
+        let h2 = pcg(h);
+        let centre = vec2(f32(h2 & 255u), f32((h2 >> 8u) & 255u)) / 255.0 * 0.5 + 0.25;
+        let star = normalize(cube_dir(face, (vec2<f32>(cell) + centre) / cells * 2.0 - 1.0));
+        // Offset from this pixel's centre to the star, in pixels.
+        let off = star - sd;
+        let o = vec2(dot(off, sx) / lx, dot(off, sy) / ly);
+        // Angular radius, in pixels.
+        let r = (0.15 + 0.1 * f32((h2 >> 16u) & 255u) / 255.0) * 2.0 / cells / pix;
+        let w = max(2.0, 2.0 * r);
+        // Overlap of the pixel with the star's w × w box, per axis.
+        let cover = clamp(vec2(0.5 * w + 0.5) - abs(o), vec2(0.0), vec2(1.0));
+        // Energy 0.6r²: faint points; spread over 4-9 pixels they still
+        // read brighter than the old single-pixel stars.
+        let e = 0.6 * r * r * cover.x * cover.y / (w * w);
+        let tint_pick = (h2 >> 24u) % 10u;
+        var tint = vec3(1.0);
+        if tint_pick == 0u {
+            tint = vec3(1.0, 0.85, 0.65);
+        } else if tint_pick == 1u {
+            tint = vec3(0.7, 0.8, 1.0);
+        }
+        acc += tint * e;
+    }
+    return acc * b;
+}
+
+// Interleaved gradient noise: a stable screen-space dither.
+fn ign(xy: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(xy, vec2(0.06711056, 0.00583715))));
+}
+
 @fragment
 fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     // A point on the near plane (depth 1 under reversed-Z) along this pixel.
     let p = camera.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
     let dir = normalize(p.xyz / p.w - camera.eye_frac.xyz);
-    return vec4<f32>(sky(dir), 1.0);
+    // Derivatives first, in uniform control flow: one pixel along x and y.
+    let ddx = dpdx(dir);
+    let ddy = dpdy(dir);
+    var c = sky_base(dir);
+    if camera.misc.w > 0.5 {
+        c += stars(dir, ddx, ddy);
+        let s = camera.sun_dir.xyz;
+        let px = camera.misc.y;
+        // Bodies sink into the horizon colour as they set. Painted over the
+        // sky (an added sun washed its rim into one white square); Phase 6
+        // HDR can make the sun additive and brighter than 1.
+        let sun = body(dir, s, 0.1, SUN_LAYER, px) * smoothstep(-0.02, 0.02, s.y);
+        c = c * (1.0 - sun.a) + sun.rgb;
+        let moon = body(dir, -s, 0.07, MOON_LAYER, px) * smoothstep(-0.02, 0.02, -s.y);
+        c = c * (1.0 - moon.a) + moon.rgb;
+    }
+    // ±0.5 of an 8-bit step in the output (sRGB) space: no banding in the
+    // dark night gradient (until the Phase 6 HDR target).
+    let d = (ign(in.clip.xy) - 0.5) / 255.0;
+    c = pow(max(pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)) + d, vec3(0.0)), vec3(2.2));
+    return vec4<f32>(c, 1.0);
 }

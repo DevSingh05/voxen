@@ -4,6 +4,8 @@ use anyhow::{Context, bail};
 use glam::DVec3;
 
 use crate::camera::CamPose;
+use crate::settings::{AMBIENT_RANGE, BRIGHTNESS_RANGE, GraphicsSettings};
+use crate::sim::time::{DAY_MINUTES_RANGE, DEFAULT_DAY_MINUTES, parse_time};
 
 pub const USAGE: &str = "\
 usage:
@@ -13,7 +15,11 @@ usage:
         [--seed N] [--render-distance N]
   voxen --script <file> [--seed N] [--render-distance N] [--ui-scale N]   headless input script
   voxen --bench [--frames N] [--fly-seconds S] [--scene big|phase1] [--seed N] [--render-distance N]
-  voxen --poses [--seed N]                                     print named --cam poses";
+  voxen --poses [--seed N]                                     print named --cam poses
+every mode but --poses also takes:
+  --time <0-24000|hh:mm>  time of day (play starts at 07:00; headless at noon, paused)
+  --day-minutes N         real minutes per day (default 20)
+  --no-ao  --fast-leaves  --brightness 0..1  --ambient 0..0.5   graphics settings";
 
 /// Default `--log-seconds`: the length of the autopilot flight.
 pub const DEFAULT_LOG_SECONDS: f64 = crate::autopilot::SECONDS;
@@ -37,11 +43,17 @@ pub enum Scene {
 }
 
 /// World options shared by every mode.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct WorldOpts {
     pub seed: u64,
     /// Horizontal mesh radius in chunks.
     pub radius: u32,
+    /// `--time` in day ticks; `None` = the mode's default (play 07:00,
+    /// headless noon).
+    pub time: Option<f64>,
+    /// Real minutes per in-game day.
+    pub day_minutes: f64,
+    pub gfx: GraphicsSettings,
 }
 
 impl Default for WorldOpts {
@@ -49,8 +61,36 @@ impl Default for WorldOpts {
         Self {
             seed: crate::worldgen::DEFAULT_SEED,
             radius: DEFAULT_RENDER_DISTANCE,
+            time: None,
+            day_minutes: DEFAULT_DAY_MINUTES,
+            gfx: GraphicsSettings::default(),
         }
     }
+}
+
+impl WorldOpts {
+    /// Seed and radius with every other option at its default.
+    #[cfg(test)]
+    pub fn with(seed: u64, radius: u32) -> Self {
+        Self {
+            seed,
+            radius,
+            ..Self::default()
+        }
+    }
+}
+
+/// Parses a float flag value within `range`.
+fn ranged(name: &str, v: &str, range: std::ops::RangeInclusive<f64>) -> anyhow::Result<f64> {
+    let x: f64 = v.parse().with_context(|| format!("bad {name} {v:?}"))?;
+    if !(x.is_finite() && range.contains(&x)) {
+        bail!(
+            "{name} must be within {}..={}, got {v}",
+            range.start(),
+            range.end()
+        );
+    }
+    Ok(x)
 }
 
 /// Options of the windowed game.
@@ -149,6 +189,10 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
     let mut play_flags = Vec::new();
     let mut log_seconds = None;
     let mut log_warmup = None;
+    let mut time = None;
+    let mut day_minutes = None;
+    let mut gfx = GraphicsSettings::default();
+    let mut world_flags = Vec::new();
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -181,6 +225,36 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
                 frames = Some(n);
             }
             "--seed" => seed = Some(parse_seed(&value("--seed")?)?),
+            "--time" => {
+                time = Some(parse_time(&value("--time")?)?);
+                world_flags.push("--time");
+            }
+            "--day-minutes" => {
+                day_minutes = Some(ranged(
+                    "--day-minutes",
+                    &value("--day-minutes")?,
+                    DAY_MINUTES_RANGE,
+                )?);
+                world_flags.push("--day-minutes");
+            }
+            "--no-ao" => {
+                gfx.ao = false;
+                world_flags.push("--no-ao");
+            }
+            "--fast-leaves" => {
+                gfx.fancy_leaves = false;
+                world_flags.push("--fast-leaves");
+            }
+            "--brightness" => {
+                let r = *BRIGHTNESS_RANGE.start() as f64..=*BRIGHTNESS_RANGE.end() as f64;
+                gfx.brightness = ranged("--brightness", &value("--brightness")?, r)? as f32;
+                world_flags.push("--brightness");
+            }
+            "--ambient" => {
+                let r = *AMBIENT_RANGE.start() as f64..=*AMBIENT_RANGE.end() as f64;
+                gfx.ambient = ranged("--ambient", &value("--ambient")?, r)? as f32;
+                world_flags.push("--ambient");
+            }
             "--script" => script = Some(value("--script")?),
             "--ui-scale" => {
                 let v = value("--ui-scale")?;
@@ -261,6 +335,9 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
     let world = WorldOpts {
         seed: seed.unwrap_or(crate::worldgen::DEFAULT_SEED),
         radius: radius.unwrap_or(DEFAULT_RENDER_DISTANCE),
+        time,
+        day_minutes: day_minutes.unwrap_or(DEFAULT_DAY_MINUTES),
+        gfx,
     };
     let modes = screenshot.is_some() as u32 + bench as u32 + poses as u32 + script.is_some() as u32;
     if modes > 1 {
@@ -327,6 +404,9 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
         bail!("--scene needs --screenshot or --bench\n{USAGE}");
     }
     if poses {
+        if let Some(flag) = world_flags.first() {
+            bail!("{flag} doesn't apply to --poses");
+        }
         if radius.is_some() {
             bail!("--render-distance doesn't apply to --poses");
         }
@@ -400,10 +480,7 @@ mod tests {
         assert_eq!(
             p("--seed 0x10 --render-distance 24").unwrap(),
             Command::Play {
-                world: WorldOpts {
-                    seed: 16,
-                    radius: 24
-                },
+                world: WorldOpts::with(16, 24),
                 play: PlayOpts::default(),
             }
         );
@@ -440,10 +517,7 @@ mod tests {
             p("--script s.vxs --seed 7 --ui-scale 2").unwrap(),
             Command::Script {
                 path: "s.vxs".into(),
-                world: WorldOpts {
-                    seed: 7,
-                    radius: DEFAULT_RENDER_DISTANCE
-                },
+                world: WorldOpts::with(7, DEFAULT_RENDER_DISTANCE),
                 ui_scale: Some(2),
             }
         );
@@ -487,13 +561,47 @@ mod tests {
         else {
             panic!()
         };
+        assert_eq!(world, WorldOpts::with(12345, 4));
+    }
+
+    /// Time and graphics flags, valid and not.
+    #[test]
+    fn time_and_graphics_flags() {
+        let world = |s: &str| match p(s).unwrap() {
+            Command::Screenshot { world, .. } | Command::Script { world, .. } => world,
+            Command::Play { world, .. } | Command::Bench { world, .. } => world,
+            Command::Poses { .. } => panic!(),
+        };
         assert_eq!(
-            world,
-            WorldOpts {
-                seed: 12345,
-                radius: 4
+            world("--screenshot a.png --time 18:30").time,
+            Some(12_500.0)
+        );
+        assert_eq!(world("--script s.vxs --time 13000").time, Some(13_000.0));
+        assert_eq!(world("--bench --time 0").time, Some(0.0));
+        assert_eq!(world("").time, None);
+        let w = world("--no-ao --fast-leaves --brightness 1 --ambient 0.3 --day-minutes 5");
+        assert_eq!(
+            w.gfx,
+            GraphicsSettings {
+                ao: false,
+                fancy_leaves: false,
+                brightness: 1.0,
+                ambient: 0.3
             }
         );
+        assert_eq!(w.day_minutes, 5.0);
+        for bad in [
+            "--time 25:00",
+            "--time -1",
+            "--time",
+            "--brightness 2",
+            "--ambient 0.9",
+            "--day-minutes 0",
+            "--brightness nan",
+            "--poses --time 12:00",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 
     /// `--cam` keeps f64 digits far from the origin.

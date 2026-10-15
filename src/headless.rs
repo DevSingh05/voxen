@@ -11,10 +11,13 @@ use crate::camera::{CamPose, Camera};
 use crate::cli::{Scene, WorldOpts};
 use crate::frame_log::FrameRing;
 use crate::mesh::{MeshStats, build_meshes};
-use crate::renderer::{FrameInfo, Renderer, RendererSink, WorldOverlay, device_descriptor};
-use crate::script::{Actions, Expect, Line, Step, parse_script};
+use crate::renderer::{
+    Environment, FrameInfo, Renderer, RendererSink, WorldOverlay, device_descriptor,
+};
+use crate::script::{Actions, Expect, Line, Step, TimeCmd, parse_script};
 use crate::session::{FrameReport, Session, Spawn};
 use crate::sim::Command;
+use crate::sim::time::{DAY_TICKS, DayClock, HEADLESS_START};
 use crate::stream::{StreamConfig, StreamView, Streamer, reserve_quads_for};
 use crate::ui::UiBatch;
 use crate::ui::hud::{Hud, HudInput};
@@ -141,11 +144,22 @@ impl OffscreenTarget {
     }
 }
 
-/// Builds a static scene's world (`big` or `phase1`).
+/// Builds and lights a static scene's world (`big` or `phase1`).
 pub fn build_scene(scene: Scene, g: &Generator) -> World {
-    match scene {
+    let mut world = match scene {
         Scene::Big | Scene::Stream => worldgen::big_region(g),
         Scene::Phase1 => worldgen::phase1_scene(),
+    };
+    crate::light::column::light_static(&mut world);
+    world
+}
+
+/// The environment headless tools draw with: `--time` (default noon) and
+/// the graphics flags.
+pub fn headless_environment(opts: &WorldOpts) -> Environment {
+    Environment {
+        time: opts.time.unwrap_or(HEADLESS_START),
+        settings: opts.gfx,
     }
 }
 
@@ -178,6 +192,8 @@ pub fn upload_world(
 ) -> (MeshStats, Duration) {
     let (meshes, stats) = build_meshes(world);
     let start = Instant::now();
+    // Headroom for edits (the bench edits the static region).
+    renderer.reserve_quads(device, queue, stats.quads + stats.quads / 4);
     for mesh in &meshes {
         renderer.upsert_chunk(device, queue, mesh);
     }
@@ -200,8 +216,11 @@ impl StreamSession {
         let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
         renderer.set_atmosphere(fog_range(opts.radius));
         renderer.reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(opts.radius));
+        renderer.set_environment(&headless_environment(&opts));
+        let mut world = World::streamed();
+        world.set_mesh_opts(opts.gfx.mesh_opts());
         Self {
-            world: World::new(),
+            world,
             streamer,
             renderer,
         }
@@ -285,7 +304,9 @@ pub fn screenshot(
         Scene::Big | Scene::Phase1 => {
             static_renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, WIDTH, HEIGHT);
             static_renderer.set_atmosphere(static_fog(scene));
-            let world = build_scene(scene, &generator);
+            static_renderer.set_environment(&headless_environment(&opts));
+            let mut world = build_scene(scene, &generator);
+            world.set_mesh_opts(opts.gfx.mesh_opts());
             upload_world(&mut static_renderer, &gpu.device, &gpu.queue, &world);
             &mut static_renderer
         }
@@ -381,6 +402,10 @@ pub fn run_script(path: &str, opts: WorldOpts, ui_scale: Option<u32>) -> anyhow:
     };
     let mut session = Session::new(streamer, spawn).with_generator(generator);
     session.settle = true;
+    session.set_graphics(opts.gfx);
+    // Scripts start paused at `--time` (default noon): stable output.
+    session.sim.day = DayClock::new(opts.time.unwrap_or(HEADLESS_START), opts.day_minutes);
+    session.sim.day.paused = true;
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
     renderer.set_atmosphere(fog_range(opts.radius));
     renderer.reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(opts.radius));
@@ -496,11 +521,29 @@ pub fn run_script(path: &str, opts: WorldOpts, ui_scale: Option<u32>) -> anyhow:
             }
             Step::Ui(on) => show_hud = on,
             Step::F3(on) => show_f3 = on,
+            Step::Time(cmd) => match cmd {
+                TimeCmd::Set(t) => session.sim.day.set_time_of_day(t),
+                TimeCmd::Run => session.sim.day.paused = false,
+                TimeCmd::Pause => session.sim.day.paused = true,
+            },
+            Step::Brightness(b) => session.gfx.brightness = b,
+            // Both are baked into meshes: remesh (settled like any step).
+            Step::Ao(_) | Step::Leaves(_) => {
+                let mut gfx = session.gfx;
+                match step {
+                    Step::Ao(on) => gfx.ao = on,
+                    Step::Leaves(fancy) => gfx.fancy_leaves = fancy,
+                    _ => unreachable!(),
+                }
+                session.set_graphics(gfx);
+                session.update_view(1.0, a, sink!(), &mut FrameReport::default());
+            }
             Step::Shot(path) => {
                 if target.as_ref().is_none_or(|t| t.size() != (width, height)) {
                     target = Some(OffscreenTarget::new(&gpu.device, width, height));
                 }
                 let t = target.as_ref().expect("created above");
+                renderer.set_environment(&session.environment(1.0));
                 let overlay = WorldOverlay {
                     outline: session.target.map(|h| h.pos),
                     underwater: session.eye_in_water,
@@ -614,6 +657,19 @@ fn check(s: &Session, e: &Expect) -> anyhow::Result<()> {
         Expect::Ground(g) => {
             if p.on_ground != g {
                 bail!("on_ground is {}, expected {g}", p.on_ground);
+            }
+        }
+        Expect::Light(pos, sky, block) => {
+            let got = s.world.light_at(pos);
+            if got != Some((sky, block)) {
+                bail!("light at {pos} is {got:?} (sky, block), expected ({sky}, {block})");
+            }
+        }
+        Expect::Time(t) => {
+            let now = s.sim.day.time_of_day();
+            let d = (now - t).rem_euclid(DAY_TICKS);
+            if d.min(DAY_TICKS - d) > 1.0 {
+                bail!("time of day is {now:.1}, expected {t}");
             }
         }
     }
