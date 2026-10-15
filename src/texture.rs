@@ -193,19 +193,23 @@ pub fn vnoise(x: i32, y: i32, cell: i32) -> f32 {
     )
 }
 
-/// Ripple crest lattice cells (texture pixels) and the crest band: thin
-/// lines along the 0.5 contour of two drifting value-noise octaves, like
-/// caustic lines seen from below.
+/// Ripple crest lattice cells (texture pixels): thin lines along the 0.5
+/// contour of two drifting value-noise octaves, like caustic lines seen
+/// from below. A crest is the pixel on the contour's nearer side wherever it
+/// crosses between 4-neighbours, so lines are one pixel wide everywhere (a
+/// fixed band in the noise value filled flat areas into blobs).
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "CPU mirror of the shader; used by tests")
 )]
 pub const RIPPLE_CELLS: (i32, i32) = (7, 13);
+/// Crossings flatter than this (noise change per pixel) draw no crest:
+/// where the noise hovers around 0.5 the contour meanders pixel by pixel.
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "CPU mirror of the shader; used by tests")
 )]
-pub const RIPPLE_BAND: f32 = 0.04;
+pub const RIPPLE_MIN_SLOPE: f32 = 0.008;
 /// Brightness of a crest over the mean.
 #[cfg_attr(
     not(test),
@@ -218,7 +222,7 @@ pub const RIPPLE_CREST: f32 = 0.35;
     not(test),
     allow(dead_code, reason = "CPU mirror of the shader; used by tests")
 )]
-pub const RIPPLE_CREST_MEAN: f32 = 0.19;
+pub const RIPPLE_CREST_MEAN: f32 = 0.1;
 
 /// CPU mirror of `ripple()` in shader.wgsl (Phase 6b §7): the brightness of
 /// the underwater surface at world texture pixel `(x, z)` (block × 16 +
@@ -230,14 +234,13 @@ pub const RIPPLE_CREST_MEAN: f32 = 0.19;
 )]
 pub fn ripple_noise(x: i32, z: i32, t: i32) -> f32 {
     let (a, b) = RIPPLE_CELLS;
-    let n1 = vnoise(x + t, z, a);
-    let n2 = vnoise(x - t / 2, z + t, b);
-    let m = 0.6 * n1 + 0.4 * n2;
-    let crest = if (m - 0.5).abs() < RIPPLE_BAND {
-        1.0
-    } else {
-        0.0
-    };
+    let m = |x: i32, z: i32| 0.6 * vnoise(x + t, z, a) + 0.4 * vnoise(x - t / 2, z + t, b);
+    let c = m(x, z) - 0.5;
+    let crosses = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dz)| {
+        let d = m(x + dx, z + dz) - 0.5;
+        (c <= 0.0) != (d <= 0.0) && c.abs() <= d.abs() && (c - d).abs() >= RIPPLE_MIN_SLOPE
+    });
+    let crest = if crosses { 1.0 } else { 0.0 };
     let broad = vnoise(x, z, 96);
     (1.0 - RIPPLE_CREST * RIPPLE_CREST_MEAN + RIPPLE_CREST * crest) * (0.85 + 0.30 * broad)
 }
@@ -828,6 +831,19 @@ mod tests {
         );
     }
 
+    /// Crests are thin lines everywhere: no 3×3 pixel square is all crest
+    /// (a fixed band in the noise value filled flat areas into blobs).
+    #[test]
+    fn ripple_crests_are_thin_lines() {
+        let crest = |x: i32, z: i32| ripple_noise(x, z, 3) > ripple_noise_base(x, z) + 0.1;
+        for z in -512..512 {
+            for x in -512..512 {
+                let full = (0..3).all(|dz| (0..3).all(|dx| crest(x + dx, z + dz)));
+                assert!(!full, "a filled crest patch at ({x}, {z})");
+            }
+        }
+    }
+
     /// The ripple without a crest at this pixel (test helper).
     fn ripple_noise_base(x: i32, z: i32) -> f32 {
         (1.0 - RIPPLE_CREST * RIPPLE_CREST_MEAN) * (0.85 + 0.30 * vnoise(x, z, 96))
@@ -873,8 +889,10 @@ mod tests {
         let (a, b) = RIPPLE_CELLS;
         assert!(src.contains(&format!("const RIPPLE_CELL_A: i32 = {a};")));
         assert!(src.contains(&format!("const RIPPLE_CELL_B: i32 = {b};")));
-        assert!(src.contains(&format!("const RIPPLE_BAND: f32 = {RIPPLE_BAND:?};")));
         assert!(src.contains(&format!("const RIPPLE_CREST: f32 = {RIPPLE_CREST:?};")));
+        assert!(src.contains(&format!(
+            "const RIPPLE_MIN_SLOPE: f32 = {RIPPLE_MIN_SLOPE:?};"
+        )));
         assert!(src.contains(&format!(
             "const RIPPLE_CREST_MEAN: f32 = {RIPPLE_CREST_MEAN:?};"
         )));

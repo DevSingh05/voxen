@@ -11,7 +11,9 @@
 //!
 //! The file is `key = value` text (`#` comments) with `version = 1`, hand
 //! parsed: unknown keys are warned about and ignored, a bad value warns and
-//! keeps its default; the game always starts. A file from a newer version
+//! keeps its default; the game always starts. A file with any such problem
+//! (or unreadable) is first copied to `settings.txt.corrupt-<time>`, since
+//! the next save rewrites it. A file from a newer version
 //! loads best-effort and is never written back (an older build can't
 //! downgrade it).
 
@@ -469,6 +471,9 @@ impl SettingsStore {
             for w in &l.warnings {
                 log::warn!("{}: {w}", p.display());
             }
+            if !l.warnings.is_empty() && !l.is_newer() {
+                set_aside(p);
+            }
             (p.to_path_buf(), l.settings, l.is_newer())
         });
         let current = match &file {
@@ -502,6 +507,24 @@ impl SettingsStore {
             &to_save(file, &self.current, self.overrides, self.touched),
         )?;
         Ok(true)
+    }
+}
+
+/// Copies a settings file that didn't parse cleanly (unreadable, a typo'd
+/// value, an unknown key) to a unique `.corrupt-<time>` name before the
+/// next save rewrites it from the defaults: one rolling `.bak` would lose
+/// the original after a second save. Nothing to do if it doesn't exist.
+fn set_aside(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    match crate::save::atomic::copy_aside(path) {
+        Ok(to) => log::warn!(
+            "{}: kept a copy of the file as found at {}",
+            path.display(),
+            to.display()
+        ),
+        Err(e) => log::error!("{}: could not copy it aside: {e}", path.display()),
     }
 }
 
@@ -701,6 +724,49 @@ mod tests {
             b.set(k, v).unwrap();
             assert_eq!(changes(&a, &b), c, "{k:?}");
         }
+    }
+
+    /// A file with problems (here invalid UTF-8, and a typo'd value) is
+    /// copied aside when opened, so saves never lose the original; a clean
+    /// file isn't.
+    #[test]
+    fn problem_file_is_set_aside_before_saving() {
+        let dir = crate::save::atomic::tests::temp_dir("user_settings_corrupt");
+        let asides = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".corrupt-")
+                })
+                .count()
+        };
+        let path = dir.join(FILE_NAME);
+        let bad = b"\xff\xfe\x00shadows = low\n";
+        std::fs::write(&path, bad).unwrap();
+        let store = SettingsStore::open(UserSettings::default(), Overrides::default(), Some(&path));
+        assert_eq!(store.current, UserSettings::default());
+        assert_eq!(asides(), 1);
+        // Two saves (the rolling .bak turns over): the original survives.
+        store.save().unwrap();
+        store.save().unwrap();
+        let kept: Vec<Vec<u8>> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".corrupt-"))
+            .map(|p| std::fs::read(p).unwrap())
+            .collect();
+        assert_eq!(kept, [bad.to_vec()]);
+        // Now clean: opening it again copies nothing.
+        SettingsStore::open(UserSettings::default(), Overrides::default(), Some(&path));
+        assert_eq!(asides(), 1);
+        // A typo'd value is a problem too.
+        std::fs::write(&path, "version = 1\nshadows = ultra\n").unwrap();
+        SettingsStore::open(UserSettings::default(), Overrides::default(), Some(&path));
+        assert_eq!(asides(), 2);
     }
 
     #[test]

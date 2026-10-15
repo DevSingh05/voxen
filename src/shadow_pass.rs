@@ -10,11 +10,13 @@
 //! first), depth write `Greater` (the map keeps the depth nearest the sun),
 //! no depth bias, pancaked in the vertex shader. Water casts nothing.
 
-use crate::chunk_store::{ChunkStore, DrawLists, SortedDraw, ViewStats};
+use crate::chunk_store::{ChunkStore, DrawLists, SortedDraw};
 use crate::frustum::{FaceCull, ViewCull};
 use crate::gpu_cull::{CullView, DrawPath, GpuCull};
 use crate::meshlet::DrawList;
-use crate::shadow::{BLEND_BAND, CascadeKey, FADE_START, MAX_CASCADES, ShadowConfig, ShadowFrame};
+use crate::shadow::{
+    BLEND_BAND, Cascade, CascadeKey, FADE_START, MAX_CASCADES, ShadowConfig, ShadowFrame,
+};
 
 pub const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
 
@@ -63,8 +65,10 @@ impl ShadowUniform {
 pub struct ShadowInfo {
     /// Cascades in use (0: off or no sun).
     pub cascades: u8,
-    /// Cascades re-rendered (the rest were cached).
+    /// Cascades re-rendered (the rest were cached or staggered).
     pub rendered: u8,
+    /// Cascades that sat out this frame, read from last frame's map.
+    pub staggered: u8,
     /// Direct path: caster quads drawn per cascade.
     pub quads: [u64; MAX_CASCADES],
     /// CPU time spent fitting and culling (direct lists or cull prep).
@@ -77,6 +81,9 @@ struct CascadeView {
     /// The key the map was last rendered with, the store's content version
     /// and the draw path then.
     rendered: Option<(CascadeKey, u64, DrawPath)>,
+    /// Whether it sat out the previous frame (staggered): it must render
+    /// now if stale, so a map is never more than a frame old.
+    skipped: bool,
 }
 
 /// The cascade maps and everything to render and sample them.
@@ -95,8 +102,13 @@ pub struct ShadowMaps {
     direct: wgpu::RenderPipeline,
     direct_cutout: wgpu::RenderPipeline,
     meshlet: [wgpu::RenderPipeline; 3],
-    lists: DrawLists,
+    /// Direct path: each cascade's caster draws this frame.
+    lists: [DrawLists; MAX_CASCADES],
     camera_size: u64,
+    /// Stagger the far cascades while they change (play; `shadow.rs`
+    /// `STAGGER_FROM`), counting frames for their turns.
+    stagger: bool,
+    frames: u64,
 }
 
 fn depth_array(device: &wgpu::Device, res: u32, layers: u32) -> wgpu::Texture {
@@ -243,8 +255,10 @@ impl ShadowMaps {
             direct,
             direct_cutout,
             meshlet,
-            lists: DrawLists::default(),
+            lists: Default::default(),
             camera_size,
+            stagger: false,
+            frames: 0,
         }
     }
 
@@ -343,6 +357,7 @@ impl ShadowMaps {
                     camera,
                     view,
                     rendered: None,
+                    skipped: false,
                 }
             })
             .collect();
@@ -353,22 +368,55 @@ impl ShadowMaps {
         &self.cascades[i].camera
     }
 
+    /// Staggers the far cascades (play only: with it, a frame's output
+    /// depends on the frames before it, which the headless tools avoid).
+    pub fn set_stagger(&mut self, on: bool) {
+        self.stagger = on;
+    }
+
     /// Which cascades must be re-rendered this frame: all of them unless
     /// `cache` is on and a cascade's key, the store's content and the path
-    /// are what its map was last rendered with.
-    pub fn stale(
-        &self,
-        frame: &ShadowFrame,
+    /// are what its map was last rendered with. With the stagger on, a far
+    /// cascade whose turn it is to sit out keeps last frame's map instead
+    /// (`frame`'s cascade is replaced by that map's, so the receivers read
+    /// it with its own matrix); `staggered` counts those.
+    pub fn plan(
+        &mut self,
+        frame: &mut ShadowFrame,
         version: u64,
         path: DrawPath,
         cache: bool,
+        staggered: &mut u8,
     ) -> Vec<bool> {
-        frame
-            .cascades
-            .iter()
-            .zip(&self.cascades)
-            .map(|(c, v)| !cache || v.rendered != Some((c.key, version, path)))
-            .collect()
+        self.frames += 1;
+        let n = frame.cascades.len();
+        let mut stale = Vec::with_capacity(n);
+        for (i, v) in self.cascades.iter_mut().enumerate().take(n) {
+            let c = &mut frame.cascades[i];
+            if cache && v.rendered == Some((c.key, version, path)) {
+                v.skipped = false;
+                stale.push(false);
+                continue;
+            }
+            let stand_in = v.rendered.filter(|&(old, _, p)| {
+                self.stagger
+                    && cache
+                    && !v.skipped
+                    && p == path
+                    && crate::shadow::stagger_turn(i, n, self.frames)
+                    && crate::shadow::can_stand_in(&old, &c.key)
+            });
+            if let Some((old, ..)) = stand_in {
+                *c = Cascade::of_key(old, &frame.basis, frame.cam_block);
+                v.skipped = true;
+                *staggered += 1;
+                stale.push(false);
+            } else {
+                v.skipped = false;
+                stale.push(true);
+            }
+        }
+        stale
     }
 
     /// The cull inputs of cascade `c`: its planes, the camera's block, no
@@ -436,21 +484,35 @@ impl ShadowMaps {
         );
         let total = render.iter().filter(|&&r| r).count();
         let gpu = path == DrawPath::Gpu;
-        for (n, (i, _)) in render.iter().enumerate().filter(|(_, r)| **r).enumerate() {
-            if !gpu {
-                let t = std::time::Instant::now();
-                self.lists.clear();
-                let view = Self::view_cull(frame, i, base);
-                store.collect_draws(&view, true, &mut self.lists, &mut ViewStats::default());
+        if !gpu {
+            // Every re-rendered cascade's casters in one walk.
+            let t = std::time::Instant::now();
+            let todo: Vec<usize> = (0..render.len()).filter(|&i| render[i]).collect();
+            let views: Vec<ViewCull> = todo
+                .iter()
+                .map(|&i| Self::view_cull(frame, i, base))
+                .collect();
+            let mut lists: Vec<DrawLists> = todo
+                .iter()
+                .map(|&i| {
+                    let mut l = std::mem::take(&mut self.lists[i]);
+                    l.clear();
+                    l
+                })
+                .collect();
+            store.collect_casters(&views, &mut lists);
+            for (&i, l) in todo.iter().zip(lists) {
                 let q = |v: &[SortedDraw]| {
                     v.iter()
                         .map(|d| (d.draw.indices.len() / 6) as u64)
                         .sum::<u64>()
                 };
-                info.quads[i] =
-                    q(&self.lists.opaque) + q(&self.lists.fading) + q(&self.lists.cutout);
-                info.cull_time += t.elapsed();
+                info.quads[i] = q(&l.opaque) + q(&l.fading) + q(&l.cutout);
+                self.lists[i] = l;
             }
+            info.cull_time += t.elapsed();
+        }
+        for (n, (i, _)) in render.iter().enumerate().filter(|(_, r)| **r).enumerate() {
             let timestamp_writes = ts
                 .map(|(set, b)| wgpu::RenderPassTimestampWrites {
                     query_set: set,
@@ -495,12 +557,13 @@ impl ShadowMaps {
                         pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
                     }
                 };
+                let lists = &self.lists[i];
                 pass.set_pipeline(&self.direct);
-                draw(&mut pass, &self.lists.opaque);
-                draw(&mut pass, &self.lists.fading);
-                if !self.lists.cutout.is_empty() {
+                draw(&mut pass, &lists.opaque);
+                draw(&mut pass, &lists.fading);
+                if !lists.cutout.is_empty() {
                     pass.set_pipeline(&self.direct_cutout);
-                    draw(&mut pass, &self.lists.cutout);
+                    draw(&mut pass, &lists.cutout);
                 }
             }
             drop(pass);

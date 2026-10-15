@@ -814,11 +814,6 @@ pub fn run_script(
                         }
                     }
                 }
-                // Values a costly drag moved show in the labels before
-                // they are applied.
-                if us.current != next && menu.is_open() {
-                    us.current = next;
-                }
             }
         }};
     }

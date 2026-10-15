@@ -293,13 +293,40 @@ pub fn light_mult(
     gamma: f32,
     ambient: f32,
 ) -> Vec3 {
-    light_mult_sun(sky, blk, sky_light, block_tint, gamma, ambient, 0.0, 1.0)
+    light_mult_sun(
+        sky, blk, sky_light, block_tint, gamma, ambient, 0.0, 1.0, 1.0,
+    )
+}
+
+/// Sky levels over which direct sun through gaps (a canopy, a window, a
+/// cave mouth) fades in (shader `SUN_GAP_LO/HI`): below LO a spot is too
+/// enclosed for the sun to add anything (and the shader skips its lookups).
+pub const SUN_GAP_LO: f32 = 3.0;
+pub const SUN_GAP_HI: f32 = 10.0;
+
+/// The perceptual sky term (shader `sky_term`) for sky level `sky`, the
+/// sun's share `k`, its visibility `vis` and the shadow fade `fade` (1: no
+/// shadow information). A full shadow takes `k` off open sky (1 → 1 − k)
+/// but never darkens below the flood fill's level, which already accounts
+/// for the occlusion of indirect sky light (caves, overhangs, rooms lit
+/// through an opening). Where the shadow map says the sun arrives, it adds
+/// its share on top of that level, ramped in by openness (`SUN_GAP_*`):
+/// sunflecks under a canopy, a sun patch through a window. Without shadow
+/// information a lit fragment keeps the flood fill's level.
+pub fn sky_term(sky: f32, k: f32, vis: f32, fade: f32) -> f32 {
+    let b = bright(sky);
+    let shade = b.min(1.0 - k);
+    let t = ((sky - SUN_GAP_LO) / (SUN_GAP_HI - SUN_GAP_LO)).clamp(0.0, 1.0);
+    let gap = t * t * (3.0 - 2.0 * t);
+    let open = b.max(shade + k * gap);
+    let lit = open + (b - open) * fade;
+    shade + (lit - shade) * vis
 }
 
 /// [`light_mult`] with the Phase 6b sun term: `k` is the sun's share of the
 /// sky term (`shadow::sun_share`, 0 when shadows are off or at night) and
-/// `vis` the direct sun reaching the surface (N·L wrap × shadow). Only the
-/// sky term depends on them, so sky level 0 (caves) never changes.
+/// `vis` the direct sun reaching the surface (N·L wrap × shadow), `fade` the
+/// shadow fade (1: none). Only the sky term depends on them ([`sky_term`]).
 #[allow(
     dead_code,
     reason = "CPU reference for the shader's light_mult(); used by tests"
@@ -314,8 +341,9 @@ pub fn light_mult_sun(
     ambient: f32,
     k: f32,
     vis: f32,
+    fade: f32,
 ) -> Vec3 {
-    let p = (bright(sky) * sky_light * (1.0 - k + k * vis) + warm(bright(blk)) * block_tint)
+    let p = (sky_term(sky, k, vis, fade) * sky_light + warm(bright(blk)) * block_tint)
         .clamp(Vec3::ZERO, Vec3::ONE);
     let lifted = Vec3::ONE - (Vec3::ONE - p).powf(4.0);
     let p = p.lerp(lifted, gamma);
@@ -733,28 +761,102 @@ mod tests {
     #[test]
     fn sun_term_keeps_6a_and_caves() {
         let noon = SkyState::at(6000.0);
+        let m = |s, b, k, vis, fade| {
+            light_mult_sun(s, b, noon.sky_light, Vec3::ONE, 0.5, 0.25, k, vis, fade)
+        };
         for s in 0..=15 {
             for b in [0.0, 7.0, 15.0] {
                 for vis in [0.0, 0.5, 1.0] {
                     let s = s as f32;
                     let old = light_mult_6a(s, b, noon.sky_light, 0.5, 0.25);
-                    let off = light_mult_sun(s, b, noon.sky_light, Vec3::ONE, 0.5, 0.25, 0.0, vis);
-                    assert_eq!(off, old, "k = 0 is Phase 6a exactly");
-                    let lit = light_mult_sun(s, b, noon.sky_light, Vec3::ONE, 0.5, 0.25, 0.4, 1.0);
-                    assert_eq!(lit, old, "a fully lit face is unchanged");
+                    for fade in [0.0, 1.0] {
+                        assert_eq!(m(s, b, 0.0, vis, fade), old, "k = 0 is Phase 6a exactly");
+                    }
+                    let lit = m(s, b, 0.4, 1.0, 1.0);
+                    assert!(
+                        lit.abs_diff_eq(old, 1e-6),
+                        "a fully lit face without shadow information is unchanged"
+                    );
+                    // Lit by the shadow map: never darker than 6a, and the
+                    // same under open sky.
+                    let sunfleck = m(s, b, 0.4, 1.0, 0.0);
+                    assert!(sunfleck.cmpge(old - 1e-6).all());
+                    if s == 15.0 {
+                        assert!(sunfleck.abs_diff_eq(old, 1e-6));
+                    }
                 }
             }
         }
         // Sky light 0 (caves): the shadow term changes nothing.
         for vis in [0.0, 0.3, 1.0] {
-            let a = light_mult_sun(0.0, 9.0, noon.sky_light, Vec3::ONE, 0.5, 0.25, 0.4, vis);
-            let b = light_mult_sun(0.0, 9.0, noon.sky_light, Vec3::ONE, 0.5, 0.25, 0.0, 1.0);
-            assert_eq!(a, b);
+            for fade in [0.0, 0.5, 1.0] {
+                assert_eq!(m(0.0, 9.0, 0.4, vis, fade), m(0.0, 9.0, 0.0, 1.0, 1.0));
+            }
         }
         // Shadowed / lit in the perceptual sky term at noon: 1 − k.
         let k = crate::shadow::sun_share(noon.sun_dir.y);
         assert!((k - crate::shadow::SUN_SHARE).abs() < 1e-6);
-        let term = |vis: f32| bright(15.0) * noon.sky_light.x * (1.0 - k + k * vis);
+        let term = |vis: f32| sky_term(15.0, k, vis, 0.0) * noon.sky_light.x;
         assert!((term(0.0) / term(1.0) - 0.6).abs() < 1e-6);
+        let src = include_str!("shader.wgsl");
+        assert!(src.contains(&format!("const SUN_GAP_LO: f32 = {SUN_GAP_LO:?};")));
+        assert!(src.contains(&format!("const SUN_GAP_HI: f32 = {SUN_GAP_HI:?};")));
+    }
+
+    /// Indirect sky light (sky < 15: a room lit through a shaft, an
+    /// overhang) is never darkened twice: a shadow brings any surface down
+    /// to the open-sky shadow level at most, and sky levels already at or
+    /// below it are untouched.
+    #[test]
+    fn shadow_never_darkens_indirect_sky_light_twice() {
+        let k = 0.4;
+        let shade = sky_term(15.0, k, 0.0, 0.0);
+        assert!((shade - (1.0 - k)).abs() < 1e-6);
+        for s in 0..=15 {
+            let s = s as f32;
+            let b = bright(s);
+            for fade in [0.0, 0.5, 1.0] {
+                let t = sky_term(s, k, 0.0, fade);
+                assert!(t <= b + 1e-6, "a shadow only darkens");
+                assert!(
+                    t >= b.min(shade) - 1e-6,
+                    "level {s}: below the shadow level"
+                );
+                if b <= 1.0 - k {
+                    assert_eq!(t, b, "level {s}: shadowed indirect light unchanged");
+                }
+                // More sun, more light.
+                let mut prev = t;
+                for vis in [0.25, 0.5, 1.0] {
+                    let t = sky_term(s, k, vis, fade);
+                    assert!(t >= prev - 1e-6);
+                    prev = t;
+                }
+            }
+            if s <= SUN_GAP_LO && b <= 1.0 - k {
+                // The shader's `needs_sun` skip is exact here.
+                for (vis, fade) in [(0.0, 0.0), (1.0, 0.0), (0.4, 0.7), (1.0, 1.0)] {
+                    assert_eq!(sky_term(s, k, vis, fade), b, "level {s}");
+                }
+            }
+        }
+    }
+
+    /// Under a canopy (sky 6-13) the shadow map's sunflecks show: lit spots
+    /// are clearly brighter than shadowed ones, which keep the flood fill's
+    /// level (round 2: the clamp alone left canopy floors uniform).
+    #[test]
+    fn sunflecks_under_a_canopy() {
+        let k = 0.4;
+        for s in 6..=13 {
+            let s = s as f32;
+            let shadowed = sky_term(s, k, 0.0, 0.0);
+            let fleck = sky_term(s, k, 1.0, 0.0);
+            assert_eq!(shadowed, bright(s).min(1.0 - k));
+            assert!(fleck >= shadowed + 0.15, "level {s}: {shadowed} → {fleck}");
+            assert!(fleck <= 1.0);
+            // Beyond the shadow distance: the flood fill's level, uniform.
+            assert!((sky_term(s, k, 1.0, 1.0) - bright(s)).abs() < 1e-6);
+        }
     }
 }

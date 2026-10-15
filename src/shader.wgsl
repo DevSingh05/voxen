@@ -310,11 +310,17 @@ fn vertex(qi: u32, vi: u32, slot: u32, expand: bool) -> VertexOut {
     let ao = extractBits(q.z, corner * 2u, 2u);
     let sky = extractBits(q.w, corner * 8u + 4u, 4u) * 4u + extractBits(q.z, 8u + corner * 4u, 2u);
     let blk = extractBits(q.w, corner * 8u, 4u) * 4u + extractBits(q.z, 10u + corner * 4u, 2u);
-    out.light = vec3(f32(sky) / 4.0, f32(blk) / 4.0, AO_LINEAR[ao] * SHADE[face]);
+    // An emitter's own light doesn't depend on which way its face points
+    // or on its neighbours: emissive faces skip the face shade and AO, so
+    // every side reaches the same HDR level and blooms alike (±X at 0.6
+    // stayed under the bloom threshold).
+    let emissive = extractBits(q.y, 17u, 1u);
+    let shade = select(AO_LINEAR[ao] * SHADE[face], 1.0, emissive != 0u);
+    out.light = vec3(f32(sky) / 4.0, f32(blk) / 4.0, shade);
     // LOD tiles: quadrant (x ≥ 16, z ≥ 16 cells); chunks: byte 0.
     let quadrant = select(0u, u32(p.x >= 16u) | (u32(p.z >= 16u) << 1u), level > 0u);
     out.fade = extractBits(slot_info[slot].y, 8u * quadrant, 8u);
-    out.face = face | (extractBits(q.y, 17u, 1u) << 3u);
+    out.face = face | (emissive << 3u);
     return out;
 }
 
@@ -389,23 +395,25 @@ fn shadow_tap(k: u32, p: vec3<f32>) -> f32 {
 }
 
 // How much direct sun reaches a fragment (docs/design/phase6b-visuals.md
-// §3.6): the N·L wrap times the shadow lookup. `view` is eye → fragment,
-// `face` the face bits, `xy` the pixel (the cascade blend dither). Mirrored
-// by `shadow::wrap` and `shadow::receiver_offset`.
-fn sun_vis(view: vec3<f32>, face: u32, xy: vec2<f32>) -> f32 {
+// §3.6): x = the N·L wrap times the shadow lookup, y = how far the shadow
+// has faded out (1: no shadow information, beyond the shadow distance or
+// every cascade). `view` is eye → fragment, `face` the face bits, `xy` the
+// pixel (the cascade blend dither). Mirrored by `shadow::wrap` and
+// `shadow::receiver_offset`.
+fn sun_vis(view: vec3<f32>, face: u32, xy: vec2<f32>) -> vec2<f32> {
     if shadow.sun.w <= 0.0 {
-        return 1.0;
+        return vec2(1.0);
     }
     let n = FACE_NORMAL[face & 7u];
     let sun = shadow.sun.xyz;
     let ndl = dot(n, sun);
     let w = smoothstep(-0.2, 0.2, ndl);
     if w <= 0.0 {
-        return 0.0;
+        return vec2(0.0, 1.0);
     }
-    let fade = smoothstep(shadow.params.z, shadow.params.w, length(view.xz));
+    var fade = smoothstep(shadow.params.z, shadow.params.w, length(view.xz));
     if fade >= 1.0 {
-        return w;
+        return vec2(w, 1.0);
     }
     // Pixel lock: the in-plane axes snap to the 1/16 texture grid, so
     // shadow edges step in whole texture pixels anchored to the world.
@@ -416,9 +424,10 @@ fn sun_vis(view: vec3<f32>, face: u32, xy: vec2<f32>) -> f32 {
     let count = u32(shadow.params.x);
     let band = shadow.pcf.y;
     var k = count;
+    var m = 1.0;
     for (var c = 0u; c < count; c++) {
         let lc = shadow.cascades[c] * vec4(p, 1.0);
-        let m = max(abs(lc.x), abs(lc.y));
+        m = max(abs(lc.x), abs(lc.y));
         if m <= 1.0 - band {
             k = c;
             break;
@@ -429,20 +438,57 @@ fn sun_vis(view: vec3<f32>, face: u32, xy: vec2<f32>) -> f32 {
         }
     }
     if k == count {
-        return w;
+        return vec2(w, 1.0);
+    }
+    if k + 1u == count {
+        // The last cascade covers view depth, not the horizontal fade
+        // distance: looking down from high up, ground inside the fade start
+        // can lie beyond it. Fade out across its outer band as well, so
+        // shadows never stop at a hard line.
+        fade = max(fade, smoothstep(1.0 - band, 1.0, m));
     }
     // Sun-facing: one texel along the normal (the wall-base edge texel).
     // Facing away (the wrap band): half a block toward the sun, into its
     // own block, so it never compares against itself.
     let off = select(sun * 0.5, n * shadow.texel[k], ndl > 0.0);
     let s = shadow_tap(k, p + off);
-    return w * mix(s, 1.0, fade);
+    return vec2(w * mix(s, 1.0, fade), fade);
 }
 
 // Minecraft's light-level curve.
 fn bright(l: f32) -> f32 {
     let f = l / 15.0;
     return f / (4.0 - 3.0 * f);
+}
+
+// Sky levels over which direct sun through gaps (a canopy, a window, a
+// cave mouth) fades in; see `sky_term`. Mirrored by `atmosphere.rs`.
+const SUN_GAP_LO: f32 = 3.0;
+const SUN_GAP_HI: f32 = 10.0;
+
+// The perceptual sky term for sky level `sky` and the sun `sun` (`sun_vis`:
+// x = visibility, y = shadow fade). A full shadow takes the sun's share k
+// off open sky (1 → 1 − k) but never darkens below what the sky-light flood
+// fill already gave: that light is indirect and the fill accounted for its
+// occlusion (caves, overhangs, skylit rooms: no double darkening). Where the
+// shadow map says the sun does arrive, it adds its share on top of that
+// level (more of it the more open the spot, `SUN_GAP_*`), so sunflecks
+// under a canopy and sun patches through a window show; without shadow
+// information (y = 1) a lit fragment keeps the flood fill's level. So the
+// sun only matters where sky > SUN_GAP_LO or b > 1 − k (see `needs_sun`).
+// Mirrored by `atmosphere::sky_term`.
+fn sky_term(sky: f32, sun: vec2<f32>) -> f32 {
+    let b = bright(sky);
+    let k = shadow.sun.w;
+    let shade = min(b, 1.0 - k);
+    let lit = mix(max(b, shade + k * smoothstep(SUN_GAP_LO, SUN_GAP_HI, sky)), b, sun.y);
+    return mix(shade, lit, sun.x);
+}
+
+// Whether `sun_vis` can change the light at sky level `sky`; skipping it
+// otherwise is exact (no cascade search or PCF in caves or under roofs).
+fn needs_sun(sky: f32) -> bool {
+    return shadow.sun.w > 0.0 && (sky > SUN_GAP_LO || bright(sky) > 1.0 - shadow.sun.w);
 }
 
 // Block light's warm tint.
@@ -457,13 +503,10 @@ const LUMA = vec3(0.2126, 0.7152, 0.0722);
 // fragment (a per-vertex curve washed gradients out). Minecraft's order, in
 // perceptual space: sky scaled by the time of day plus warm block light,
 // clamped, the brightness slider after the sum; then the ambient floor and
-// linearisation. `vis` is the direct sun reaching the fragment (`sun_vis`):
-// only the sun's share k of the sky term depends on it, so caves (sky 0)
-// never darken twice, and with k = 0 (night, shadows off) this is the Phase
-// 6a function exactly. Mirrored by `atmosphere::light_mult`.
-fn light_mult(sky: f32, blk: f32, vis: f32) -> vec3<f32> {
-    let k = shadow.sun.w;
-    var p = bright(sky) * camera.sky_light.rgb * (1.0 - k + k * vis) + warm(bright(blk)) * camera.block_light.rgb;
+// linearisation. `sun` is the direct sun reaching the fragment (`sun_vis`).
+// With k = 0 (night, shadows off) this is the Phase 6a function exactly.
+fn light_mult(sky: f32, blk: f32, sun: vec2<f32>) -> vec3<f32> {
+    var p = sky_term(sky, sun) * camera.sky_light.rgb + warm(bright(blk)) * camera.block_light.rgb;
     p = clamp(p, vec3(0.0), vec3(1.0));
     let g = camera.block_light.w;
     let q = (1.0 - p) * (1.0 - p);
@@ -505,8 +548,8 @@ fn night_grade(albedo: vec3<f32>, c: vec3<f32>, sky: f32, blk: f32) -> vec3<f32>
 // Albedo × light × AO × face shade (`light` is the vertex light varying),
 // graded at night. The branch is uniform, and by day it skips the grade
 // entirely, so day frames are bit-identical to Phase 5a.
-fn lit(albedo: vec3<f32>, light: vec3<f32>, vis: f32) -> vec3<f32> {
-    var c = albedo * light_mult(light.x, light.y, vis) * light.z;
+fn lit(albedo: vec3<f32>, light: vec3<f32>, sun: vec2<f32>) -> vec3<f32> {
+    var c = albedo * light_mult(light.x, light.y, sun) * light.z;
     if camera.misc.x > 0.0 {
         c = night_grade(albedo, c, light.x, light.y);
     }
@@ -549,7 +592,25 @@ fn sky_base(dir: vec3<f32>) -> vec3<f32> {
         let a = sqrt(max(2.0 * (1.0 - ct), 0.0));
         c += HALO * up * (0.3 * exp(-a / 0.05) + 0.06 * exp(-a / 0.25));
     }
-    return c;
+    return sky_limit(c);
+}
+
+// Where the sky's soft limit starts (`hdr::SKY_LIMIT_START`; a test checks).
+const SKY_LIMIT_START: f32 = 0.85;
+
+// The sky (and so the fog) stays below 1, where bloom starts: a
+// hue-preserving roll-off above SKY_LIMIT_START toward (never reaching) 1,
+// PBR Neutral's peak curve. The sunset glow near the sun went far above 1
+// and bloomed into a dome with a visible edge and haze over the horizon;
+// only the sun and moon bodies (painted over this) and emitters bloom.
+// Mirrored by `hdr::sky_limit`.
+fn sky_limit(c: vec3<f32>) -> vec3<f32> {
+    let pk = max(c.r, max(c.g, c.b));
+    if pk <= SKY_LIMIT_START {
+        return c;
+    }
+    let d = 1.0 - SKY_LIMIT_START;
+    return c * ((1.0 - d * d / (pk + d - SKY_LIMIT_START)) / pk);
 }
 
 // Strongest aerial-perspective haze (`atmosphere::HAZE_MAX`; a test checks).
@@ -599,7 +660,10 @@ fn faded_out(code: u32, xy: vec2<f32>) -> bool {
 // Lit surface colour in HDR: the light, the sun's visibility, and the
 // emissive gain (before fog, so emitters fade into it like any surface).
 fn surface(albedo: vec3<f32>, in: VertexOut) -> vec3<f32> {
-    let vis = sun_vis(in.view, in.face, in.clip.xy);
+    var vis = vec2(1.0);
+    if needs_sun(in.light.x) {
+        vis = sun_vis(in.view, in.face, in.clip.xy);
+    }
     let gain = select(1.0, camera.hdr.x, (in.face & 8u) != 0u);
     return lit(albedo, in.light, vis) * gain;
 }
@@ -659,25 +723,39 @@ fn vnoise(p: vec2<i32>, cell: i32) -> f32 {
 }
 
 // Ripple constants (`texture::RIPPLE_*`; a test checks): crest lattice
-// cells, the contour band, crest brightness and the share of crest pixels
+// cells, the flattest crossing that draws a crest, crest brightness and the share of crest pixels
 // (so the mean brightness is 1).
 const RIPPLE_CELL_A: i32 = 7;
 const RIPPLE_CELL_B: i32 = 13;
-const RIPPLE_BAND: f32 = 0.04;
+const RIPPLE_MIN_SLOPE: f32 = 0.008;
+const NEIGH4 = array<vec2<i32>, 4>(vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1));
 const RIPPLE_CREST: f32 = 0.35;
-const RIPPLE_CREST_MEAN: f32 = 0.19;
+const RIPPLE_CREST_MEAN: f32 = 0.1;
 
 // Underwater surface ripples seen from below (docs/design/phase6b-visuals.md
 // §7): thin caustic-like lines along the 0.5 contour of two drifting value
 // noise octaves on the 1/16 pixel grid, times a broad patch layer. World
 // space, so no period (the old per-block tile stamp repeated every block).
 // Mirrored by `texture::ripple_noise`.
+// The two drifting crest octaves at texture pixel `pix`.
+fn ripple_m(pix: vec2<i32>, t: i32) -> f32 {
+    return 0.6 * vnoise(pix + vec2(t, 0), RIPPLE_CELL_A) + 0.4 * vnoise(pix + vec2(-t / 2, t), RIPPLE_CELL_B);
+}
+
 fn ripple(view: vec3<f32>) -> f32 {
     let pix = camera.cam_block.xz * 16 + vec2<i32>(floor((view.xz + camera.eye_frac.xz) * 16.0));
     let t = i32(camera.hdr.w);
-    let n1 = vnoise(pix + vec2(t, 0), RIPPLE_CELL_A);
-    let n2 = vnoise(pix + vec2(-t / 2, t), RIPPLE_CELL_B);
-    let crest = select(0.0, 1.0, abs(0.6 * n1 + 0.4 * n2 - 0.5) < RIPPLE_BAND);
+    // A crest is the pixel on the nearer side of the 0.5 contour wherever it
+    // crosses between 4-neighbours: one pixel wide everywhere (a band in
+    // the noise value filled flat areas into blobs).
+    let c = ripple_m(pix, t) - 0.5;
+    var crest = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let d = ripple_m(pix + NEIGH4[i], t) - 0.5;
+        if (c <= 0.0) != (d <= 0.0) && abs(c) <= abs(d) && abs(c - d) >= RIPPLE_MIN_SLOPE {
+            crest = 1.0;
+        }
+    }
     let broad = vnoise(pix, 96);
     return (1.0 - RIPPLE_CREST * RIPPLE_CREST_MEAN + RIPPLE_CREST * crest) * (0.85 + 0.30 * broad);
 }
@@ -720,7 +798,11 @@ fn fs_water(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let k = 1.0 - exp(-in.depth / 2.5);
     var alpha = mix(0.50, 0.88, k);
     let tint = mix(vec3(1.02, 1.10, 1.04), vec3(1.0), k);
-    var c = lit(color.rgb * tint, in.light, sun_vis(in.view, in.face, in.clip.xy));
+    var vis = vec2(1.0);
+    if needs_sun(in.light.x) {
+        vis = sun_vis(in.view, in.face, in.clip.xy);
+    }
+    var c = lit(color.rgb * tint, in.light, vis);
     // Block light scattered in the water: added warm, not multiplied by
     // the blue albedo (which turned a glowstone's pool pale blue).
     let glow = pow(warm(bright(in.light.y)) * camera.block_light.rgb, vec3(2.2));

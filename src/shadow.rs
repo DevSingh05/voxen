@@ -13,6 +13,8 @@
 //! the back sheet lies at least a block behind every lit surface: no acne,
 //! no peter-panning, no depth bias).
 
+#[cfg(test)]
+use glam::Vec2;
 use glam::{DMat4, DVec3, DVec4, IVec3, Mat4, Vec3, Vec4, Vec4Swizzles};
 
 use crate::frustum::Frustum;
@@ -45,6 +47,14 @@ pub const FADE_START: f32 = 0.85;
 pub const BLEND_BAND: f32 = 0.1;
 /// The world top (blocks): nothing casts above it.
 const WORLD_TOP: f64 = 256.0;
+/// Receivers this far beyond the shadow distance still count when culling
+/// casters (blocks): the receiver offset (≤ half a block) and the PCF tent
+/// (≤ 1.5 texels of the last cascade, under a block).
+const FOOTPRINT_MARGIN: f64 = 2.0;
+/// The receiver footprint's cull bounds snap outward to multiples of this
+/// (blocks), so they (and the cache key) change only every few blocks of
+/// camera movement.
+const FOOTPRINT_STEP: f64 = 16.0;
 
 /// What one quality level draws (`for_quality`, design §3.3).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -202,6 +212,10 @@ pub struct CascadeKey {
     pub radius: i64,
     pub sun: i64,
     pub res: u32,
+    /// The cull square's sides where the receiver footprint narrows it
+    /// (r lo, r hi, u lo, u hi, in [`FOOTPRINT_STEP`]s), `None` where the
+    /// fit's own side holds.
+    pub cull: [Option<i64>; 4],
 }
 
 /// One cascade's fit for one frame.
@@ -221,11 +235,30 @@ pub struct Cascade {
     pub key: CascadeKey,
 }
 
+/// The light-space interval (along unit `axis`) that receivers within
+/// horizontal distance `d` of `eye` (any height in the world) project onto,
+/// widened by [`FOOTPRINT_MARGIN`] and snapped outward to
+/// [`FOOTPRINT_STEP`]s: `(lo, hi)` in steps.
+fn receiver_span(eye: DVec3, axis: DVec3, d: f64) -> (i64, i64) {
+    let c = DVec3::new(eye.x, WORLD_TOP * 0.5, eye.z).dot(axis);
+    let e = (d + FOOTPRINT_MARGIN) * axis.x.hypot(axis.z) + WORLD_TOP * 0.5 * axis.y.abs();
+    (
+        ((c - e) / FOOTPRINT_STEP).floor() as i64,
+        ((c + e) / FOOTPRINT_STEP).ceil() as i64,
+    )
+}
+
 /// Fits cascade sphere (centre `eye + fwd·b`, radius `radius`) for map
 /// resolution `res`, snapped to whole texels in f64 world space, with the
 /// matrix made relative to `cam_block` before the cast to f32 (exact at
 /// ±1e6, like `Camera::relative_view_proj`). `sun_step` is the quantised
 /// sun's step index (part of the key).
+///
+/// `distance` is the shadow distance D: receivers beyond it (horizontally)
+/// are never shadowed, so the cull planes (not the map) shrink to the part
+/// of the square that receivers within D project onto. A caster outside
+/// that footprint can only shade texels nothing reads. For the last
+/// cascade (a sphere ≈ 1.43 D) this halves the caster area at noon.
 #[allow(clippy::too_many_arguments, reason = "one cascade's fit inputs")]
 pub fn fit_cascade(
     eye: DVec3,
@@ -236,6 +269,7 @@ pub fn fit_cascade(
     res: u32,
     cam_block: IVec3,
     sun_step: i64,
+    distance: f64,
 ) -> Cascade {
     let LightBasis { r, u, s } = *basis;
     let c = eye + fwd * b;
@@ -253,52 +287,96 @@ pub fn fit_cascade(
     let z_near = z_top
         .min(z_far + 2.0 * radius + Z_STEP + SHADOW_REACH)
         .max(z_far + 1.0);
-    let cb = cam_block.as_dvec3();
-    let depth = z_near - z_far;
-    // Rows: x, y, z, w of the orthographic map (w = 1).
-    let row = |axis: DVec3, scale: f64, off: f64| {
-        DVec4::new(axis.x, axis.y, axis.z, cb.dot(axis) - off) / scale
+    // The receiver footprint's sides where they narrow the square.
+    let mut cull = [None; 4];
+    for (a, (axis, centre)) in [(r, cx), (u, cy)].into_iter().enumerate() {
+        let (lo, hi) = receiver_span(eye, axis, distance);
+        if lo as f64 * FOOTPRINT_STEP > centre - radius {
+            cull[2 * a] = Some(lo);
+        }
+        if (hi as f64 * FOOTPRINT_STEP) < centre + radius {
+            cull[2 * a + 1] = Some(hi);
+        }
+    }
+    let key = CascadeKey {
+        cx: ix as i64,
+        cy: iy as i64,
+        z_far: z_far as i64,
+        z_near_bits: z_near.to_bits(),
+        radius: radius as i64,
+        sun: sun_step,
+        res,
+        cull,
     };
-    let rows = [
-        row(r, radius, cx),
-        row(u, radius, cy),
-        row(s, depth, z_far),
-        DVec4::new(0.0, 0.0, 0.0, 1.0),
-    ];
-    let m = DMat4::from_cols_array_2d(&[
-        [rows[0].x, rows[1].x, rows[2].x, rows[3].x],
-        [rows[0].y, rows[1].y, rows[2].y, rows[3].y],
-        [rows[0].z, rows[1].z, rows[2].z, rows[3].z],
-        [rows[0].w, rows[1].w, rows[2].w, rows[3].w],
-    ]);
-    let view_proj = m.as_mat4();
-    Cascade {
-        view_proj,
-        frustum: planes_of(view_proj),
-        texel: t as f32,
-        radius,
-        key: CascadeKey {
-            cx: ix as i64,
-            cy: iy as i64,
-            z_far: z_far as i64,
-            z_near_bits: z_near.to_bits(),
-            radius: radius as i64,
-            sun: sun_step,
-            res,
-        },
+    Cascade::of_key(key, basis, cam_block)
+}
+
+impl Cascade {
+    /// The cascade a key describes, relative to `cam_block`: everything
+    /// but the camera block is in the key, so a map rendered on an earlier
+    /// frame is read with exactly the matrix it was rendered with (the
+    /// cache and staggered cascades). `basis` must be the key's sun step's.
+    pub fn of_key(key: CascadeKey, basis: &LightBasis, cam_block: IVec3) -> Self {
+        let LightBasis { r, u, s } = *basis;
+        let radius = key.radius as f64;
+        let t = 2.0 * radius / key.res as f64;
+        let (cx, cy) = (key.cx as f64 * t, key.cy as f64 * t);
+        let z_far = key.z_far as f64;
+        let z_near = f64::from_bits(key.z_near_bits);
+        let cb = cam_block.as_dvec3();
+        let depth = z_near - z_far;
+        // Rows: x, y, z, w of the orthographic map (w = 1).
+        let row = |axis: DVec3, scale: f64, off: f64| {
+            DVec4::new(axis.x, axis.y, axis.z, cb.dot(axis) - off) / scale
+        };
+        let rows = [
+            row(r, radius, cx),
+            row(u, radius, cy),
+            row(s, depth, z_far),
+            DVec4::new(0.0, 0.0, 0.0, 1.0),
+        ];
+        let m = DMat4::from_cols_array_2d(&[
+            [rows[0].x, rows[1].x, rows[2].x, rows[3].x],
+            [rows[0].y, rows[1].y, rows[2].y, rows[3].y],
+            [rows[0].z, rows[1].z, rows[2].z, rows[3].z],
+            [rows[0].w, rows[1].w, rows[2].w, rows[3].w],
+        ]);
+        let view_proj = m.as_mat4();
+        // Cull bounds in NDC: the square ([-1, 1]) narrowed by the
+        // footprint.
+        let to_ndc = |steps: i64, centre: f64| {
+            (((steps as f64 * FOOTPRINT_STEP - centre) / radius) as f32).clamp(-1.0, 1.0)
+        };
+        let side = |i: usize, centre: f64, default: f32| {
+            key.cull[i].map_or(default, |v| to_ndc(v, centre))
+        };
+        let ndc = [
+            side(0, cx, -1.0),
+            side(1, cx, 1.0),
+            side(2, cy, -1.0),
+            side(3, cy, 1.0),
+        ];
+        Cascade {
+            view_proj,
+            frustum: planes_of(view_proj, ndc),
+            texel: t as f32,
+            radius,
+            key,
+        }
     }
 }
 
-/// The cull planes of an orthographic map: left, right, bottom, top, the
-/// far end (z ≥ 0), and a pass-all near plane.
-fn planes_of(m: Mat4) -> Frustum {
+/// The cull planes of an orthographic map: `x ≥ b[0]`, `x ≤ b[1]`, `y ≥
+/// b[2]`, `y ≤ b[3]` (NDC; the whole square is `[-1, 1, -1, 1]`), the far
+/// end (z ≥ 0), and a pass-all near plane.
+fn planes_of(m: Mat4, b: [f32; 4]) -> Frustum {
     let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
     let n = |p: Vec4| p / p.xyz().length();
     Frustum::from_planes([
-        n(r3 + r0),
-        n(r3 - r0),
-        n(r3 + r1),
-        n(r3 - r1),
+        n(r0 - r3 * b[0]),
+        n(r3 * b[1] - r0),
+        n(r1 - r3 * b[2]),
+        n(r3 * b[3] - r1),
         n(r2),
         Vec4::new(0.0, 0.0, 0.0, 1.0),
     ])
@@ -313,6 +391,42 @@ pub struct ShadowFrame {
     pub sun: Vec3,
     /// The sun share k (0: no passes, no lookups).
     pub k: f32,
+    /// The quantised sun's basis and the camera block the matrices are
+    /// relative to ([`Cascade::of_key`]).
+    pub basis: LightBasis,
+    pub cam_block: IVec3,
+}
+
+/// Cascades from this index on may be staggered (play): while they change
+/// every frame (the camera moving), each re-renders every other frame,
+/// alternating, and the off frame reads the map it rendered the frame
+/// before through that map's own matrix ([`Cascade::of_key`]). That is one
+/// depth pass fewer per frame (frame-thread time) and about a third less
+/// shadow GPU time while flying; edits and streaming reach those far
+/// cascades a frame late.
+pub const STAGGER_FROM: usize = 2;
+/// A staggered cascade's previous map stands in only while its square
+/// moved at most this share of its half-size: the receivers that matter lie
+/// well inside (the view slice touches the sphere only beyond the fade
+/// start), so none of them leaves the old map's coverage.
+pub const STAGGER_SHIFT: f64 = 0.05;
+
+/// Whether cascade `i` (of `count`) sits out frame `n` when it could:
+/// cascades 2 and 3 alternate (Low's two cascades never stagger).
+pub fn stagger_turn(i: usize, count: usize, n: u64) -> bool {
+    count > STAGGER_FROM + 1 && i >= STAGGER_FROM && (i as u64 + n).is_multiple_of(2)
+}
+
+/// Whether the map rendered with key `old` can be read in place of one
+/// rendered with `new` for a frame: the same sun step, resolution and size,
+/// with the square moved at most [`STAGGER_SHIFT`] of its half-size.
+pub fn can_stand_in(old: &CascadeKey, new: &CascadeKey) -> bool {
+    if (old.sun, old.res, old.radius) != (new.sun, new.res, new.radius) {
+        return false;
+    }
+    let shift = (old.cx - new.cx).abs().max((old.cy - new.cy).abs()) as f64;
+    // In texels: half-size = res / 2 texels.
+    shift <= STAGGER_SHIFT * new.res as f64 * 0.5
 }
 
 /// The camera inputs of a fit.
@@ -348,6 +462,7 @@ pub fn shadow_frame(config: ShadowConfig, theta: f64, view: &ShadowView) -> Shad
                 config.res,
                 view.cam_block,
                 step,
+                config.distance as f64,
             )
         })
         .collect();
@@ -356,6 +471,8 @@ pub fn shadow_frame(config: ShadowConfig, theta: f64, view: &ShadowView) -> Shad
         cascades,
         sun,
         k,
+        basis,
+        cam_block: view.cam_block,
     }
 }
 
@@ -543,6 +660,7 @@ mod tests {
             rng = crate::noise::hash32(rng, 7, 99);
             rng as f32 / u32::MAX as f32
         };
+        let d = cfg.distance;
         for c in &f.cascades {
             for _ in 0..2000 {
                 let p = Vec3::new(next() - 0.5, next() * 0.5, next() - 0.5) * 600.0;
@@ -552,9 +670,107 @@ mod tests {
                 if margin.abs() < 1e-3 || ndc.z.abs() < 1e-3 {
                     continue;
                 }
-                assert_eq!(c.frustum.intersects_aabb(p, p), inside, "{p}: {ndc}");
+                let culled_in = c.frustum.intersects_aabb(p, p);
+                // Never wider than the map.
+                assert!(!culled_in || inside, "{p}: {ndc}");
+                // Every receiver within the shadow distance (any height in
+                // the world) that the map covers is kept.
+                let world_y = p.y + v.cam_block.y as f32;
+                let receiver = Vec2::new(p.x, p.z).length() <= d && (0.0..256.0).contains(&world_y);
+                if inside && receiver {
+                    assert!(culled_in, "receiver {p} culled: {ndc}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn footprint_narrows_last_cascade() {
+        let cfg = ShadowConfig::for_quality(ShadowQuality::High, 336.0).unwrap();
+        for (theta, eye) in [
+            (0.0, DVec3::new(5.5, 70.0, 5.5)),
+            (0.4, DVec3::new(1_000_000.5, 90.0, -1_000_000.5)),
+            (1.3, DVec3::new(-77.0, 120.0, 31.0)),
+        ] {
+            let v = view(eye, 0.3, -0.2);
+            let f = shadow_frame(cfg, theta, &v);
+            // The near cascades lie inside the footprint: their keys never
+            // carry footprint bounds at noon.
+            if theta == 0.0 {
+                assert!(f.cascades[..3].iter().all(|c| c.key.cull == [None; 4]));
+            }
+            let last = f.cascades.last().unwrap();
+            assert!(last.key.cull.iter().any(Option::is_some), "{theta}");
+            // Receivers on the ground ring at D stay inside the planes.
+            for i in 0..64 {
+                let a = i as f64 / 64.0 * std::f64::consts::TAU;
+                for y in [0.5, 64.0, 255.0] {
+                    let w = DVec3::new(eye.x + 336.0 * a.cos(), y, eye.z + 336.0 * a.sin());
+                    let p = (w - v.cam_block.as_dvec3()).as_vec3();
+                    let ndc = last.view_proj * p.extend(1.0);
+                    if ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && ndc.z >= 0.0 {
+                        assert!(last.frustum.intersects_aabb(p, p), "{theta} {w}");
+                    }
+                }
+            }
+        }
+        // Moving less than a footprint step keeps the key (cache hits).
+        let a = shadow_frame(cfg, 0.0, &view(DVec3::new(0.25, 70.0, 0.25), 0.3, -0.2));
+        let b = shadow_frame(cfg, 0.0, &view(DVec3::new(0.3, 70.0, 0.3), 0.3, -0.2));
+        assert_eq!(a.cascades[3].key, b.cascades[3].key);
+    }
+
+    #[test]
+    fn of_key_rebuilds_the_fit() {
+        let cfg = ShadowConfig::for_quality(ShadowQuality::High, 336.0).unwrap();
+        let v = view(DVec3::new(1_000_000.3, 90.0, -1_000_000.6), 0.4, -0.2);
+        let f = shadow_frame(cfg, 0.7, &v);
+        for c in &f.cascades {
+            let r = Cascade::of_key(c.key, &f.basis, f.cam_block);
+            assert_eq!(r.view_proj, c.view_proj);
+            assert_eq!(r.texel, c.texel);
+            assert_eq!(r.key, c.key);
+        }
+        // An old key read from a moved camera block maps the same world
+        // points to the same texels (the map stays valid).
+        let old = f.cascades[3];
+        let moved = view(v.eye + DVec3::new(7.4, 0.0, -3.1), 0.45, -0.2);
+        let r = Cascade::of_key(old.key, &f.basis, moved.cam_block);
+        let p = v.eye + DVec3::new(30.25, -12.0, 41.5);
+        let (a, b) = (
+            texel_of(&old, v.cam_block, p),
+            texel_of(&r, moved.cam_block, p),
+        );
+        assert!(
+            (a.0 - b.0).abs() < 1e-2 && (a.1 - b.1).abs() < 1e-2,
+            "{a:?} vs {b:?}"
+        );
+    }
+
+    #[test]
+    fn stagger_alternates_and_bounds_the_shift() {
+        // Cascades 2 and 3 take turns; 0 and 1 never sit out.
+        for n in 0..6u64 {
+            assert!(!stagger_turn(0, 4, n) && !stagger_turn(1, 4, n));
+            assert_ne!(stagger_turn(2, 4, n), stagger_turn(3, 4, n));
+            assert!(!stagger_turn(1, 2, n), "Low never staggers");
+        }
+        let cfg = ShadowConfig::for_quality(ShadowQuality::High, 336.0).unwrap();
+        let at = |eye: DVec3, yaw: f64| shadow_frame(cfg, 0.3, &view(eye, yaw, -0.2));
+        let a = at(DVec3::new(0.5, 80.0, 0.5), 0.3);
+        // 600 b/s at 60 Hz: 10 blocks a frame.
+        let b = at(DVec3::new(7.6, 80.0, 7.6), 0.3);
+        assert!(can_stand_in(&a.cascades[3].key, &b.cascades[3].key));
+        // A fast turn moves the far cascade's square too far.
+        let c = at(DVec3::new(0.5, 80.0, 0.5), 0.3 + 15f64.to_radians());
+        assert!(!can_stand_in(&a.cascades[3].key, &c.cascades[3].key));
+        // Another sun step: never.
+        let d = shadow_frame(
+            cfg,
+            0.3 + SUN_STEP_DEG.to_radians(),
+            &view(DVec3::new(0.5, 80.0, 0.5), 0.3, -0.2),
+        );
+        assert!(!can_stand_in(&a.cascades[3].key, &d.cascades[3].key));
     }
 
     #[test]

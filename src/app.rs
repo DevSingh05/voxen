@@ -380,8 +380,10 @@ impl State {
 
         let mut renderer =
             Renderer::new(&device, &queue, world_format, config.width, config.height);
-        // Play re-renders a shadow cascade only when it changed.
+        // Play re-renders a shadow cascade only when it changed, and the
+        // far ones every other frame while they change.
         renderer.set_shadow_cache(true);
+        renderer.set_shadow_stagger(true);
         let gpu_path_supported = crate::gpu_cull::gpu_path_supported(&adapter);
         let ui = UiRenderer::new(&device, &queue, ui_format, &renderer);
         // No blocking world build: the first frames show sky while the
@@ -566,11 +568,10 @@ impl State {
                 }
             }
         }
-        // A costly slider being dragged: its label shows the value before
-        // it is applied on release.
-        if self.menu.is_open() {
-            self.settings.current = next;
-        }
+        // `current` stays the applied settings: a costly slider's dragged
+        // value lives in the menu (`Menu::shown`) until its `Commit`, so
+        // the release applies it and the UI scale (read from `current`)
+        // never changes under the pointer mid-drag.
         keep_running
     }
 

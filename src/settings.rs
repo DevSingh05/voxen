@@ -39,6 +39,14 @@ pub struct GraphicsSettings {
     pub bloom_strength: f32,
 }
 
+impl GraphicsSettings {
+    /// Whether the bloom chain runs: on, at a strength above 0 (at 0 the
+    /// composite ignores it, so its passes would be wasted).
+    pub fn bloom_on(&self) -> bool {
+        self.bloom && self.bloom_strength > 0.0
+    }
+}
+
 /// Sun shadow quality (`docs/design/phase6b-visuals.md` §3.3): Off draws no
 /// shadow maps and leaves terrain lighting bit-identical to Phase 6a; Low is
 /// 2 cascades of 1024² out to 160 blocks with one hardware PCF tap; High 4
@@ -207,5 +215,11 @@ mod tests {
         }
         let d = GraphicsSettings::default();
         assert_eq!((d.shadows, d.bloom), (ShadowQuality::High, true));
+        assert!(d.bloom_on());
+        let zero = GraphicsSettings {
+            bloom_strength: 0.0,
+            ..d
+        };
+        assert!(!zero.bloom_on(), "strength 0 skips the bloom passes");
     }
 }

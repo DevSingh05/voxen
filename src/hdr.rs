@@ -20,10 +20,11 @@ use glam::Vec3;
 /// the design's first value, the whole face rolled off to near-white and
 /// the pixel pattern washed out).
 pub const EMISSIVE_GAIN: f32 = 2.0;
-/// The sun body is painted at × this (its halo and glow stay below 1 in
-/// `sky_base`, so fogged terrain in front of the sun never blooms). 8.0
-/// (the design) bloomed the noon sky into a large white blot.
-pub const SUN_GAIN: f32 = 4.0;
+/// The sun body is painted at × this (the sky under it, its halo and glow,
+/// stays below 1 through [`sky_limit`], so only the disc blooms). 8.0 (the
+/// design) bloomed the noon sky into a large white blot; 4.0 still blew the
+/// disc's rings out to a white square under the bloom it added.
+pub const SUN_GAIN: f32 = 1.6;
 /// The moon body's gain.
 pub const MOON_GAIN: f32 = 1.5;
 
@@ -36,15 +37,21 @@ pub const TONEMAP_START: f32 = 0.85;
 pub const TONEMAP_DESAT: f32 = 0.15;
 
 /// Bloom's soft threshold (the brightest channel, linear) and its quadratic
-/// knee half-width.
-pub const BLOOM_THRESHOLD: f32 = 1.0;
-pub const BLOOM_KNEE: f32 = 0.5;
+/// knee half-width: nothing at or below 1 blooms (`T − K`), so daylight
+/// terrain, the sky and fog never do. A knee from 0.5 (T 1, K 0.5) let the
+/// noon sky's blue channel in, which `BLOOM_MAX` amplified into a lifted,
+/// hazy sky and halos around every silhouette on the horizon.
+pub const BLOOM_THRESHOLD: f32 = 1.2;
+pub const BLOOM_KNEE: f32 = 0.2;
+/// Where the sky's soft limit starts (`sky_limit`).
+pub const SKY_LIMIT_START: f32 = 0.85;
 /// Bloom at strength 1: the composite adds `mip0 · strength · BLOOM_MAX /
 /// levels` (the upsample chain sums one contribution per level). Tuned on
 /// `bloom_night.vxs`: at the default strength 0.5 a glowstone block 10
 /// blocks away gets a soft glow about a block wide; 1.0 (the design's
-/// first guess) was invisible.
-pub const BLOOM_MAX: f32 = 10.0;
+/// first guess) was invisible. 14 (from 10) keeps that glow since the
+/// knee moved up to start at 1.
+pub const BLOOM_MAX: f32 = 14.0;
 /// Bloom taps are clamped to this (fp16 overflow and NaN guard).
 pub const BLOOM_CLAMP: f32 = 64.0;
 /// Most bloom mip levels (each costs two render passes of CPU time; 5
@@ -72,6 +79,18 @@ pub fn neutral(c: Vec3) -> Vec3 {
     let c = c * (np / pk);
     let g = 1.0 - 1.0 / (TONEMAP_DESAT * (pk - np) + 1.0);
     c.lerp(Vec3::splat(np), g)
+}
+
+/// The sky's soft limit (`sky_limit` in shader.wgsl): the identity up to
+/// [`SKY_LIMIT_START`], then a hue-preserving roll-off toward (never
+/// reaching) 1, the bloom's zero point, so the sunset glow never blooms.
+pub fn sky_limit(c: Vec3) -> Vec3 {
+    let pk = c.max_element();
+    if pk <= SKY_LIMIT_START {
+        return c;
+    }
+    let d = 1.0 - SKY_LIMIT_START;
+    c * ((1.0 - d * d / (pk + d - SKY_LIMIT_START)) / pk)
 }
 
 /// Bloom's soft threshold on the brightest channel `br`: 0 below
@@ -204,6 +223,7 @@ mod tests {
     fn soft_threshold_continuous() {
         let f = |br: f32| soft_threshold(Vec3::new(br, 0.0, 0.0)) * br;
         assert_eq!(f(0.4), 0.0);
+        assert_eq!(f(1.0), 0.0);
         let lo = BLOOM_THRESHOLD - BLOOM_KNEE;
         let hi = BLOOM_THRESHOLD + BLOOM_KNEE;
         assert!(f(lo + 1e-4) < 1e-6);
@@ -211,7 +231,32 @@ mod tests {
         assert!((f(hi) - (hi - BLOOM_THRESHOLD)).abs() < 1e-5);
         let slope = (f(hi + 1e-3) - f(hi - 1e-3)) / 2e-3;
         assert!((slope - 1.0).abs() < 1e-2, "{slope}");
-        assert!((f(3.0) - 2.0).abs() < 1e-5);
+        assert!((f(3.0) - (3.0 - BLOOM_THRESHOLD)).abs() < 1e-5);
+    }
+
+    /// The sky never reaches the bloom's zero point, at any brightness,
+    /// and is untouched below the limit's start.
+    #[test]
+    fn sky_never_blooms() {
+        assert_eq!(BLOOM_THRESHOLD - BLOOM_KNEE, 1.0);
+        for i in 0..10_000 {
+            let pk = i as f32 * 0.01;
+            let c = sky_limit(Vec3::new(pk, pk * 0.7, pk * 0.4));
+            assert!(c.max_element() < 1.0, "{pk}");
+            assert_eq!(soft_threshold(c), 0.0, "{pk}");
+            if pk <= SKY_LIMIT_START {
+                assert_eq!(c, Vec3::new(pk, pk * 0.7, pk * 0.4));
+            }
+        }
+        // Hue kept.
+        let c = sky_limit(Vec3::new(3.0, 1.5, 0.75));
+        assert!((c.y / c.x - 0.5).abs() < 1e-6);
+        // Daylight-range colours (≤ 1) never bloom either.
+        assert_eq!(soft_threshold(Vec3::splat(1.0)), 0.0);
+        let src = include_str!("shader.wgsl");
+        assert!(src.contains(&format!(
+            "const SKY_LIMIT_START: f32 = {SKY_LIMIT_START:?};"
+        )));
     }
 
     #[test]

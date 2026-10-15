@@ -10,7 +10,15 @@
 //! Enter/Space activate, Esc goes back (Settings → Pause → resume). Mouse:
 //! hovering focuses, a press activates a button or toggle, or starts a
 //! slider drag (the value follows the pointer); costly sliders (render
-//! distance, LOD, UI scale) apply on release.
+//! distance, LOD, UI scale) apply on release (or when a key ends the drag).
+//!
+//! The settings passed to [`Menu::handle`] are the *applied* ones: the
+//! menu edits them only for changes the caller must apply now (it reports
+//! [`MenuEffect::Changed`]/[`MenuEffect::Commit`]). A costly drag's value
+//! lives in the menu until release ([`Menu::shown`] is what the labels
+//! show), so the caller never sees it early: it would compare equal on
+//! release and not apply, and a dragged UI scale would relayout the menu
+//! under the pointer on every move.
 
 use super::{Rgba, UiBatch, font};
 use crate::settings::{DrawPathChoice, ShadowQuality};
@@ -144,7 +152,6 @@ impl IRect {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
 
-    #[cfg_attr(not(test), allow(dead_code, reason = "used by tests"))]
     fn overlaps(&self, o: &IRect) -> bool {
         self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
     }
@@ -179,8 +186,93 @@ const FILL: Rgba = Rgba(64, 64, 64, 200);
 const FILL_FOCUS: Rgba = Rgba(96, 96, 128, 220);
 const BORDER: Rgba = Rgba(0, 0, 0, 160);
 const TRACK: Rgba = Rgba(24, 24, 24, 200);
-const HANDLE: Rgba = Rgba(150, 150, 150, 255);
+/// A slider handle: dark with a light edge, so the label drawn over it
+/// keeps its contrast (a light grey handle hid the glyphs it crossed).
+const HANDLE: Rgba = Rgba(72, 72, 72, 255);
+const HANDLE_EDGE: Rgba = Rgba(176, 176, 176, 255);
 const TEXT: Rgba = Rgba(224, 224, 224, 255);
+/// A label's top inside its widget.
+const TEXT_DY: i32 = 6;
+/// Slider handle width.
+const HANDLE_W: i32 = 8;
+
+/// The box a label at (`x`, `y`), `w` pixels wide, covers: the glyphs and
+/// their one-pixel shadow, plus a pixel of air on every side.
+fn label_box(x: i32, y: i32, w: i32) -> IRect {
+    IRect {
+        x: x - 1,
+        y: y - 1,
+        w: w + 3,
+        h: font::GLYPH_H as i32 + 3,
+    }
+}
+
+/// The rects of a slider handle at `hx` in widget `r`, as (rect, is the
+/// edge colour): an edge rect with the fill inset by a pixel. Where the
+/// handle crosses the label it is split into the parts above and below
+/// `label`, so its edges never cut through glyphs (a full-height handle
+/// drew a bar between letters, "le|vels").
+fn handle_pieces(r: IRect, hx: i32, label: IRect) -> Vec<(IRect, bool)> {
+    let full = IRect {
+        x: hx,
+        y: r.y,
+        w: HANDLE_W,
+        h: r.h,
+    };
+    let mut bands = vec![(r.y, r.y + r.h)];
+    if full.overlaps(&label) {
+        bands = vec![(r.y, label.y), (label.y + label.h, r.y + r.h)];
+    }
+    let mut out = Vec::new();
+    for (top, bottom) in bands {
+        let h = bottom - top;
+        if h <= 0 {
+            continue;
+        }
+        out.push((
+            IRect {
+                x: hx,
+                y: top,
+                w: HANDLE_W,
+                h,
+            },
+            true,
+        ));
+        // Inset by a pixel except along a cut (the edge stays outside).
+        let y0 = top + (top == r.y) as i32;
+        let y1 = bottom - (bottom == r.y + r.h) as i32;
+        if y1 > y0 {
+            out.push((
+                IRect {
+                    x: hx + 1,
+                    y: y0,
+                    w: HANDLE_W - 2,
+                    h: y1 - y0,
+                },
+                false,
+            ));
+        }
+    }
+    out
+}
+
+/// The settings screen's vertical layout on a screen `vh` virtual pixels
+/// tall: (title y, first row y, row pitch, Done y). Centred in a 240-px
+/// block when it fits; shorter windows (the UI scale can't go below 1)
+/// get a compact layout with a tighter pitch, so Done stays on screen down
+/// to `SETTINGS_MIN_H`.
+fn settings_rows(vh: i32) -> (i32, i32, i32, i32) {
+    if vh >= 240 {
+        let top = (vh - 240) / 2;
+        return (top + 12, top + 36, PITCH, top + 196);
+    }
+    let pitch = ((vh - 32) / 6).clamp(ROW_H, PITCH);
+    (2, 12, pitch, 12 + 6 * pitch)
+}
+
+/// The shortest virtual screen the settings screen fits.
+#[cfg_attr(not(test), allow(dead_code, reason = "used by tests"))]
+pub const SETTINGS_MIN_H: i32 = 12 + 6 * ROW_H + ROW_H;
 
 /// A slider's integer range: (min, max, step, coarse step).
 fn slider_range(k: SettingKey, lim: &MenuLimits) -> (i32, i32, i32, i32) {
@@ -334,6 +426,8 @@ pub struct Menu {
     focus: usize,
     /// The slider being dragged (layout index).
     drag: Option<usize>,
+    /// A costly slider's dragged value, not applied yet.
+    pending: Option<(SettingKey, i32)>,
     /// Last pointer position (virtual px).
     pointer: (i32, i32),
 }
@@ -352,11 +446,23 @@ impl Menu {
         self.screen = Screen::Pause;
         self.focus = 0;
         self.drag = None;
+        self.pending = None;
     }
 
     pub fn close(&mut self) {
         self.screen = Screen::Closed;
         self.drag = None;
+        self.pending = None;
+    }
+
+    /// What the labels show: the applied settings `s` with a costly drag's
+    /// value.
+    pub fn shown(&self, s: &UserSettings, lim: &MenuLimits) -> UserSettings {
+        let mut v = *s;
+        if let Some((k, x)) = self.pending {
+            slider_set(&mut v, k, x, lim);
+        }
+        v
     }
 
     #[cfg_attr(not(test), allow(dead_code, reason = "used by tests"))]
@@ -385,6 +491,7 @@ impl Menu {
                 })
                 .collect(),
             Screen::Settings => {
+                let (_, y0, pitch, done_y) = settings_rows(vh);
                 let mut v: Vec<Item> = GRID
                     .iter()
                     .enumerate()
@@ -392,7 +499,7 @@ impl Menu {
                         row.iter().enumerate().map(move |(c, &k)| Item {
                             rect: IRect {
                                 x: cx - CELL_W - 5 + c as i32 * (CELL_W + 10),
-                                y: top + 36 + PITCH * r as i32,
+                                y: y0 + pitch * r as i32,
                                 w: CELL_W,
                                 h: ROW_H,
                             },
@@ -403,7 +510,7 @@ impl Menu {
                 v.push(Item {
                     rect: IRect {
                         x: cx - BUTTON_W / 2,
-                        y: top + 196,
+                        y: done_y,
                         w: BUTTON_W,
                         h: ROW_H,
                     },
@@ -429,6 +536,11 @@ impl Menu {
             return out;
         }
         self.focus = self.focus.min(items.len() - 1);
+        if matches!(ev, MenuEvent::Nav(..) | MenuEvent::Wheel(_)) {
+            // A key or the wheel ends a drag (Esc mid-drag included): a
+            // costly value applies first, never lost.
+            self.end_drag(s, lim, &mut out);
+        }
         match ev {
             MenuEvent::Nav(nav, coarse) => match nav {
                 Nav::Up => self.focus = (self.focus + items.len() - 1) % items.len(),
@@ -445,11 +557,8 @@ impl Menu {
             MenuEvent::Pointer(x, y) => {
                 self.pointer = (x, y);
                 if let Some(i) = self.drag {
-                    if let Widget::Setting(k) = items[i].widget
-                        && self.drag_to(&items[i], k, s, lim)
-                        && !costly(k)
-                    {
-                        out.push(MenuEffect::Changed(k));
+                    if let Widget::Setting(k) = items[i].widget {
+                        self.drag_slider(&items[i], k, s, lim, &mut out);
                     }
                 } else if let Some(i) = items.iter().position(|it| it.rect.contains(x, y)) {
                     self.focus = i;
@@ -462,22 +571,13 @@ impl Menu {
                     match items[i].widget {
                         Widget::Setting(k) if kind(k) == Kind::Slider => {
                             self.drag = Some(i);
-                            if self.drag_to(&items[i], k, s, lim) && !costly(k) {
-                                out.push(MenuEffect::Changed(k));
-                            }
+                            self.drag_slider(&items[i], k, s, lim, &mut out);
                         }
                         w => self.activate(w, s, lim, &mut out),
                     }
                 }
             }
-            MenuEvent::Release => {
-                if let Some(i) = self.drag.take()
-                    && let Widget::Setting(k) = items[i].widget
-                    && costly(k)
-                {
-                    out.push(MenuEffect::Commit(k));
-                }
-            }
+            MenuEvent::Release => self.end_drag(s, lim, &mut out),
             MenuEvent::Wheel(n) => {
                 if let Widget::Setting(k) = items[self.focus].widget
                     && kind(k) == Kind::Slider
@@ -488,6 +588,36 @@ impl Menu {
             }
         }
         out
+    }
+
+    /// Moves the dragged slider `k` to the pointer: a cheap one applies at
+    /// once (`Changed`), a costly one only moves the pending value.
+    fn drag_slider(
+        &mut self,
+        it: &Item,
+        k: SettingKey,
+        s: &mut UserSettings,
+        lim: &MenuLimits,
+        out: &mut Vec<MenuEffect>,
+    ) {
+        if costly(k) {
+            let mut v = self.shown(s, lim);
+            self.drag_to(it, k, &mut v, lim);
+            self.pending = Some((k, slider_get(&v, k)));
+        } else if self.drag_to(it, k, s, lim) {
+            out.push(MenuEffect::Changed(k));
+        }
+    }
+
+    /// Ends a drag: a costly slider's pending value is applied to `s`
+    /// (`Commit` if it changed).
+    fn end_drag(&mut self, s: &mut UserSettings, lim: &MenuLimits, out: &mut Vec<MenuEffect>) {
+        self.drag = None;
+        if let Some((k, v)) = self.pending.take()
+            && slider_set(s, k, v, lim)
+        {
+            out.push(MenuEffect::Commit(k));
+        }
     }
 
     /// Moves slider `k` to the pointer; whether its value changed.
@@ -559,6 +689,7 @@ impl Menu {
                 self.screen = Screen::Pause;
                 self.focus = 1;
                 self.drag = None;
+                self.pending = None;
             }
             Screen::Pause => {
                 self.close();
@@ -573,12 +704,14 @@ impl Menu {
         if !self.is_open() {
             return;
         }
+        let shown = self.shown(s, lim);
+        let s = &shown;
         let (vw, vh) = b.virtual_size();
         b.rect_px(0, 0, b.width as i32, b.height as i32, DIM);
         let top = ((vh - 240) / 2).max(0);
         let (title, ty) = match self.screen {
             Screen::Pause => ("Game Menu", top + 40),
-            _ => ("Settings", top + 12),
+            _ => ("Settings", settings_rows(vh).0),
         };
         b.text(
             vw / 2 - font::text_width(title) as i32 / 2,
@@ -601,24 +734,26 @@ impl Menu {
                 FILL
             };
             b.rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, fill);
+            let text = label(it.widget, s, lim);
+            let w = font::text_width(&text) as i32;
+            let tx = r.x + (r.w - w) / 2;
             if let Widget::Setting(k) = it.widget
                 && slider
             {
                 let (lo, hi, _, _) = slider_range(k, lim);
                 let t = (slider_get(s, k) - lo) as f32 / (hi - lo).max(1) as f32;
                 let hx = r.x + ((r.w - 8) as f32 * t).round() as i32;
-                b.rect(hx, r.y, 8, r.h, if focused { Rgba::WHITE } else { BORDER });
-                b.rect(
-                    hx + 1,
-                    r.y + 1,
-                    6,
-                    r.h - 2,
-                    if focused { FILL_FOCUS } else { HANDLE },
-                );
+                let (edge, fill) = if focused {
+                    (Rgba::WHITE, FILL_FOCUS)
+                } else {
+                    (HANDLE_EDGE, HANDLE)
+                };
+                for (piece, outer) in handle_pieces(r, hx, label_box(tx, r.y + TEXT_DY, w)) {
+                    let c = if outer { edge } else { fill };
+                    b.rect(piece.x, piece.y, piece.w, piece.h, c);
+                }
             }
-            let text = label(it.widget, s, lim);
-            let w = font::text_width(&text) as i32;
-            b.text(r.x + (r.w - w) / 2, r.y + 6, &text, TEXT, true);
+            b.text(tx, r.y + TEXT_DY, &text, TEXT, true);
         }
     }
 }
@@ -638,6 +773,31 @@ mod tests {
     }
 
     #[test]
+    fn slider_handles_never_cut_labels() {
+        let r = IRect {
+            x: 10,
+            y: 30,
+            w: 150,
+            h: ROW_H,
+        };
+        let text = "LOD Distance: 3 levels";
+        let w = font::text_width(text) as i32;
+        let tx = r.x + (r.w - w) / 2;
+        let label = label_box(tx, r.y + TEXT_DY, w);
+        for hx in r.x..=r.x + r.w - HANDLE_W {
+            let pieces = handle_pieces(r, hx, label);
+            assert!(!pieces.is_empty(), "the handle always shows");
+            for (p, _) in &pieces {
+                assert!(!p.overlaps(&label), "{hx}: {p:?} cuts the label");
+                assert!(p.x >= r.x && p.x + p.w <= r.x + r.w);
+                assert!(p.y >= r.y && p.y + p.h <= r.y + r.h);
+            }
+            let crosses = hx < label.x + label.w && label.x < hx + HANDLE_W;
+            assert_eq!(pieces.len(), if crosses { 4 } else { 2 }, "{hx}");
+        }
+    }
+
+    #[test]
     fn layouts_fit_and_dont_overlap() {
         for (vw, vh) in [(320, 240), (426, 240), (640, 360), (480, 270)] {
             for sc in [Screen::Pause, Screen::Settings] {
@@ -653,6 +813,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Windows shorter than 240 virtual px (scale 1 under 240 physical px)
+    /// get the compact settings layout: everything on screen, no overlaps,
+    /// the title above the first row.
+    #[test]
+    fn short_windows_keep_settings_on_screen() {
+        for vh in [SETTINGS_MIN_H, 160, 200, 216, 239, 240] {
+            let items = menu(Screen::Settings).layout(320, vh);
+            for (i, a) in items.iter().enumerate() {
+                let r = a.rect;
+                assert!(r.y >= 0 && r.y + r.h <= vh, "vh {vh}: {r:?}");
+                for b in &items[i + 1..] {
+                    assert!(!a.rect.overlaps(&b.rect), "vh {vh}: {a:?} {b:?}");
+                }
+            }
+            let (title, y0, _, _) = settings_rows(vh);
+            assert!(title >= 0 && title + 8 <= y0, "vh {vh}");
         }
     }
 
@@ -808,7 +987,8 @@ mod tests {
         m.handle(MenuEvent::Pointer(r.x + 4, r.y + 5), &mut s, &lim, VW, VH);
         let fx = m.handle(MenuEvent::Press, &mut s, &lim, VW, VH);
         assert!(fx.is_empty(), "costly: nothing until release");
-        assert_eq!(s.render_distance, 4);
+        assert_eq!(s.render_distance, 12, "not applied while dragging");
+        assert_eq!(m.shown(&s, &lim).render_distance, 4, "the label shows it");
         let fx = m.handle(
             MenuEvent::Pointer(r.x + r.w - 4, r.y + 5),
             &mut s,
@@ -817,9 +997,11 @@ mod tests {
             VH,
         );
         assert!(fx.is_empty());
-        assert_eq!(s.render_distance, 64);
+        assert_eq!(s.render_distance, 12);
+        assert_eq!(m.shown(&s, &lim).render_distance, 64);
         let fx = m.handle(MenuEvent::Release, &mut s, &lim, VW, VH);
         assert_eq!(fx, [MenuEffect::Commit(SettingKey::RenderDistance)]);
+        assert_eq!(s.render_distance, 64, "applied on release");
         // Brightness: cheap, Changed while dragging.
         let r = items[5].rect;
         m.handle(MenuEvent::Pointer(r.x + 4, r.y + 5), &mut s, &lim, VW, VH);
@@ -838,6 +1020,99 @@ mod tests {
             m.handle(MenuEvent::Release, &mut s, &lim, VW, VH)
                 .is_empty()
         );
+    }
+
+    /// The play loop's contract (app.rs `menu_event`): each event gets a
+    /// copy of the applied settings, which are replaced only on
+    /// `Changed`/`Commit`. Returns the applied settings and how many
+    /// applies changed something.
+    fn play(m: &mut Menu, evs: &[MenuEvent], applied: &mut UserSettings, lim: &MenuLimits) -> u32 {
+        let mut applies = 0;
+        for &ev in evs {
+            let mut next = *applied;
+            for e in m.handle(ev, &mut next, lim, VW, VH) {
+                if let MenuEffect::Changed(_) | MenuEffect::Commit(_) = e
+                    && next != *applied
+                {
+                    *applied = next;
+                    applies += 1;
+                }
+            }
+        }
+        applies
+    }
+
+    /// A mouse drag of a costly slider applies once, on release, with the
+    /// dragged value (it used to never apply: the dragged value had been
+    /// copied into the applied settings, so the release saw no change);
+    /// Esc mid-drag applies it too.
+    #[test]
+    fn costly_drag_applies_on_release_in_play() {
+        let lim = MenuLimits::default();
+        let items = menu(Screen::Settings).layout(VW, VH);
+        let r = items[0].rect; // render distance
+        let (left, right) = (r.x + 4, r.x + r.w - 4);
+        let mut m = menu(Screen::Settings);
+        let mut applied = UserSettings::default();
+        let n = play(
+            &mut m,
+            &[
+                MenuEvent::Pointer(left, r.y + 5),
+                MenuEvent::Press,
+                MenuEvent::Pointer(right, r.y + 5),
+            ],
+            &mut applied,
+            &lim,
+        );
+        assert_eq!((n, applied.render_distance), (0, 12), "nothing mid-drag");
+        let n = play(&mut m, &[MenuEvent::Release], &mut applied, &lim);
+        assert_eq!((n, applied.render_distance), (1, 64));
+        // Esc mid-drag commits, then goes back.
+        let mut m = menu(Screen::Settings);
+        let mut applied = UserSettings::default();
+        let n = play(
+            &mut m,
+            &[
+                MenuEvent::Pointer(left, r.y + 5),
+                MenuEvent::Press,
+                MenuEvent::Nav(Nav::Back, false),
+            ],
+            &mut applied,
+            &lim,
+        );
+        assert_eq!((n, applied.render_distance), (1, 4));
+        assert_eq!(m.screen(), Screen::Pause);
+    }
+
+    /// Dragging the UI Scale slider never changes the applied scale (which
+    /// sets the layout and the pointer's virtual position) until release:
+    /// it used to flip the whole UI between scales on every mouse move.
+    #[test]
+    fn ui_scale_drag_keeps_scale_until_release() {
+        let lim = MenuLimits::default(); // max scale 3
+        let items = menu(Screen::Settings).layout(VW, VH);
+        let r = items[7].rect;
+        assert_eq!(items[7].widget, Widget::Setting(SettingKey::UiScale));
+        let mut m = menu(Screen::Settings);
+        let mut applied = UserSettings::default();
+        play(
+            &mut m,
+            &[MenuEvent::Pointer(r.x + 4, r.y + 5), MenuEvent::Press],
+            &mut applied,
+            &lim,
+        );
+        for x in r.x..r.x + r.w {
+            let n = play(
+                &mut m,
+                &[MenuEvent::Pointer(x, r.y + 5)],
+                &mut applied,
+                &lim,
+            );
+            assert_eq!((n, applied.ui_scale), (0, None), "x {x}");
+        }
+        assert_eq!(m.shown(&applied, &lim).ui_scale, Some(3));
+        play(&mut m, &[MenuEvent::Release], &mut applied, &lim);
+        assert_eq!(applied.ui_scale, Some(3));
     }
 
     #[test]

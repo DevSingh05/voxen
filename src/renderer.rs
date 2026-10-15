@@ -240,8 +240,7 @@ pub fn device_descriptor(
     timestamps: bool,
 ) -> wgpu::DeviceDescriptor<'static> {
     let al = adapter.limits();
-    // Bloom in `Rg11b10Ufloat` where it is renderable (post.rs).
-    let mut wanted = wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+    let mut wanted = wgpu::Features::empty();
     if timestamps {
         wanted |= wgpu::Features::TIMESTAMP_QUERY;
     }
@@ -759,6 +758,14 @@ impl Renderer {
         self.shadow_cache = on && std::env::var("VOXEN_SHADOW_CACHE").map_or(true, |v| v != "0");
     }
 
+    /// Stagger the far shadow cascades while they change (play and the
+    /// fly-through benches; needs the cache). `VOXEN_SHADOW_STAGGER=0`
+    /// keeps it off for A/B runs.
+    pub fn set_shadow_stagger(&mut self, on: bool) {
+        self.shadows
+            .set_stagger(on && std::env::var("VOXEN_SHADOW_STAGGER").map_or(true, |v| v != "0"));
+    }
+
     /// GPU bytes of the shadow maps.
     pub fn shadow_bytes(&self) -> u64 {
         self.shadows.bytes()
@@ -935,7 +942,7 @@ impl Renderer {
         let config = self.shadow_config();
         self.shadows.configure(&self.cull, config);
         let theta = std::f64::consts::TAU * crate::sim::time::celestial_angle(env.time);
-        let frame: Option<ShadowFrame> = config
+        let mut frame: Option<ShadowFrame> = config
             .map(|c| {
                 crate::shadow::shadow_frame(
                     c,
@@ -950,6 +957,17 @@ impl Renderer {
                 )
             })
             .filter(|f| f.k > 0.0);
+        let mut shadow_info = ShadowInfo::default();
+        let version = self.chunks.content_version();
+        let stale = frame.as_mut().map_or_else(Vec::new, |f| {
+            self.shadows.plan(
+                f,
+                version,
+                self.draw_path,
+                self.shadow_cache,
+                &mut shadow_info.staggered,
+            )
+        });
         let shadow_uniform = frame
             .as_ref()
             .map_or(ShadowUniform::off(), ShadowUniform::of);
@@ -959,12 +977,6 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&shadow_uniform),
         );
-        let mut shadow_info = ShadowInfo::default();
-        let version = self.chunks.content_version();
-        let stale = frame.as_ref().map_or_else(Vec::new, |f| {
-            self.shadows
-                .stale(f, version, self.draw_path, self.shadow_cache)
-        });
         if let Some(f) = &frame {
             shadow_info.cascades = f.cascades.len() as u8;
             for (i, c) in f.cascades.iter().enumerate() {
@@ -997,7 +1009,7 @@ impl Renderer {
             }
         }
         shadow_info.cull_time = shadow_start.elapsed();
-        let post = self.post.prepare(gfx.bloom, gfx.bloom_strength);
+        let post = self.post.prepare(gfx.bloom_on(), gfx.bloom_strength);
         self.chunks.stage(
             &self.device,
             self.post.uniform_buffer(),
@@ -1097,7 +1109,7 @@ impl Renderer {
             translucent_quads: water_quads,
             cull_time: cull_start.elapsed(),
             shadow: shadow_info,
-            bloom_levels: self.post.bloom_levels(gfx.bloom),
+            bloom_levels: self.post.bloom_levels(gfx.bloom_on()),
             path: Some(self.draw_path),
             view: stats,
             meshlets: self.chunks.meshlet_count(),
@@ -1188,8 +1200,9 @@ impl Renderer {
             pass.draw(0..72, 0..1);
         }
         drop(pass);
-        // Bloom (if on), then the tonemap into the output view.
-        if gfx.bloom {
+        // Bloom (if on, at a strength above 0), then the tonemap into the
+        // output view.
+        if gfx.bloom_on() {
             self.post.record_bloom(encoder, pair(2));
         } else if let Some(t) = timers {
             self.empty_timed_pass(encoder, t, 2);
@@ -1197,7 +1210,7 @@ impl Renderer {
         self.post.record_tonemap(
             encoder,
             output,
-            gfx.bloom,
+            gfx.bloom_on(),
             timers.map(|t| wgpu::RenderPassTimestampWrites {
                 query_set: t.set,
                 beginning_of_pass_write_index: Some(t.base + 6),

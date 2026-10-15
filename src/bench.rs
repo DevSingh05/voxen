@@ -65,6 +65,11 @@ use crate::worldgen::{self, Generator, bench_cameras};
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
+/// The play window's physical size on a 2× display (`cam.spawn_native`).
+const NATIVE_SIZE: (u32, u32) = (2560, 1440);
+/// A low western sun (`cam.sunset_spawn`, `lod_horizon_sunset`): 17:40 in
+/// day ticks (0 = 06:00).
+const SUNSET_TIME: f64 = 11_667.0;
 const WARMUP_FRAMES: u32 = 30;
 const EDITS: u32 = 200;
 /// Bytes per face in the Phase 1 format: 4 × 28-byte vertices + 6 u32 indices.
@@ -248,13 +253,11 @@ pub fn run(
     r.text(
         "features",
         &format!(
-            "indirect_first_instance={} multi_draw_indirect_count={} gpu_path={} rg11b10_renderable={} shadow_format={:?} hdr={:?}",
+            "indirect_first_instance={} multi_draw_indirect_count={} gpu_path={} bloom_chain={} shadow_format={:?} hdr={:?}",
             feats.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
             feats.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
             gpu_ok,
-            gpu.device
-                .features()
-                .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE),
+            crate::post::BloomChain::for_device(&gpu.device).name(),
             crate::shadow_pass::SHADOW_FORMAT,
             crate::post::HDR_FORMAT,
         ),
@@ -470,6 +473,51 @@ pub fn run(
                 &mut r,
             )?;
         }
+        // Phase 6b: the sun low in the west (17:40), where the light mask
+        // picks side faces and shadows stretch (cascade 3's casters about
+        // double), on both paths.
+        renderer.set_environment(&Environment {
+            time: SUNSET_TIME,
+            ..day
+        });
+        for gpu_side in [false, true].into_iter().filter(|&g| !g || gpu_ok) {
+            renderer.set_draw_path(if gpu_side {
+                DrawPath::Gpu
+            } else {
+                DrawPath::Direct
+            });
+            bench_camera(
+                &gpu,
+                &mut renderer,
+                &target,
+                "sunset_spawn",
+                spawn,
+                frames,
+                timestamps,
+                false,
+                &mut r,
+            )?;
+        }
+        renderer.set_draw_path(DrawPath::Direct);
+        renderer.set_environment(&day);
+        // And at the game window's physical size on a Retina display
+        // (1280×720 logical): receivers and post passes scale with pixels.
+        let (nw, nh) = NATIVE_SIZE;
+        renderer.resize(&gpu.device, nw, nh);
+        let native = OffscreenTarget::new(&gpu.device, nw, nh);
+        bench_camera(
+            &gpu,
+            &mut renderer,
+            &native,
+            "spawn_native",
+            spawn,
+            frames,
+            timestamps,
+            false,
+            &mut r,
+        )?;
+        r.text("cam.spawn_native.resolution", &format!("{nw}x{nh}"));
+        renderer.resize(&gpu.device, WIDTH, HEIGHT);
     }
     if section("static") {
         bench_edits(&gpu, &mut renderer, &mut world, &mut r);
@@ -875,15 +923,40 @@ fn quality_sweep(
 /// Queries per frame of a `PassTimers` block.
 const PASS_QUERIES: u32 = 2 * crate::renderer::PASS_GROUPS;
 
-/// Per pass group (shadow, world, bloom, tonemap), the durations of
-/// `frames` frames' `PassTimers` blocks. Unwritten or non-monotonic pairs
-/// are dropped (empty passes give 0).
+/// GPU timings of a run's frames, from their `PassTimers` blocks.
+#[derive(Default)]
+struct PassTimes {
+    /// Per pass group (shadow, world, bloom, tonemap), each pass's
+    /// begin-to-end interval. On tile-based GPUs (Apple) these overlap: a
+    /// pass's begin is stamped before its dependency on the previous pass's
+    /// fragment work resolves, so an empty pass can read 0.2 ms when frames
+    /// are pipelined, and their sum overcounts (it exceeded the frame's wall
+    /// time). Compare passes by throughput deltas instead.
+    groups: [Vec<Duration>; 4],
+    /// Per frame, the first begin to the last end: the frame's GPU span,
+    /// which can't double count (`total_gpu`).
+    span: Vec<Duration>,
+}
+
+/// The GPU span of one frame's timestamp pairs (`[begin, end]` per pass
+/// group, in ticks): the earliest written begin to the latest end; `None`
+/// when no pair was written. Unwritten (0) or non-monotonic pairs are
+/// skipped.
+fn frame_span(pairs: &[[u64; 2]]) -> Option<u64> {
+    let valid = pairs.iter().filter(|[a, b]| *a != 0 && b >= a);
+    let start = valid.clone().map(|p| p[0]).min()?;
+    let end = valid.map(|p| p[1]).max()?;
+    Some(end - start)
+}
+
+/// Resolves `frames` frames' `PassTimers` blocks (see [`PassTimes`]).
+/// Unwritten or non-monotonic pairs are dropped (empty passes give 0).
 fn read_pass_timestamps(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     qs: &wgpu::QuerySet,
     frames: u32,
-) -> anyhow::Result<[Vec<Duration>; 4]> {
+) -> anyhow::Result<PassTimes> {
     let n = frames * PASS_QUERIES;
     let bytes =
         (n as u64 * wgpu::QUERY_SIZE as u64).next_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT);
@@ -908,14 +981,19 @@ fn read_pass_timestamps(
         .map_async(wgpu::MapMode::Read, |r| r.expect("map timestamps"));
     device.poll(wgpu::PollType::wait_indefinitely())?;
     let period = queue.get_timestamp_period() as f64;
-    let mut out: [Vec<Duration>; 4] = Default::default();
+    let dur = |t: u64| Duration::from_nanos((t as f64 * period) as u64);
+    let mut out = PassTimes::default();
     {
         let data = readback.slice(..).get_mapped_range()?;
         let ticks: &[u64] = bytemuck::cast_slice(&data);
-        for (i, [start, end]) in ticks[..n as usize].as_chunks::<2>().0.iter().enumerate() {
+        let pairs = ticks[..n as usize].as_chunks::<2>().0;
+        for (i, [start, end]) in pairs.iter().enumerate() {
             if *start != 0 && end >= start {
-                out[i % 4].push(Duration::from_nanos(((end - start) as f64 * period) as u64));
+                out.groups[i % 4].push(dur(end - start));
             }
+        }
+        for frame in pairs.chunks(4) {
+            out.span.extend(frame_span(frame).map(dur));
         }
     }
     readback.unmap();
@@ -923,17 +1001,16 @@ fn read_pass_timestamps(
 }
 
 /// Reports pass-group GPU times under `prefix`: `gpu` (the world pass, the
-/// Phase 6a key), `shadow_gpu`, `bloom_gpu`, `tonemap_gpu` and `total_gpu`
-/// (their per-frame sum).
-fn report_pass_groups(prefix: &str, g: &mut [Vec<Duration>; 4], r: &mut Report) {
-    let n = g.iter().map(Vec::len).min().unwrap_or(0);
-    let mut total: Vec<Duration> = (0..n).map(|i| g.iter().map(|v| v[i]).sum()).collect();
-    let [shadow, world, bloom, tone] = g;
+/// Phase 6a key), `shadow_gpu`, `bloom_gpu`, `tonemap_gpu` (intervals that
+/// overlap on tile-based GPUs, see [`PassTimes`]) and `total_gpu` (the
+/// frame's GPU span, not their sum).
+fn report_pass_groups(prefix: &str, t: &mut PassTimes, r: &mut Report) {
+    let [shadow, world, bloom, tone] = &mut t.groups;
     r.stats(&format!("{prefix}gpu"), world);
     r.stats(&format!("{prefix}shadow_gpu"), shadow);
     r.stats(&format!("{prefix}bloom_gpu"), bloom);
     r.stats(&format!("{prefix}tonemap_gpu"), tone);
-    r.stats(&format!("{prefix}total_gpu"), &mut total);
+    r.stats(&format!("{prefix}total_gpu"), &mut t.span);
 }
 
 /// Resolves `count` begin/end timestamp pairs into pass durations. Samples
@@ -1549,9 +1626,16 @@ fn report_memory(s: &StreamSession, prefix: &str, r: &mut Report) {
         &format!("{prefix}mem.quads_per_disc_column"),
         store.quad_count() as f64 / disc as f64,
     );
+    // Blocks, light and every GPU allocation the renderer holds: the quad
+    // pool and slots, the shadow maps and the HDR target with its bloom
+    // chain.
     r.int(
         &format!("{prefix}mem.total_bytes"),
-        st.block_bytes + light_bytes + store.gpu_bytes(),
+        st.block_bytes
+            + light_bytes
+            + store.gpu_bytes()
+            + s.renderer.shadow_bytes()
+            + s.renderer.post_bytes(),
     );
 }
 
@@ -1612,8 +1696,10 @@ fn fly(
         crate::gpu_cull::resolve(opts.gfx.draw_path, gpu_path_supported(&gpu.adapter), true)
     });
     session.renderer.set_draw_path(path);
-    // Like play: cascades re-render only when they change.
+    // Like play: cascades re-render only when they change, the far ones
+    // staggered.
     session.renderer.set_shadow_cache(true);
+    session.renderer.set_shadow_stagger(true);
     let mut start_pose = fly_start(&Generator::new(opts.seed));
     let mut dir = if run.diagonal {
         start_pose.yaw_deg = 45.0;
@@ -1682,6 +1768,7 @@ fn fly(
     });
     let mut save_times = Vec::new();
     let (mut cascades_rendered, mut shadow_prep) = (0u64, Vec::with_capacity(frames));
+    let mut cascades_staggered = 0u64;
     for i in 0..frames as u32 {
         let start = Instant::now();
         camera.pos += dir * (speed / FLY_HZ);
@@ -1736,6 +1823,7 @@ fn fly(
         dark.0 += info.view.dark_quads;
         dark.1 += info.view.opaque_quads;
         cascades_rendered += info.shadow.rendered as u64;
+        cascades_staggered += info.shadow.staggered as u64;
         shadow_prep.push(info.shadow.cull_time);
         fade_draws += info.fade_draws as u64;
         fades_max = fades_max.max(session.streamer.lod_stats().fades_active);
@@ -1802,9 +1890,14 @@ fn fly(
         None => Default::default(),
     };
     {
-        let n = groups.iter().map(Vec::len).min().unwrap_or(0);
-        let mut total: Vec<Duration> = (0..n).map(|i| groups.iter().map(|v| v[i]).sum()).collect();
-        let mut post: Vec<Duration> = (0..n).map(|i| groups[2][i] + groups[3][i]).collect();
+        let n = groups.groups.iter().map(Vec::len).min().unwrap_or(0);
+        // Bloom + tonemap intervals (they can overlap the world pass's
+        // tail; `total_gpu` is the frame's span, never a sum).
+        let mut post: Vec<Duration> = (0..n)
+            .map(|i| groups.groups[2][i] + groups.groups[3][i])
+            .collect();
+        let mut total = std::mem::take(&mut groups.span);
+        let groups = &mut groups.groups;
         let gpu_pass = &mut groups[1];
         r.int(
             &k("gpu_pass_over_16_6"),
@@ -1819,6 +1912,10 @@ fn fly(
     r.float(
         &k("shadow.cascades_per_frame"),
         cascades_rendered as f64 / frames.max(1) as f64,
+    );
+    r.float(
+        &k("shadow.staggered_per_frame"),
+        cascades_staggered as f64 / frames.max(1) as f64,
     );
     r.stats_max(&k("shadow.prepare_ms"), &mut shadow_prep);
     let per_s = |a: u64, b: u64| (a - b) as f64 / wall;
@@ -2030,6 +2127,37 @@ fn bench_lod(
                     false,
                     r,
                 )?;
+            }
+            if name.ends_with("_horizon") {
+                // The low sun: the most casters (the shadow budget's
+                // worst case, design §20.3).
+                let day = session.renderer.environment();
+                session.renderer.set_environment(&Environment {
+                    time: SUNSET_TIME,
+                    ..day
+                });
+                for g in [false, true] {
+                    if g && !gpu_path_supported(&gpu.adapter) {
+                        continue;
+                    }
+                    session.renderer.set_draw_path(if g {
+                        DrawPath::Gpu
+                    } else {
+                        DrawPath::Direct
+                    });
+                    bench_camera(
+                        gpu,
+                        &mut session.renderer,
+                        target,
+                        &format!("{name}_sunset"),
+                        pose,
+                        frames,
+                        timestamps,
+                        false,
+                        r,
+                    )?;
+                }
+                session.renderer.set_environment(&day);
             }
         }
     }
@@ -2446,4 +2574,32 @@ fn probe_radius(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `total_gpu` is the frame's span: overlapping pass intervals (tile-
+    /// based GPUs) are not double counted, unwritten pairs are skipped.
+    #[test]
+    fn frame_span_never_sums_overlaps() {
+        // Shadow 100..400, world 300..900 (overlapping), bloom unwritten,
+        // tonemap 850..1000.
+        let f = [[100, 400], [300, 900], [0, 0], [850, 1000]];
+        assert_eq!(frame_span(&f), Some(900));
+        let sum: u64 = f.iter().filter(|p| p[0] != 0).map(|p| p[1] - p[0]).sum();
+        assert!(sum > 900, "the old sum overcounted: {sum}");
+        assert_eq!(frame_span(&[[0, 0]; 4]), None);
+        assert_eq!(
+            frame_span(&[[5, 3], [10, 20]]),
+            Some(10),
+            "non-monotonic pair skipped"
+        );
+    }
+
+    #[test]
+    fn sunset_time_is_17_40() {
+        assert_eq!(SUNSET_TIME, crate::sim::time::parse_time("17:40").unwrap());
+    }
 }

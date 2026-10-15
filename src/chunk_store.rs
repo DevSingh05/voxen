@@ -29,7 +29,7 @@ use wgpu::util::{DeviceExt, StagingBelt};
 
 use crate::alloc::RangeAllocator;
 use crate::chunk::{CHUNK_SIZE, ChunkPos, ColumnPos};
-use crate::frustum::ViewCull;
+use crate::frustum::{FaceCull, ViewCull};
 use crate::lod::LodKey;
 use crate::lod::mesh::{self as lod_mesh, LodMesh};
 use crate::mesh::{CUTOUT, ChunkMesh, MAX_QUADS_PER_CHUNK, QUAD_INDEX_PATTERN, Quad, TRANSLUCENT};
@@ -953,18 +953,60 @@ impl ChunkStore {
             } else {
                 &mut lists.opaque
             };
-            let mut run: Option<Range<u32>> = None;
-            for f in 0..6 {
-                let (a, b) = (r.face_ranges[f], r.face_ranges[f + 1]);
-                if mask & (1 << f) == 0 || a == b {
+            let bridge = matches!(view.faces, FaceCull::Light(_));
+            face_runs(&r.face_ranges, mask, bridge, |q| dest.push(draw(q)));
+        }
+    }
+
+    /// The shadow casters of several cascades (`views`, light face masks)
+    /// in one walk over the residents, into `lists[i]` (opaque, fading,
+    /// cutout; unsorted: depth-only output doesn't depend on order). The
+    /// same draws as [`Self::collect_draws`] with `cpu_lists` per view; one
+    /// walk instead of one per cascade, since the walk (thousands of
+    /// residents, most outside every cascade) dominated the direct path's
+    /// shadow preparation.
+    pub fn collect_casters(&self, views: &[ViewCull], lists: &mut [DrawLists]) {
+        debug_assert_eq!(views.len(), lists.len());
+        let size = Vec3::splat(CHUNK_SIZE as f32);
+        let mut stats = ViewStats::default();
+        for r in &self.resident {
+            if let Some(l) = &r.lod {
+                for (view, out) in views.iter().zip(lists.iter_mut()) {
+                    Self::collect_lod(r, l, view, true, out, &mut stats);
+                }
+                continue;
+            }
+            let [owner, fade] = self.slot_info[r.slot as usize];
+            if owner == 0 {
+                continue;
+            }
+            let (ca, cb) = (r.face_ranges[CUTOUT], r.face_ranges[CUTOUT + 1]);
+            let draw = |q: Range<u32>| SortedDraw {
+                key: 0.0,
+                pos: r.pos,
+                draw: Draw {
+                    indices: q.start * 6..q.end * 6,
+                    slot: r.slot,
+                },
+            };
+            for (view, out) in views.iter().zip(lists.iter_mut()) {
+                let min = (r.pos.origin() - view.cam_block).as_vec3();
+                let max = min + size;
+                if !view.frustum.intersects_aabb(min, max) {
                     continue;
                 }
-                match &mut run {
-                    Some(c) if c.end == a => c.end = b,
-                    _ => dest.extend(run.replace(a..b).map(draw)),
+                if ca < cb {
+                    out.cutout.push(draw(ca..cb));
                 }
+                let dest = if fade != 0 {
+                    &mut out.fading
+                } else {
+                    &mut out.opaque
+                };
+                face_runs(&r.face_ranges, view.face_mask(min, max), true, |q| {
+                    dest.push(draw(q))
+                });
             }
-            dest.extend(run.map(draw));
         }
     }
 
@@ -1202,6 +1244,35 @@ fn make_bind_group(
     })
 }
 
+/// The opaque draws of a chunk with `face_ranges` for face `mask`: each
+/// run of adjacent wanted, non-empty face ranges is one draw. With
+/// `bridge` (shadow casters, a light mask) it is one draw from the first
+/// wanted range to the last: the faces in between face the sun, and the
+/// caster pipeline's front-face culling drops them in the rasteriser. Up to
+/// 2× the vertices of a depth-only pass for a third of the draw calls,
+/// which bound the direct path's CPU time (≈ 3 draws per chunk per cascade,
+/// 4 cascades).
+fn face_runs(face_ranges: &[u32], mask: u8, bridge: bool, mut emit: impl FnMut(Range<u32>)) {
+    let mut run: Option<Range<u32>> = None;
+    for f in 0..6 {
+        let (a, b) = (face_ranges[f], face_ranges[f + 1]);
+        if mask & (1 << f) == 0 || a == b {
+            continue;
+        }
+        match &mut run {
+            Some(c) if c.end == a || bridge => c.end = b,
+            _ => {
+                if let Some(c) = run.replace(a..b) {
+                    emit(c);
+                }
+            }
+        }
+    }
+    if let Some(c) = run {
+        emit(c);
+    }
+}
+
 /// Records a copy of `bytes` (non-empty, 4-byte aligned) into `target` at
 /// `offset` through the belt.
 fn stage(
@@ -1344,6 +1415,32 @@ mod tests {
             got.windows(2).all(|w| w[0].end < w[1].start),
             "sorted, disjoint"
         );
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init, reason = "lists of draw ranges")]
+    fn face_runs_merge_adjacent_and_bridge_for_casters() {
+        // Faces 0..6 hold 10 quads each; the cutout range follows.
+        let ranges = [0, 10, 20, 30, 40, 50, 60, 60];
+        let runs = |mask: u8, bridge: bool| {
+            let mut v = Vec::new();
+            face_runs(&ranges, mask, bridge, |r| v.push(r));
+            v
+        };
+        // -X, -Y, -Z (a sun up in +X/+Y/+Z): three separate ranges.
+        assert_eq!(runs(0b10_1010, false), [10..20, 30..40, 50..60]);
+        // Casters: one draw spanning them (front faces culled on the GPU).
+        assert_eq!(runs(0b10_1010, true), [10..60]);
+        assert_eq!(runs(0b00_0011, false), [0..20], "adjacent ranges merge");
+        assert_eq!(runs(0, true), Vec::<Range<u32>>::new());
+        // Empty ranges never start or end a draw.
+        let sparse = [0, 0, 5, 5, 5, 9, 9, 9];
+        let mut v = Vec::new();
+        face_runs(&sparse, 0b11_1111, true, |r| v.push(r));
+        assert_eq!(v, [0..9]);
+        v.clear();
+        face_runs(&sparse, 0b10_0001, true, |r| v.push(r));
+        assert!(v.is_empty(), "wanted faces all empty");
     }
 
     #[test]
