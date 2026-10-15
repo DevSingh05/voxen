@@ -1,0 +1,12 @@
+# Second run against save_reload.vxs's --world: the world (and player)
+# come back from disk in a new process.
+expect mode fly
+expect source 2 0 disk
+expect block 2 67 0 Log
+expect block 33 66 33 Sand
+expect block -4 58 -4 Glowstone
+expect block 5 67 5 Water
+expect light -4 59 -4 0 14
+expect light 2 68 0 15 0
+ui off
+shot shots/save_reload_check.png

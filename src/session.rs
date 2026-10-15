@@ -3,21 +3,28 @@
 //! scripts (`headless::run_script`). GPU-free: it reaches the GPU only
 //! through a [`MeshSink`]. See `docs/design/phase4-player.md` §3.4.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::{DVec3, IVec2, IVec3};
+use anyhow::{Context, bail};
+use glam::{DVec3, IVec2, IVec3, Vec2};
 
 use crate::autopilot::{AutoEdit, autopilot_edit, autopilot_pose, yaw_at};
 use crate::block::Block;
 use crate::camera::Camera;
+use crate::cli::{SaveOpts, WorldOpts};
 use crate::input::Input;
 use crate::light::edit::EditRecord;
 use crate::renderer::Environment;
+use crate::save::WorldDir;
+use crate::save::meta::{PlayerMeta, WorldMeta, format_meta, unix_now};
+use crate::save::store::ColumnStore;
 use crate::settings::GraphicsSettings;
-use crate::sim::clock::{FixedClock, TICK};
+use crate::sim::clock::{FixedClock, TICK, TICK_HZ};
 use crate::sim::physics::eye_in_water;
 use crate::sim::raycast::{Hit, raycast};
+use crate::sim::time::{DAY_TICKS, DayClock, rate_for};
 use crate::sim::{AppliedEdit, Command, REACH, ScriptedPose, Sim, TickInput};
 use crate::stream::{MeshSink, StreamView, Streamer};
 use crate::ui::hud::{DebugInfo, held_name_alpha};
@@ -45,8 +52,70 @@ pub struct FrameReport {
     /// Synchronous edit remeshes.
     pub edit: Duration,
     pub stream: Duration,
+    /// Autosave's main-thread part (snapshotting dirty columns).
+    pub save: Duration,
     pub remeshed: u32,
     pub frozen: bool,
+}
+
+/// How long exit and script saves wait for the I/O thread.
+pub const SAVE_FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A world directory behind the session (`--world`).
+pub struct SaveState {
+    pub dir: PathBuf,
+    /// The world's metadata as opened: seed, generator, creation time and
+    /// unknown keys are written back as they are.
+    pub meta: WorldMeta,
+    /// The directory had no world yet.
+    pub created: bool,
+    /// Sim ticks between autosaves; 0 = off.
+    pub autosave_ticks: u64,
+    /// Written as the world's `day.paused` instead of the sim's: scripts
+    /// pause the clock for stable output, which mustn't freeze the world's
+    /// day in later play. `None` (play, or a script's `time run|pause`):
+    /// the sim's.
+    pub day_paused_kept: Option<bool>,
+    next_autosave: u64,
+}
+
+impl SaveState {
+    /// Opens (or creates) the world of `save.world`, if any: the column
+    /// store to stream with and the save state. A conflicting `--seed`, a
+    /// different generator version, a newer format or a world in use are
+    /// errors with their message.
+    pub fn open(
+        save: &SaveOpts,
+        opts: &WorldOpts,
+    ) -> anyhow::Result<Option<(ColumnStore, SaveState)>> {
+        let Some(dir) = &save.world else {
+            return Ok(None);
+        };
+        let (wd, meta) = WorldDir::open(dir, opts.seed, opts.seed_given)?;
+        let (created, index_time) = (wd.created, wd.index_time);
+        let store = wd
+            .into_store()
+            .with_context(|| format!("starting the I/O thread for {}", dir.display()))?;
+        log::info!(
+            "world {}: {} (seed {:#x}), {} stored columns indexed in {:.1} ms",
+            dir.display(),
+            if created { "created" } else { "opened" },
+            meta.seed,
+            store.stored_on_disk(),
+            index_time.as_secs_f64() * 1e3
+        );
+        Ok(Some((
+            store,
+            SaveState {
+                dir: dir.clone(),
+                meta,
+                created,
+                autosave_ticks: (save.autosave_s * TICK_HZ as f64).round() as u64,
+                next_autosave: 0,
+                day_paused_kept: None,
+            },
+        )))
+    }
 }
 
 struct Autopilot {
@@ -82,6 +151,13 @@ pub struct Session {
     /// when the player's block column changes).
     generator: Option<Arc<Generator>>,
     biome: Option<(IVec2, &'static str)>,
+    /// The world directory, if any (`--world`).
+    pub save: Option<SaveState>,
+    /// Effective (sky, block) light at the eye, eased per tick: the
+    /// underwater fog's colour.
+    eye_light: Vec2,
+    /// Tick and eye position of the last easing step (a jump snaps).
+    eye_light_at: Option<(u64, DVec3)>,
 }
 
 impl Session {
@@ -102,7 +178,114 @@ impl Session {
             autopilot: None,
             generator: None,
             biome: None,
+            save: None,
+            eye_light: Vec2::new(15.0, 0.0),
+            eye_light_at: None,
         }
+    }
+
+    /// Attaches a world directory and restores what it saved: the player
+    /// (a new world spawns as usual), the sim tick and the day clock.
+    pub fn with_save(mut self, mut save: SaveState) -> Self {
+        let m = &save.meta;
+        if let Some(p) = &m.player {
+            self.sim.restore(p);
+            self.camera.yaw = p.yaw;
+            self.camera.pitch = p.pitch;
+            self.camera.pos = self.sim.render_eye(1.0);
+        }
+        self.sim.tick = m.tick;
+        self.sim.day = DayClock {
+            ticks: m.day_ticks,
+            rate: rate_for(m.day_minutes),
+            paused: m.day_paused,
+        };
+        save.next_autosave = m.tick + save.autosave_ticks;
+        self.streamer.set_sim_tick(m.tick);
+        self.save = Some(save);
+        self
+    }
+
+    /// The metadata to write now: the opened world's, with the current
+    /// clock and player.
+    pub fn meta_now(&self) -> Option<WorldMeta> {
+        let st = self.save.as_ref()?;
+        let mut m = st.meta.clone();
+        m.saved = unix_now();
+        m.tick = self.sim.tick;
+        m.day_ticks = self.sim.day.ticks;
+        m.day_minutes = DAY_TICKS / (self.sim.day.rate * 60.0 * TICK_HZ as f64);
+        m.day_paused = st.day_paused_kept.unwrap_or(self.sim.day.paused);
+        m.player = Some(PlayerMeta {
+            // Mouse look is per frame: the camera's angles are the latest.
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            ..self.sim.player_state()
+        });
+        Some(m)
+    }
+
+    /// Saves: snapshots every dirty column (written on the I/O thread) and
+    /// the metadata. `flush` waits for the writes (exit, scripts); `None`
+    /// returns at once (autosave: the main thread only clones `Arc`s).
+    /// Returns the columns sent. An error without a world directory.
+    pub fn save(&mut self, flush: Option<Duration>) -> anyhow::Result<usize> {
+        let Some(meta) = self.meta_now() else {
+            bail!("no world to save (run with --world <dir>)");
+        };
+        let n = self.streamer.snapshot_dirty(&self.world);
+        let store = self.streamer.store_mut();
+        store.write_meta(format_meta(&meta));
+        if let Some(t) = flush {
+            store
+                .flush_blocking(t)
+                .map_err(|_| anyhow::anyhow!("saving timed out after {t:?}"))?;
+            self.streamer.poll_io();
+            let failed = self.streamer.unsaved_count();
+            if failed > 0 {
+                bail!(
+                    "{failed} edited columns couldn't be written (see the errors above); they stay in memory and are retried by the next save"
+                );
+            }
+        }
+        Ok(n)
+    }
+
+    /// Ends the session: every column unloads (dirty ones are stored, like
+    /// any unload), the metadata is written and the writes are waited for.
+    /// Every chunk leaves `sink`. Without a world directory only the
+    /// unload happens. An error if any edited column couldn't be written
+    /// (after one retry), so the loss reaches the exit status.
+    pub fn close(&mut self, sink: &mut impl MeshSink) -> anyhow::Result<()> {
+        let meta = self.meta_now();
+        self.streamer.unload_all(&mut self.world, sink);
+        let Some(meta) = meta else {
+            return Ok(());
+        };
+        let store = self.streamer.store_mut();
+        store.write_meta(format_meta(&meta));
+        store
+            .flush_blocking(SAVE_FLUSH_TIMEOUT)
+            .map_err(|_| anyhow::anyhow!("saving timed out after {SAVE_FLUSH_TIMEOUT:?}"))?;
+        self.streamer.poll_io();
+        // Failed writes are `Unsaved` store entries now (every column is
+        // unloaded): one retry, then the loss is an error, not a log line.
+        if self.streamer.unsaved_count() > 0 {
+            let tick = self.sim.tick;
+            let store = self.streamer.store_mut();
+            store.retry_unsaved(tick);
+            store
+                .flush_blocking(SAVE_FLUSH_TIMEOUT)
+                .map_err(|_| anyhow::anyhow!("saving timed out after {SAVE_FLUSH_TIMEOUT:?}"))?;
+            self.streamer.poll_io();
+        }
+        let failed = self.streamer.unsaved_count();
+        if failed > 0 {
+            bail!(
+                "{failed} edited columns couldn't be written (see the errors above); their edits are lost when this session ends"
+            );
+        }
+        Ok(())
     }
 
     /// Enables the F3 biome lookup.
@@ -139,6 +322,8 @@ impl Session {
         Environment {
             time: self.sim.day.at(alpha),
             settings: self.gfx,
+            water_tick: self.sim.tick as f64 + alpha,
+            eye_light: self.eye_light,
         }
     }
 
@@ -223,6 +408,18 @@ impl Session {
             self.step(&ti, sink, &mut r);
         }
         r.sim = t.elapsed().saturating_sub(r.edit);
+        if let Some(st) = &mut self.save
+            && st.autosave_ticks > 0
+            && self.sim.tick >= st.next_autosave
+        {
+            // Tick-based: deterministic, and paused with the sim.
+            st.next_autosave = self.sim.tick + st.autosave_ticks;
+            let t = Instant::now();
+            if let Err(e) = self.save(None) {
+                log::error!("autosave failed: {e:#}");
+            }
+            r.save = t.elapsed();
+        }
         self.update_view(self.clock.alpha(), aspect, sink, &mut r);
         r
     }
@@ -234,6 +431,7 @@ impl Session {
             return;
         }
         let ev = self.sim.tick(&mut self.world, ti);
+        self.streamer.set_sim_tick(self.sim.tick);
         r.frozen |= ev.frozen;
         for e in ev.edits {
             self.remesh(&e, sink, r);
@@ -270,6 +468,27 @@ impl Session {
             REACH,
         );
         self.eye_in_water = eye_in_water(&self.world, self.camera.pos);
+        self.ease_eye_light();
+    }
+
+    /// Eases the eye's light toward the light of the block it is in, 30% per
+    /// tick (tick-based, so scripts are deterministic); a jump of more than
+    /// 8 blocks (spawn, teleport, reload) snaps. Unloaded or above the
+    /// world: full sky.
+    fn ease_eye_light(&mut self) {
+        let target = self
+            .world
+            .light_at(self.camera.pos.floor().as_ivec3())
+            .map_or(Vec2::new(15.0, 0.0), |(s, b)| Vec2::new(s as f32, b as f32));
+        match self.eye_light_at {
+            Some((tick, pos)) if pos.distance(self.camera.pos) <= 8.0 => {
+                for _ in 0..self.sim.tick.saturating_sub(tick).min(40) {
+                    self.eye_light += (target - self.eye_light) * 0.3;
+                }
+            }
+            _ => self.eye_light = target,
+        }
+        self.eye_light_at = Some((self.sim.tick, self.camera.pos));
     }
 
     /// A press-edge command (click), applied and remeshed now.

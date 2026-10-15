@@ -464,6 +464,8 @@ let flip = k(0) + k(2) < k(1) + k(3);           // diagonal through the brighter
 | w1 | 17 | `FLAG_EMISSIVE` (review round 1): a face of a light-emitting block |
 | w3 | 8k .. 8k + 7 | corner k: `(sky_sum >> 2) << 4 \| (block_sum >> 2)` (unchanged meaning: integer levels) |
 
+Phase 5b adds w1 bits 18 + 3k .. 20 + 3k (corner k's water depth, water quads only); see `docs/design/phase5b-persistence-water.md` §11.3. W1 bits 30-31 stay reserved.
+
 `QuadDesc` replaces `light: [u8; 4]` with `sky: [u8; 4]` and `block: [u8; 4]`, both in quarter levels 0..=60. `LIGHT_FULL_SKY` becomes `SKY_FULL = 60`. The shader reconstructs `level = f32(hi * 4 + frac) / 4.0`.
 
 **Phase 6 hook:** `pub fn merge_key(d: &QuadDesc) -> u64` packs layer, ao[4], sky[4], block[4] and lowered. Greedy merging must compare it (flip follows from it). It goes in now, with a test.

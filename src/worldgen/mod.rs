@@ -29,6 +29,14 @@ use trees::place_trees;
 
 pub const DEFAULT_SEED: u64 = 0x5EED_0003;
 
+/// Version of the terrain this generator produces from a seed. Saved worlds
+/// store only edited columns and regenerate the rest, so a world saved by
+/// one version is refused by another: its unmodified columns would come
+/// out different and leave seams against the stored ones. **Bump it with
+/// every change to generated blocks**; `generator_version_is_pinned`
+/// fails until you do (and records the new hash).
+pub const GENERATOR_VERSION: u32 = 1;
+
 /// A world generator: the world seed and the per-layer seeds derived from it.
 /// Cheap to share (`Arc`) across workers.
 pub struct Generator {
@@ -376,6 +384,22 @@ pub fn bench_cameras(g: &Generator) -> Vec<(&'static str, CamPose)> {
     } else {
         log::warn!("no forest found near spawn for the bench camera");
     }
+    // Open water filling the view: the water fragment path (shore alpha,
+    // sky reflection, glow) the other cameras barely show.
+    if let Some(w) = find_column_step(g, p, 8, |c, _, _| c.h < SEA_LEVEL - 6, 200) {
+        v.push((
+            "ocean_down",
+            pose(
+                w.x as f64 + 0.5,
+                SEA_LEVEL as f64 + 14.0,
+                w.y as f64 + 0.5,
+                0.0,
+                -60.0,
+            ),
+        ));
+    } else {
+        log::warn!("no open water found near spawn for the bench camera");
+    }
     v
 }
 
@@ -496,6 +520,57 @@ mod tests {
     fn chunk_eq(a: &Chunk, b: &Chunk) -> bool {
         a.uniform_block() == b.uniform_block()
             && a.as_dense().map(|d| &d[..]) == b.as_dense().map(|d| &d[..])
+    }
+
+    /// FNV-1a over every block of 6 fixed columns (spawn, sea, mountain
+    /// side, negative and far coordinates) plus, per seed, the column of
+    /// every named pose and its diagonal neighbour (coast, mountain ridge,
+    /// snowy, desert, forest trees, caves, underwater, ±1,000,000), for
+    /// three seeds: a change confined to one biome or feature still shows.
+    fn terrain_hash() -> u64 {
+        let mut s = GenScratch::default();
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for seed in [DEFAULT_SEED, 1, 0xDEAD_BEEF_CAFE] {
+            let g = Generator::new(seed);
+            let mut cols: Vec<ColumnPos> = [
+                (0, 0),
+                (-5, 5),
+                (7, -3),
+                (-40, -40),
+                (31, 64),
+                (30_000, -30_000),
+            ]
+            .into_iter()
+            .map(|(x, z)| ColumnPos::new(x, z))
+            .collect();
+            for (_, pose) in named_poses(&g) {
+                let p = pose.pos.floor().as_ivec3();
+                let c = ColumnPos::of_block(p.x, p.z);
+                cols.extend([c, ColumnPos(c.0 + IVec2::ONE)]);
+            }
+            for col in cols {
+                for c in generate_column_with(&g, col, &mut s).chunks {
+                    for i in 0..CHUNK_VOLUME {
+                        h = (h ^ c.get_index(i) as u64).wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+            }
+        }
+        h
+    }
+
+    /// Saved worlds depend on unmodified columns regenerating exactly:
+    /// any change to generated terrain must bump [`GENERATOR_VERSION`].
+    #[test]
+    fn generator_version_is_pinned() {
+        let h = terrain_hash();
+        assert_eq!(
+            (GENERATOR_VERSION, h),
+            // Version 1's terrain over the wider sample set (the generator
+            // itself is unchanged since the 6-column hash 0x4f77_3339_4247_f38a).
+            (1, 0x0a8a_6f23_0841_9937),
+            "generated terrain changed: bump GENERATOR_VERSION and record the new hash ({h:#x})"
+        );
     }
 
     #[test]

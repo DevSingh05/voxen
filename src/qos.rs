@@ -28,6 +28,23 @@ pub fn set_frame_thread_qos() {
     }
 }
 
+/// Marks the calling thread as background disk work (macOS
+/// `QOS_CLASS_UTILITY`): the `voxen-io` thread. A no-op elsewhere.
+pub fn set_io_thread_qos() {
+    #[cfg(target_os = "macos")]
+    {
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: plain FFI call on the current thread with valid constants.
+        let rc = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+        if rc != 0 {
+            log::warn!("could not set the I/O thread's QoS (error {rc})");
+        }
+    }
+}
+
 /// Which classes worker lanes run at (`VOXEN_WORKER_QOS`, read once).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkerQosPolicy {

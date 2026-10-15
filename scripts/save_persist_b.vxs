@@ -1,0 +1,10 @@
+# Part B: the same --world after save_persist_a.vxs exited. Blocks, the
+# player (feet, look, flight, hotbar) and the time come back.
+expect block 1 67 1 Glowstone
+expect block -3 70 -3 Log
+expect source 1 1 disk
+expect feet 0.5 72 6.5 0.001
+expect mode fly
+expect time 18:30
+ui off
+shot shots/save_persist_b.png

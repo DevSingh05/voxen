@@ -30,10 +30,13 @@ struct Camera {
     block_light: vec4<f32>,
     // rgb = sunset glow colour × strength (linear), w = its HG anisotropy.
     glow: vec4<f32>,
-    // x = reserved (AO is baked into meshes: off = every corner 3),
-    // y = pixel angle (2·tan(fov/2)/height),
+    // x = night factor (0 while the sun is up, 1 below elevation -0.10:
+    // the moonlight grade), y = pixel angle (2·tan(fov/2)/height),
     // z = sky rotation (radians), w = 1 if sky bodies are drawn (0 underwater).
     misc: vec4<f32>,
+    // rgb = the sky seen through the water surface from below (Snell's
+    // window, linear), w = the texture layer of this frame's water.
+    water: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -60,6 +63,8 @@ const SHADE = array<f32, 6>(0.6, 0.6, 1.0, 0.5, 0.8, 0.8);
 // Texture layers of the sky bodies (`Tex::Sun`, `Tex::Moon`; a test checks).
 const SUN_LAYER: i32 = 16;
 const MOON_LAYER: i32 = 17;
+// `Tex::Water`: water quads take this frame's layer instead (`water.w`).
+const WATER_TEX: u32 = 5;
 // The sun path's tilt toward +Z (`atmosphere::SUN_TILT_DEG`), as sin/cos.
 const TILT_SIN: f32 = 0.34202014;
 const TILT_COS: f32 = 0.93969262;
@@ -75,8 +80,82 @@ struct VertexOut {
     @location(3) light: vec3<f32>,
 };
 
+// The water pass's vertex output: the shared one plus the corner's water
+// depth (interpolated: the shore gradient) and whether it is a top face.
+struct WaterOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) layer: u32,
+    @location(2) view: vec3<f32>,
+    @location(3) light: vec3<f32>,
+    @location(4) depth: f32,
+    @location(5) @interpolate(flat) top: u32,
+};
+
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> VertexOut {
+    let c = chunks[slot];
+    let q = quads[u32(c.w) + (vi >> 2u)];
+
+    let p = vec3<u32>(extractBits(q.x, 0u, 5u), extractBits(q.x, 5u, 5u), extractBits(q.x, 10u, 5u));
+    let w = f32(extractBits(q.x, 15u, 5u) + 1u);
+    let h = f32(extractBits(q.x, 20u, 5u) + 1u);
+    let face = extractBits(q.x, 25u, 3u);
+    let flip = extractBits(q.x, 28u, 1u);
+    // Rotating the corner order keeps CCW winding but moves the diagonal.
+    let corner = ((vi & 3u) + flip) & 3u;
+
+    // Extent of the (possibly merged) quad's box: u axis gets w, v axis gets h.
+    let size = select(select(vec3(w, h, 1.), vec3(w, 1., h), face < 4u), vec3(1., h, w), face < 2u);
+    let unit = CORNERS[face * 4u + corner];
+    var local = vec3<f32>(p) + unit * size;
+    // Water surface (flag bit 16): drop the quad's top corners by 2/16.
+    // Mirrored by `decode_corner_f` in mesh.rs.
+    let lowered = extractBits(q.y, 16u, 1u);
+    local.y -= f32(lowered) * (2.0 / 16.0) * unit.y;
+    let rel = vec3<f32>(c.xyz - camera.cam_block.xyz) + local;
+
+    var out: VertexOut;
+    out.clip = camera.view_proj * vec4<f32>(rel, 1.0);
+    out.view = rel - camera.eye_frac.xyz;
+    out.uv = UVS[corner] * vec2(w, h); // the sampler repeats
+    out.layer = extractBits(q.y, 0u, 16u);
+    // Per corner: 2-bit AO, and light as integer level (word 3) plus two
+    // fraction bits (word 2), i.e. the 4-sample smooth-light sum / 4.
+    let ao = extractBits(q.z, corner * 2u, 2u);
+    let sky = extractBits(q.w, corner * 8u + 4u, 4u) * 4u + extractBits(q.z, 8u + corner * 4u, 2u);
+    let blk = extractBits(q.w, corner * 8u, 4u) * 4u + extractBits(q.z, 10u + corner * 4u, 2u);
+    // Minecraft's AO steps (1, 0.8, 0.6, 0.4) act on gamma-space colour;
+    // linearised here so they read the same on our linear albedo.
+    let ao_f = pow(0.4 + 0.2 * f32(ao), 2.2);
+    out.light = vec3(f32(sky) / 4.0, f32(blk) / 4.0, ao_f * SHADE[face]);
+    return out;
+}
+
+// Water: the shared vertex, the animated layer, and the corner's depth
+// (quad word 1 bits 18 + 3k, mirrored by `Quad::pack`; a test checks).
+@vertex
+fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> WaterOut {
+    let v = vertex(vi, slot);
+    let q = quads[u32(chunks[slot].w) + (vi >> 2u)];
+    let corner = ((vi & 3u) + extractBits(q.x, 28u, 1u)) & 3u;
+    var out: WaterOut;
+    out.clip = v.clip;
+    out.uv = v.uv;
+    out.layer = select(v.layer, u32(camera.water.w), v.layer == WATER_TEX);
+    out.view = v.view;
+    out.light = v.light;
+    out.depth = f32(extractBits(q.y, 18u + 3u * corner, 3u));
+    out.top = select(0u, 1u, extractBits(q.x, 25u, 3u) == 2u);
+    return out;
+}
+
+// Expands corner `vi & 3` of quad `vi >> 2` of chunk slot `slot`: the
+// water pass's copy of `vs_main`'s body. `vs_main` keeps its own inline
+// copy: calling this from it changed ~70 terrain pixels by 1-2 levels on
+// Metal (different instruction scheduling), and day frames must stay
+// bit-identical. A test keeps the two bodies equal.
+fn vertex(vi: u32, slot: u32) -> VertexOut {
     let c = chunks[slot];
     let q = quads[u32(c.w) + (vi >> 2u)];
 
@@ -148,9 +227,41 @@ fn light_mult(sky: f32, blk: f32) -> vec3<f32> {
     return pow(p, vec3(2.2));
 }
 
-// Albedo × light × AO × face shade.
-fn lit(albedo: vec3<f32>, in: VertexOut) -> vec3<f32> {
-    return albedo * light_mult(in.light.x, in.light.y) * in.light.z;
+// Scotopic (rod) weights of linear sRGB: rods barely see red and yellow.
+const SCOT = vec3(0.033, 0.766, 0.202);
+// Moonlight's hue, luma 1 (the blue moved out of the night sky light).
+const MOON_TINT = vec3(0.97, 0.99, 1.10);
+// How far moonlit surfaces move toward the graded colour at full night.
+const NIGHT_K: f32 = 0.6;
+// Bright yellows lose against whites (sand stops reading as snow).
+const NIGHT_CONTRAST: f32 = 0.3;
+// How much of the albedo's own hue the graded colour keeps (sand stays
+// beige instead of turning into grey concrete).
+const NIGHT_HUE: f32 = 0.3;
+
+// The night grade (Purkinje shift): the sky-lit share of a surface's light
+// keeps its luminance but takes the scotopic brightness of its albedo and a
+// near-neutral moon tint. Block light stays photopic. Mirrored by
+// `atmosphere::night_grade`.
+fn night_grade(albedo: vec3<f32>, c: vec3<f32>, sky: f32, blk: f32) -> vec3<f32> {
+    let ps = dot(bright(sky) * camera.sky_light.rgb, LUMA);
+    let pb = dot(warm(bright(blk)) * camera.block_light.rgb, LUMA);
+    let s = ps / max(ps + pb, 1e-4);
+    let a = dot(albedo, SCOT);
+    let lum = dot(c, LUMA) / max(dot(albedo, LUMA), 1e-4) * a * pow(a / 0.5, NIGHT_CONTRAST);
+    let hue = albedo / max(dot(albedo, LUMA), 1e-4);
+    return mix(c, lum * mix(MOON_TINT, hue, NIGHT_HUE), camera.misc.x * s * NIGHT_K);
+}
+
+// Albedo × light × AO × face shade (`light` is the vertex light varying),
+// graded at night. The branch is uniform, and by day it skips the grade
+// entirely, so day frames are bit-identical to Phase 5a.
+fn lit(albedo: vec3<f32>, light: vec3<f32>) -> vec3<f32> {
+    var c = albedo * light_mult(light.x, light.y) * light.z;
+    if camera.misc.x > 0.0 {
+        c = night_grade(albedo, c, light.x, light.y);
+    }
+    return c;
 }
 
 // Sky gradient along `dir`: horizon to zenith; below the horizon stays at the
@@ -194,11 +305,13 @@ fn sky_base(dir: vec3<f32>) -> vec3<f32> {
 // Cylindrical distance fog toward the sky colour along the same ray, so a
 // fully fogged block is exactly the sky behind it. Horizontal distance
 // matches how chunks are loaded (columns), see `atmosphere::fog_range`.
-// Underwater (`fog.w = 1`) the fog is spherical and short, toward the water
-// colour the renderer puts in both sky colours.
+// Underwater (`fog.w = 1`) the fog is spherical, short and exponential
+// (scale fog.y / 4 = 6 blocks: 0.49 at 4 blocks, 0.98 at 24), toward the
+// water colour the renderer puts in both sky colours.
 fn apply_fog(c: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
-    let d = select(length(view.xz), length(view), camera.fog.w > 0.5);
-    let f = smoothstep(camera.fog.x, camera.fog.y, d);
+    let under = camera.fog.w > 0.5;
+    let d = select(length(view.xz), length(view), under);
+    let f = select(smoothstep(camera.fog.x, camera.fog.y, d), 1.0 - exp(-d * 4.0 / camera.fog.y), under);
     // Most fragments are nearer than the fog start: skip the sky colour (a
     // coherent branch, by distance).
     if f <= 0.0 {
@@ -212,7 +325,7 @@ fn apply_fog(c: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
-    return vec4<f32>(apply_fog(lit(color.rgb, in), in.view), 1.0);
+    return vec4<f32>(apply_fog(lit(color.rgb, in.light), in.view), 1.0);
 }
 
 // Cutout pass (fancy leaves): alpha-tested, depth-written, after the opaque
@@ -223,22 +336,68 @@ fn fs_cutout(in: VertexOut) -> @location(0) vec4<f32> {
     if color.a < 0.5 {
         discard;
     }
-    return vec4<f32>(apply_fog(lit(color.rgb, in), in.view), 1.0);
+    return vec4<f32>(apply_fog(lit(color.rgb, in.light), in.view), 1.0);
 }
 
-// Translucent pass (water): same vertex stage, texture alpha kept for
-// blending. Drawn after the sky with depth writes off.
+// Luma of the water tile's base colour (`texture::WATER_BASE`, linear;
+// a test checks): the ripple pattern's brightness in Snell's window.
+const WATER_BASE_LUMA: f32 = 0.1372;
+
+// How much block light the water scatters (linear, at level 15).
+const WATER_GLOW: f32 = 0.45;
+
+// Translucent pass (water), after the sky with depth writes off.
+//
+// Opacity and tint come from the water's depth below the surface (baked per
+// corner, `vs_water`): the shore is clear and lighter, deep water opaque.
+// Light goes through `lit()` like terrain (sky and block light, night
+// grade).
 //
 // Distant water turns opaque before the fog starts: at a grazing view the
 // seabed behind it is much farther away and already fogged toward the sky,
 // and the unfogged surface blended over it drew a flat lavender band along
 // the horizon at sunset. Not underwater (`fog.w`), where the fog is short.
+//
+// From below (eye under water, back of a top face): Snell's window. Inside
+// the critical angle (48.6° from straight up) the sky shows through, with
+// the ripples; outside it the surface mirrors the deep water (total
+// internal reflection).
 @fragment
-fn fs_water(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_water(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
-    let d = length(in.view.xz);
-    let far = smoothstep(0.5 * camera.fog.x, camera.fog.x, d) * (1.0 - camera.fog.w);
-    return vec4<f32>(apply_fog(lit(color.rgb, in), in.view), mix(color.a, 1.0, far));
+    if camera.fog.w > 0.5 && !front && in.top == 1u {
+        let c_up = normalize(in.view).y;
+        let window = smoothstep(0.64, 0.69, c_up);
+        let ripple = dot(color.rgb, LUMA) / WATER_BASE_LUMA;
+        // The mirrored water (the fog colour) keeps half the ripple
+        // pattern, so the surface still reads as a ceiling.
+        let tir = camera.sky_horizon.rgb * mix(1.0, ripple, 0.5);
+        let rgb = mix(tir, camera.water.rgb * ripple, window);
+        return vec4<f32>(apply_fog(rgb, in.view), mix(1.0, 0.6, window));
+    }
+    let k = 1.0 - exp(-in.depth / 2.5);
+    var alpha = mix(0.50, 0.88, k);
+    let tint = mix(vec3(1.02, 1.10, 1.04), vec3(1.0), k);
+    var c = lit(color.rgb * tint, in.light);
+    // Block light scattered in the water: added warm, not multiplied by
+    // the blue albedo (which turned a glowstone's pool pale blue).
+    let glow = pow(warm(bright(in.light.y)) * camera.block_light.rgb, vec3(2.2));
+    c += glow * WATER_GLOW * in.light.z;
+    if front && in.top == 1u {
+        // Sky reflection on the surface (Schlick, water's F0 = 0.02),
+        // scaled by the sky light reaching it so roofed water doesn't
+        // mirror the sky. Toward the horizon the sea takes the sky's
+        // colour (sunset included) and meets it without a seam.
+        let vn = normalize(in.view);
+        let m = 1.0 - clamp(-vn.y, 0.0, 1.0);
+        let m2 = m * m;
+        let fresnel = 0.02 + 0.98 * m2 * m2 * m;
+        let r = fresnel * smoothstep(8.0, 15.0, in.light.x);
+        c = mix(c, sky_base(vec3(vn.x, -vn.y, vn.z)), r);
+        alpha = mix(alpha, 1.0, r);
+    }
+    let far = smoothstep(0.5 * camera.fog.x, camera.fog.x, length(in.view.xz)) * (1.0 - camera.fog.w);
+    return vec4<f32>(apply_fog(c, in.view), mix(alpha, 1.0, far));
 }
 
 struct SkyOut {

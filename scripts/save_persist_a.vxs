@@ -1,0 +1,15 @@
+# Part A of the exit-save check (Phase 5b): edits, a time, flight and a
+# hotbar slot; the end of the script saves. Run save_persist_b.vxs against
+# the same --world next: its shot must equal this one's last.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+set 1 67 1 Glowstone
+fill -3 67 -3 -3 70 -3 Log
+time 18:30
+select 7
+mode fly
+tp 0.5 72 6.5 200 -60
+expect mode fly
+ui off
+shot shots/save_persist_a.png

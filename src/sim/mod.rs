@@ -152,6 +152,18 @@ pub struct ScriptedPose {
     pub pitch: f32,
 }
 
+/// The persistent player state, owned by the sim: position, look (radians),
+/// movement mode and hotbar. Saves serialize it (`save::meta`); velocity
+/// and the frozen/spawned flags are transient and not part of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerState {
+    pub feet: DVec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub mode: MoveMode,
+    pub hotbar: Hotbar,
+}
+
 pub struct Sim {
     /// Ticks run so far.
     pub tick: u64,
@@ -338,6 +350,32 @@ impl Sim {
         self.player.vel = DVec3::ZERO;
         self.player.spawned = true;
         self.player.on_ground = false;
+        self.cur = self.snapshot();
+        self.prev = self.cur;
+    }
+
+    /// The persistent part of the player: what a save (and later a server
+    /// snapshot) stores. `yaw`/`pitch` are the last tick's; a session with
+    /// per-frame mouse look passes its camera's instead.
+    pub fn player_state(&self) -> PlayerState {
+        PlayerState {
+            feet: self.player.feet,
+            yaw: self.player.yaw,
+            pitch: self.player.pitch,
+            mode: self.player.mode,
+            hotbar: self.hotbar,
+        }
+    }
+
+    /// Puts a saved player back: position, look, mode and hotbar. Marked
+    /// spawned, so the first tick doesn't stand it on the surface (it may
+    /// have saved in a cave); physics waits for its terrain as usual.
+    pub fn restore(&mut self, p: &PlayerState) {
+        self.teleport(p.feet);
+        self.player.yaw = p.yaw;
+        self.player.pitch = p.pitch;
+        self.player.set_mode(p.mode);
+        self.hotbar = p.hotbar;
         self.cur = self.snapshot();
         self.prev = self.cur;
     }

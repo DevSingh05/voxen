@@ -1,0 +1,20 @@
+# Edits survive their column being unloaded with a world directory: the
+# write goes to the I/O thread, and the column comes back from the store
+# (memory while the write is in flight, disk after). Fresh --world dir.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+set 2 67 0 Log
+set -3 67 5 Lamp
+expect source 2 0 generated
+tp 1000.5 150 0.5
+mode fly
+tick 5
+expect source 1000 0 generated
+tp 0.5 67 0.5 0 -45
+tick 2
+expect source 2 0 stored
+expect source -3 5 stored
+expect block 2 67 0 Log
+expect block -3 67 5 Lamp
+expect block 2 68 0 Air

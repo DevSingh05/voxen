@@ -229,7 +229,8 @@ pub const fn padded_index(x: usize, y: usize, z: usize) -> usize; // x + z*34 + 
 | w1 | 0–15 | texture array layer | `Tex as u32` |
 | w1 | 16 | `FLAG_LOWERED_TOP` (Phase 3: water surface) | 0 |
 | w1 | 17 | `FLAG_EMISSIVE` (Phase 5a: face of a light-emitting block, for Phase 6 bloom) | 0 |
-| w1 | 18–31 | reserved (tint/biome, material flags, animation) | 0 |
+| w1 | 18 + 3k .. 20 + 3k | Phase 5b: corner k water depth 0-7 (water quads only; `docs/design/phase5b-persistence-water.md` §11.3) | 0 |
+| w1 | 30–31 | reserved | 0 |
 | w2 | 0–7 | AO, 2 bits × 4 corners in `Face::corners()` order (BL, BR, TR, TL); 3 = unoccluded | `0xFF` |
 | w2 | 8 + 4k .. 9 + 4k | Phase 5a: corner k sky-light fraction (`sky_sum & 3`, quarter levels) | 0 |
 | w2 | 10 + 4k .. 11 + 4k | Phase 5a: corner k block-light fraction (`block_sum & 3`) | 0 |

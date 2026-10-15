@@ -1,0 +1,45 @@
+# Persistence round trip (Phase 5b). Run with a fresh --world dir:
+#   voxen --script scripts/save_reload.vxs --world <new dir>
+# Edits of every kind, `save`, `reload` (all loaded state dropped, the world
+# reopened from disk), then the same blocks and light. A second run of
+# save_reload_check.vxs against the same --world checks them again.
+spawn
+fill -8 67 -8 8 80 8 Air
+fill -8 66 -8 8 66 8 Grass
+# A surface place through the player.
+select 6
+tp 0.5 67 0.5 0 -45
+expect target 2 66 0
+place
+expect block 2 67 0 Log
+# A fill across a chunk corner (x 32, z 32 borders: 4 columns).
+fill 30 66 30 33 66 33 Sand
+# A sealed room with glowstone, dug below the platform.
+fill -7 57 -7 -1 64 -1 Stone
+fill -6 58 -6 -2 63 -2 Air
+set -4 58 -4 Glowstone
+# Water placed on sand.
+fill 4 66 4 6 66 6 Sand
+set 5 67 5 Water
+expect light -4 59 -4 0 14
+expect light -2 63 -2 0 6
+expect light 2 68 0 15 0
+save
+expect source 2 0 generated
+reload
+expect source 2 0 disk
+expect source 32 32 disk
+expect source -4 -4 disk
+expect block 2 67 0 Log
+expect block 33 66 33 Sand
+expect block 30 66 30 Sand
+expect block -4 58 -4 Glowstone
+expect block -5 60 -5 Air
+expect block 5 67 5 Water
+expect light -4 59 -4 0 14
+expect light -2 63 -2 0 6
+expect light 2 68 0 15 0
+tp 0.5 70 10.5 180 -35
+mode fly
+ui off
+shot shots/save_reload.png

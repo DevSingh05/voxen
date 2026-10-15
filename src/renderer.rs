@@ -49,9 +49,12 @@ struct CameraUniform {
     block_light: [f32; 4],
     /// rgb = sunset glow (linear), w = its anisotropy.
     glow: [f32; 4],
-    /// x = reserved (was the AO strength: AO is baked into meshes now),
-    /// y = pixel angle, z = sky rotation, w = sky bodies on.
+    /// x = night factor (the moonlight grade), y = pixel angle, z = sky
+    /// rotation, w = sky bodies on.
     misc: [f32; 4],
+    /// rgb = the sky in Snell's window (linear), w = this frame's water
+    /// texture layer.
+    water: [f32; 4],
 }
 
 /// The time of day and graphics settings a frame is drawn with. All of it
@@ -61,14 +64,22 @@ pub struct Environment {
     /// Day ticks (fractional: the render time between sim ticks).
     pub time: f64,
     pub settings: GraphicsSettings,
+    /// Sim ticks (fractional): drives the water animation, which keeps
+    /// moving while the day clock is paused.
+    pub water_tick: f64,
+    /// Effective (sky, block) light at the eye, eased (underwater fog).
+    pub eye_light: glam::Vec2,
 }
 
 impl Default for Environment {
-    /// Noon with default settings: what headless tools draw.
+    /// Noon with default settings, water frame 0, eye in full sky light:
+    /// what headless tools draw.
     fn default() -> Self {
         Self {
             time: crate::sim::time::HEADLESS_START,
             settings: GraphicsSettings::default(),
+            water_tick: 0.0,
+            eye_light: glam::Vec2::new(15.0, 0.0),
         }
     }
 }
@@ -92,9 +103,8 @@ pub fn outline_width_px(height: u32) -> f32 {
     ((height as f32 / 540.0).round()).max(2.0)
 }
 
-/// sRGB colour of underwater fog (and the sky seen from below water).
-pub const WATER_FOG_SRGB: [f64; 3] = [0.07, 0.20, 0.42];
-/// Underwater fog ends this far away (blocks, spherical).
+/// Underwater fog scale: exponential, 0.98 at this distance (blocks,
+/// spherical).
 pub const WATER_FOG_END: f32 = 24.0;
 
 /// Per-frame additions to the world pass. The default draws nothing extra,
@@ -403,10 +413,11 @@ impl Renderer {
         );
         let sky_pipeline = make("sky", "vs_sky", "fs_sky", None, false, GreaterEqual, None);
         // ALPHA_BLENDING's alpha is One/OneMinusSrcAlpha, so the target's
-        // alpha stays 1 and screenshots read back opaque.
+        // alpha stays 1 and screenshots read back opaque. `vs_water` adds the
+        // animated layer and the shore depth.
         let water_pipeline = make(
             "water",
-            "vs_main",
+            "vs_water",
             "fs_water",
             None,
             false,
@@ -557,14 +568,15 @@ impl Renderer {
         };
         let env = self.environment;
         let sky = SkyState::at(env.time);
+        let gfx = env.settings;
         let (horizon, zenith) = if overlay.underwater {
-            // Darker at night like everything else under water.
-            let w = atmosphere::linear(WATER_FOG_SRGB) * sky.sky_light.max_element().powf(2.2);
+            // Lit by the light at the eye (eased), like a surface there:
+            // dark at night and in flooded caves, warm near glowstone.
+            let w = atmosphere::underwater_fog(env.eye_light, &sky, gfx.brightness, gfx.ambient);
             (w, w)
         } else {
             (sky.horizon, sky.zenith)
         };
-        let gfx = env.settings;
         let pixel_angle = 2.0 * (camera.fov_y * 0.5).tan() / self.size.1.max(1) as f32;
         let bodies = if overlay.underwater { 0.0 } else { 1.0 };
         let uniform = CameraUniform {
@@ -584,7 +596,10 @@ impl Renderer {
             sky_light: sky.sky_light.extend(gfx.ambient).to_array(),
             block_light: [1.0, 1.0, 1.0, gfx.brightness],
             glow: (sky.glow * bodies).extend(sky.glow_g).to_array(),
-            misc: [0.0, pixel_angle, sky.celestial, bodies],
+            misc: [sky.night, pixel_angle, sky.celestial, bodies],
+            water: atmosphere::window_sky(&sky)
+                .extend((texture::WATER_FRAME_BASE + texture::water_frame(env.water_tick)) as f32)
+                .to_array(),
         };
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
         if let Some(block) = overlay.outline {
@@ -754,7 +769,7 @@ mod tests {
 
     #[test]
     fn camera_uniform_matches_wgsl() {
-        assert_eq!(size_of::<CameraUniform>(), 288);
+        assert_eq!(size_of::<CameraUniform>(), 304);
         let src = include_str!("shader.wgsl");
         let start = src.find("struct Camera {").unwrap();
         let body = &src[start..start + src[start..].find("};").unwrap()];
@@ -778,7 +793,8 @@ mod tests {
                 "sky_light",
                 "block_light",
                 "glow",
-                "misc"
+                "misc",
+                "water"
             ]
         );
     }
@@ -791,6 +807,19 @@ mod tests {
         let moon = crate::texture::Tex::Moon as u32;
         assert!(src.contains(&format!("const SUN_LAYER: i32 = {sun};")));
         assert!(src.contains(&format!("const MOON_LAYER: i32 = {moon};")));
+        let water = crate::texture::Tex::Water as u32;
+        assert!(src.contains(&format!("const WATER_TEX: u32 = {water};")));
+        // Snell's window normalises the ripple by the tile's base luma.
+        let base = atmosphere::linear(crate::texture::WATER_BASE.map(|c| c as f64 / 255.0));
+        let luma = base.dot(atmosphere::LUMA);
+        let start = src.find("const WATER_BASE_LUMA: f32 = ").unwrap() + 29;
+        let wgsl: f32 = src[start..start + src[start..].find(';').unwrap()]
+            .parse()
+            .unwrap();
+        assert!(
+            (wgsl - luma).abs() < 1e-4,
+            "WATER_BASE_LUMA should be {luma}"
+        );
         let t = (atmosphere::SUN_TILT_DEG as f64).to_radians();
         let num = |name: &str| -> f64 {
             let start = src.find(&format!("const {name}: f32 = ")).expect(name) + name.len() + 14;

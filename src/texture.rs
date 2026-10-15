@@ -60,9 +60,29 @@ impl Tex {
     ];
 }
 
-/// Alpha of every water pixel: translucent enough to see the seabed a few
-/// blocks down, opaque enough to read as water at a distance.
+/// Alpha of every water pixel. The water shader takes its opacity from the
+/// water's depth instead (Phase 5b), so this only marks the tile.
 pub const WATER_ALPHA: u8 = 180;
+/// Water's base colour (sRGB). Phase 5b made it less saturated (was
+/// [30, 82, 200]): the blue of deep water now comes from depth, and at night
+/// from the moonlight grade, not from a saturated tile times blue light.
+pub const WATER_BASE: [u8; 3] = [56, 104, 172];
+/// Frames of the animated water surface, appended to the texture array
+/// after every [`Tex`] layer (layers `WATER_FRAME_BASE..+WATER_FRAMES`).
+/// The animation is periodic: frame 32 would be frame 0.
+pub const WATER_FRAMES: u32 = 32;
+/// The texture-array layer of water frame 0.
+pub const WATER_FRAME_BASE: u32 = Tex::ALL.len() as u32;
+/// Sim ticks per water frame (Minecraft's rate: 10 frames a second).
+pub const WATER_TICKS_PER_FRAME: u64 = 2;
+/// Layers in the block texture array.
+pub const LAYERS: u32 = WATER_FRAME_BASE + WATER_FRAMES;
+
+/// The water frame shown at sim tick `tick` (fractional ticks round down):
+/// snapped, never blended, so it stays pixel art.
+pub fn water_frame(tick: f64) -> u32 {
+    ((tick.max(0.0) as u64 / WATER_TICKS_PER_FRAME) % WATER_FRAMES as u64) as u32
+}
 
 /// Deterministic per-pixel noise in [0, 1), from the shared integer hash.
 fn noise(x: u32, y: u32, seed: u32) -> f32 {
@@ -88,17 +108,59 @@ fn snow_pixel(x: u32, y: u32) -> [u8; 4] {
     tint([240, 246, 250], 0.97 + 0.06 * noise(x, y, 20))
 }
 
-fn water_pixel(x: u32, y: u32) -> [u8; 4] {
-    // A few lighter horizontal streaks (2-3 pixels long) hint at ripples.
-    let streak = noise(x / 3, y, 11) > 0.93;
-    let f = if streak {
-        1.25
-    } else {
-        0.92 + 0.16 * noise(x, y, 10)
+/// Smooth value noise in [0, 1), periodic in x, y and time: lattice
+/// spacing `(sx, sy, st)` (pixels, pixels, frames) over the 16 × 16 × 32
+/// period, values from `hash32` of the wrapped lattice point, smoothstep
+/// interpolation. Pure integer hashing and f32 arithmetic: deterministic.
+fn periodic_noise(x: u32, y: u32, f: u32, (sx, sy, st): (u32, u32, u32), seed: u32) -> f32 {
+    let (nx, ny, nt) = (TILE / sx, TILE / sy, WATER_FRAMES / st);
+    let at = |ix: u32, iy: u32, it: u32| {
+        let (ix, iy, it) = (ix % nx, iy % ny, it % nt);
+        (hash32(ix + it * nx, iy, seed) >> 8) as f32 / (1u32 << 24) as f32
     };
-    let mut p = tint([30, 82, 200], f);
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (fx, fy, ft) = (x % TILE, y % TILE, f % WATER_FRAMES);
+    let (ix, iy, it) = (fx / sx, fy / sy, ft / st);
+    let u = smooth((fx % sx) as f32 / sx as f32);
+    let v = smooth((fy % sy) as f32 / sy as f32);
+    let w = smooth((ft % st) as f32 / st as f32);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let plane = |it: u32| {
+        lerp(
+            lerp(at(ix, iy, it), at(ix + 1, iy, it), u),
+            lerp(at(ix, iy + 1, it), at(ix + 1, iy + 1, it), u),
+            v,
+        )
+    };
+    lerp(plane(it), plane(it + 1), w)
+}
+
+/// Water pixel `(x, y)` of animation frame `f`: slow brightness swells and
+/// small ripple crests, both periodic over the 32 frames and tileable.
+/// Crests come from two square lattices (offset in space and time), so a
+/// tile holds several small, round, low-contrast ones rather than one
+/// bright elongated blob: that one highlight repeated every block read as a
+/// dotted grid at mid distance, and as rain streaks seen along its length.
+fn water_pixel(x: u32, y: u32, f: u32) -> [u8; 4] {
+    let v = periodic_noise(x, y, f, (4, 4, 8), 10);
+    let a = periodic_noise(x, y, f, (4, 4, 16), 11);
+    let c = periodic_noise(x + 2, y + 2, f + 8, (4, 4, 16), 12);
+    let crest = a.max(c) > 0.84;
+    let b = 0.92 + 0.10 * v + if crest { 0.11 } else { 0.0 };
+    let mut p = tint(WATER_BASE, b);
     p[3] = WATER_ALPHA;
     p
+}
+
+/// RGBA8 sRGB pixels of water frame `f` (0..32; 32 equals 0).
+pub fn water_frame_tile(f: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((TILE * TILE * 4) as usize);
+    for y in 0..TILE {
+        for x in 0..TILE {
+            out.extend_from_slice(&water_pixel(x, y, f));
+        }
+    }
+    out
 }
 
 fn log_side_pixel(x: u32, y: u32) -> [u8; 4] {
@@ -227,7 +289,8 @@ pub fn generate_tile(tex: Tex) -> Vec<u8> {
                     tint([128, 128, 128], 0.78 + 0.18 * blotch + 0.14 * fine)
                 }
                 Tex::Sand => tint([219, 206, 160], 0.92 + 0.12 * noise(x, y, 7)),
-                Tex::Water => water_pixel(x, y),
+                // Frame 0 of the animation (layer for non-animated use).
+                Tex::Water => water_pixel(x, y, 0),
                 Tex::LogSide => log_side_pixel(x, y),
                 Tex::LogTop => log_top_pixel(x, y),
                 // Opaque "fast leaves": ~20% darker pixels read as gaps.
@@ -382,7 +445,11 @@ pub fn downsample_cutout(src: &[u8], size: u32, target: f32) -> Vec<u8> {
 
 /// The mip chain of one layer, level 0 first.
 pub fn mip_chain(tex: Tex) -> Vec<Vec<u8>> {
-    let mut levels = vec![generate_tile(tex)];
+    mip_chain_of(generate_tile(tex), tex)
+}
+
+fn mip_chain_of(level0: Vec<u8>, tex: Tex) -> Vec<Vec<u8>> {
+    let mut levels = vec![level0];
     let target = coverage(&levels[0]);
     let mut size = TILE;
     while size > 1 {
@@ -408,7 +475,7 @@ pub fn create_block_textures(
         size: wgpu::Extent3d {
             width: TILE,
             height: TILE,
-            depth_or_array_layers: Tex::ALL.len() as u32,
+            depth_or_array_layers: LAYERS,
         },
         mip_level_count: MIP_LEVELS,
         sample_count: 1,
@@ -418,8 +485,17 @@ pub fn create_block_textures(
         view_formats: &[],
     });
 
-    for tex in Tex::ALL {
-        for (mip, pixels) in mip_chain(tex).iter().enumerate() {
+    let layers = Tex::ALL
+        .iter()
+        .map(|&t| (t as u32, mip_chain(t)))
+        .chain((0..WATER_FRAMES).map(|f| {
+            (
+                WATER_FRAME_BASE + f,
+                mip_chain_of(water_frame_tile(f), Tex::Water),
+            )
+        }));
+    for (layer, chain) in layers {
+        for (mip, pixels) in chain.iter().enumerate() {
             let mip = mip as u32;
             let size = TILE >> mip;
             queue.write_texture(
@@ -429,7 +505,7 @@ pub fn create_block_textures(
                     origin: wgpu::Origin3d {
                         x: 0,
                         y: 0,
-                        z: tex as u32,
+                        z: layer,
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
@@ -567,7 +643,7 @@ mod tests {
     ];
 
     const SNAPSHOT: [[u8; 4]; 8] = [
-        [28, 78, 191, 180],
+        [55, 103, 171, 180],
         [96, 71, 43, 255],
         [122, 99, 64, 255],
         [50, 104, 34, 255],
@@ -597,6 +673,35 @@ mod tests {
         for ((x, y, seed), bits) in cases {
             assert_eq!(noise(x, y, seed), bits as f32 / (1u32 << 24) as f32);
         }
+    }
+
+    /// The water animation: periodic over 32 frames, moving between
+    /// consecutive frames, tileable, every pixel at `WATER_ALPHA`.
+    #[test]
+    fn water_frames() {
+        assert_eq!(water_frame_tile(32), water_frame_tile(0), "periodic");
+        assert_eq!(generate_tile(Tex::Water), water_frame_tile(0));
+        for f in 0..WATER_FRAMES {
+            let (a, b) = (water_frame_tile(f), water_frame_tile(f + 1));
+            let changed = a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
+            assert!(
+                changed * 10 >= (TILE * TILE) as usize,
+                "frame {f}: {changed} pixels"
+            );
+            assert!(a.chunks(4).all(|p| p[3] == WATER_ALPHA));
+            // Tileable: the lattice wraps, so pixel 16 equals pixel 0.
+            for y in 0..TILE {
+                assert_eq!(water_pixel(TILE, y, f), water_pixel(0, y, f));
+                assert_eq!(water_pixel(y, TILE, f), water_pixel(y, 0, f));
+            }
+        }
+        assert_eq!(LAYERS as usize, Tex::ALL.len() + 32);
+        assert_eq!(
+            (water_frame(0.0), water_frame(1.9), water_frame(2.0)),
+            (0, 0, 1)
+        );
+        assert_eq!(water_frame(64.0), 0, "period: 32 frames × 2 ticks");
+        assert_eq!(water_frame(63.5), 31);
     }
 
     #[test]

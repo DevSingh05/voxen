@@ -21,6 +21,7 @@ struct Camera {
     block_light: vec4<f32>,
     glow: vec4<f32>,
     misc: vec4<f32>,
+    water: vec4<f32>,
 };
 
 // Must match `OutlineUniform` in renderer.rs (a test checks the fields).

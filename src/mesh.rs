@@ -95,6 +95,11 @@ pub struct QuadDesc {
     pub lowered: bool,
     /// A face of a light-emitting block ([`FLAG_EMISSIVE`]).
     pub emissive: bool,
+    /// Water depth (blocks, 0..=7) at each corner, in `Face::corners()`
+    /// order: the shoreline's alpha and tint (word 1 bits 18-29, 3 bits per
+    /// corner). Water quads only; 0 elsewhere. See
+    /// `docs/design/phase5b-persistence-water.md` §11.3.
+    pub depth: [u8; 4],
 }
 
 /// Quad word 1 bit 16: lower every `y = 1` corner of this quad by 2/16 of a
@@ -105,8 +110,13 @@ pub const FLAG_LOWERED_TOP: u32 = 1 << 16;
 /// light already says "at least the emission" (so it is lit in the dark),
 /// but a stone face beside glowstone decodes almost the same; Phase 6 bloom
 /// needs this explicit marker to output emission above 1 into the HDR
-/// target. Bits 18-31 of word 1 stay reserved.
+/// target.
 pub const FLAG_EMISSIVE: u32 = 1 << 17;
+/// Word 1 bits 18 + 3k ..= 20 + 3k: corner k's water depth (0..=7). Bits
+/// 30-31 stay reserved.
+pub const DEPTH_SHIFT: u32 = 18;
+/// Water depth is counted down to this (and capped by the snapshot).
+pub const MAX_WATER_DEPTH: u8 = 7;
 
 /// AO value for a fully unoccluded corner.
 pub const AO_NONE: u8 = 3;
@@ -120,6 +130,7 @@ impl Quad {
         debug_assert!(d.layer < 1 << 16);
         debug_assert!(d.ao.iter().all(|&a| a < 4));
         debug_assert!(d.sky.iter().chain(&d.block).all(|&l| l <= SKY_FULL));
+        debug_assert!(d.depth.iter().all(|&v| v <= MAX_WATER_DEPTH));
         let w0 = d.pos.x
             | d.pos.y << 5
             | d.pos.z << 10
@@ -135,9 +146,12 @@ impl Quad {
             w2 |= (s & 3) << (8 + 4 * k) | (b & 3) << (10 + 4 * k);
             w3 |= ((s >> 2) << 4 | (b >> 2)) << (8 * k);
         }
-        let w1 = d.layer
+        let mut w1 = d.layer
             | if d.lowered { FLAG_LOWERED_TOP } else { 0 }
             | if d.emissive { FLAG_EMISSIVE } else { 0 };
+        for k in 0..4 {
+            w1 |= (d.depth[k] as u32 & 7) << (DEPTH_SHIFT + 3 * k as u32);
+        }
         Quad([w0, w1, w2, w3])
     }
 
@@ -158,6 +172,7 @@ impl Quad {
             block: std::array::from_fn(|k| level(8 * k as u32, 10 + 4 * k as u32)),
             lowered: w1 & FLAG_LOWERED_TOP != 0,
             emissive: w1 & FLAG_EMISSIVE != 0,
+            depth: std::array::from_fn(|k| bits(w1, DEPTH_SHIFT + 3 * k as u32, 3) as u8),
         }
     }
 
@@ -168,8 +183,8 @@ impl Quad {
 }
 
 /// What a Phase 6 greedy mesher must compare before merging two faces:
-/// texture, water lowering, emission, and every corner's AO and light (with
-/// fractions). The flip follows from these, so it isn't part of the key.
+/// texture, water lowering, emission, every corner's AO and light (with
+/// fractions) and water depth (so merged water keeps its shore gradient). The flip follows from these, so it isn't part of the key.
 /// With AO off (`MeshOpts::ao`) every corner is [`AO_NONE`], so AO never
 /// splits a merge.
 #[allow(dead_code, reason = "Phase 6 greedy meshing hook; pinned by a test")]
@@ -179,6 +194,7 @@ pub fn merge_key(d: &QuadDesc) -> u128 {
         k |= (d.ao[c] as u128) << (17 + 2 * c);
         k |= (d.sky[c] as u128) << (25 + 6 * c);
         k |= (d.block[c] as u128) << (49 + 6 * c);
+        k |= (d.depth[c] as u128) << (74 + 3 * c);
     }
     k
 }
@@ -422,6 +438,44 @@ fn corner_light(
     (ao, sky, block)
 }
 
+/// Water depth of padded cell `i`: consecutive water cells from it straight
+/// down, itself included, capped at [`MAX_WATER_DEPTH`] and by the
+/// snapshot (still water at the bottom padding layer counts as deep).
+/// Non-water: 0.
+#[inline]
+fn water_depth(blocks: &[Block; PADDED_VOLUME], i: usize) -> u8 {
+    let down = PADDED * PADDED;
+    let mut j = i;
+    let mut n = 0;
+    while blocks[j] == Block::Water {
+        n += 1;
+        if n == MAX_WATER_DEPTH || j < down {
+            return MAX_WATER_DEPTH;
+        }
+        j -= down;
+    }
+    n
+}
+
+/// Per corner of the top face of water cell `i`: the depth of the 4 cells
+/// at its height sharing that corner's vertical edge, averaged (rounding
+/// halves down, so a 1-deep shore reaches 0 at the sand). The same 4-cell
+/// footprint as smooth light, so the shore fades across the last block.
+#[inline]
+fn corner_depths(blocks: &[Block; PADDED_VOLUME], i: usize) -> [u8; 4] {
+    let f = Face::PosY.index();
+    std::array::from_fn(|k| {
+        let [d1, d2, dc] = CORNER_DELTAS[f][k];
+        // CORNER_DELTAS start from the cell above; the same offsets apply
+        // to the water cell's own layer.
+        let sum: u32 = [0, d1, d2, dc]
+            .iter()
+            .map(|&d| water_depth(blocks, i.wrapping_add_signed(d)) as u32)
+            .sum();
+        ((sum + 1) / 4) as u8
+    })
+}
+
 /// Builds a chunk's mesh with per-face hidden-surface culling (no merging),
 /// smooth light and AO. Because the input is padded, faces and corners on
 /// chunk borders read the real neighbouring blocks and light.
@@ -465,6 +519,13 @@ pub fn mesh_chunk(input: &MeshInput, scratch: &mut MeshScratch) -> ChunkMesh {
                     // No AO on liquids, nor when it's switched off: the
                     // flip then follows the light alone.
                     let (ao, sky, mut block) = corner_light(input, i, f, !water && opts.ao);
+                    // Shore depth on the surface; other water faces read as
+                    // deep, and other blocks carry none.
+                    let depth = match (water, face) {
+                        (true, Face::PosY) => corner_depths(blocks, i),
+                        (true, _) => [MAX_WATER_DEPTH; 4],
+                        _ => [0; 4],
+                    };
                     if emission > 0 {
                         // An emitter's faces are at least as bright as it.
                         for l in &mut block {
@@ -483,6 +544,7 @@ pub fn mesh_chunk(input: &MeshInput, scratch: &mut MeshScratch) -> ChunkMesh {
                         block,
                         lowered,
                         emissive: emission > 0,
+                        depth,
                     });
                     if water {
                         scratch.translucent.push(quad);
@@ -616,6 +678,7 @@ mod tests {
                 block: [60, 0, 3, 57],
                 lowered: layer == 3,
                 emissive: flip,
+                depth: [7, 0, 3, 5],
             };
             assert_eq!(Quad::pack(&d).unpack(), d);
             assert_eq!(Quad::pack(&d).face(), face);
@@ -634,6 +697,7 @@ mod tests {
             block: [0, 7, 0, 0],
             lowered: false,
             emissive: false,
+            depth: [0; 4],
         });
         assert_eq!(
             q.0[3] & 0xFFFF,
@@ -659,9 +723,10 @@ mod tests {
             block: [0; 4],
             lowered: false,
             emissive: false,
+            depth: [0; 4],
         };
         let mut keys = vec![merge_key(&base)];
-        for change in 0..6 {
+        for change in 0..8 {
             let mut d = base;
             match change {
                 0 => d.sky[2] = 59,
@@ -669,6 +734,8 @@ mod tests {
                 2 => d.ao[1] = 2,
                 3 => d.layer = 5,
                 4 => d.lowered = true,
+                5 => d.depth[3] = 7,
+                6 => d.depth[0] = 1,
                 _ => d.block[0] = 60,
             }
             keys.push(merge_key(&d));
@@ -681,6 +748,65 @@ mod tests {
         moved.pos = UVec3::new(3, 4, 5);
         moved.flip = true;
         assert_eq!(merge_key(&moved), keys[0], "position and flip don't matter");
+    }
+
+    /// Shore depth: a 1-deep strip of water on sand reaches 0 at the sand
+    /// corners and 1 inside; the open sea is 7; a column taller than the
+    /// snapshot reads 7; non-top water faces are 7; other blocks 0.
+    #[test]
+    fn water_depth_corners() {
+        let mut w = World::new();
+        // Sand floor at y 9 over x 0..12; water at y 10 over x 0..6, and
+        // 8 deep (y 3..=10) over x 0..3.
+        for x in 0..12 {
+            for z in 0..6 {
+                w.set_block_or_load(IVec3::new(x, 9, z), Block::Sand);
+                if x < 6 {
+                    w.set_block_or_load(IVec3::new(x, 10, z), Block::Water);
+                }
+                if x < 3 {
+                    for y in 2..10 {
+                        w.set_block_or_load(IVec3::new(x, y, z), Block::Water);
+                    }
+                }
+            }
+        }
+        let m = mesh_of(&w, ChunkPos::new(0, 0, 0));
+        let tops: Vec<QuadDesc> = m
+            .quads
+            .iter()
+            .map(|q| q.unpack())
+            .filter(|d| d.layer == Tex::Water as u32 && d.face == Face::PosY)
+            .collect();
+        let top = |x: u32, z: u32| *tops.iter().find(|d| d.pos == UVec3::new(x, 10, z)).unwrap();
+        // PosY corners: BL (0,1,1), BR (1,1,1), TR (1,1,0), TL (0,1,0).
+        assert_eq!(top(4, 2).depth, [1; 4], "inside the shallow strip");
+        assert_eq!(top(5, 2).depth, [1, 0, 0, 1], "sand on the +x side");
+        assert_eq!(top(1, 2).depth, [7; 4], "deep");
+        // Between deep (x 2) and shallow (x 3): (7 + 7 + 1 + 1 + 1) / 4.
+        assert_eq!(top(2, 2).depth, [7, 4, 4, 7]);
+        for d in m.quads.iter().map(|q| q.unpack()) {
+            if d.layer != Tex::Water as u32 {
+                assert_eq!(d.depth, [0; 4], "{d:?}");
+            } else if d.face != Face::PosY {
+                assert_eq!(d.depth, [7; 4], "{d:?}");
+            }
+        }
+        // Water reaching the snapshot's bottom padding is deep.
+        let mut w = World::new();
+        for y in 30..34 {
+            w.set_block_or_load(IVec3::new(5, y, 5), Block::Water);
+        }
+        let m = mesh_of(&w, ChunkPos::new(0, 1, 0));
+        let d = m
+            .quads
+            .iter()
+            .map(|q| q.unpack())
+            .find(|d| d.face == Face::PosY && d.layer == Tex::Water as u32)
+            .unwrap();
+        // The single column at the corner averages with 3 dry cells.
+        assert_eq!(d.depth, [2; 4], "(7 + 0 + 0 + 0 + 1) / 4");
+        assert_eq!(water_depth(&MeshInput::empty_blocks(), 0), 0);
     }
 
     #[test]
@@ -870,6 +996,7 @@ mod tests {
                 block: [0; 4],
                 lowered: true,
                 emissive: false,
+                depth: [0; 4],
             });
             for v in 0..4 {
                 let raw = decode_corner(q, v).as_vec3();
@@ -983,6 +1110,7 @@ mod tests {
                 block: [0; 4],
                 lowered: false,
                 emissive: false,
+                depth: [0; 4],
             });
             for v in 0..4 {
                 let expected = glam::Vec3::from(face.corners()[v as usize]) + pos.as_vec3();
@@ -1016,6 +1144,57 @@ mod tests {
         assert_eq!(numbers("CORNERS"), corners);
         let shade: Vec<f32> = Face::ALL.iter().map(|f| f.shade()).collect();
         assert_eq!(numbers("SHADE"), shade);
+    }
+
+    /// `vs_main` and the water pass's `vertex()` have the same body (kept
+    /// inline in `vs_main` for bit-identical terrain).
+    #[test]
+    fn vertex_bodies_match() {
+        let src = include_str!("shader.wgsl");
+        let body = |sig: &str| {
+            let i = src.find(sig).expect(sig) + sig.len();
+            &src[i..i + src[i..].find("\n}\n").unwrap()]
+        };
+        assert_eq!(
+            body(
+                "fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> VertexOut {"
+            ),
+            body("fn vertex(vi: u32, slot: u32) -> VertexOut {")
+        );
+    }
+
+    /// `vs_water` decodes the corner depth and the top flag like this
+    /// mirror of the WGSL; it must agree with `Quad::pack`.
+    #[test]
+    fn vs_water_decode_matches_pack() {
+        let src = include_str!("shader.wgsl");
+        assert_eq!(DEPTH_SHIFT, 18);
+        assert!(src.contains("out.depth = f32(extractBits(q.y, 18u + 3u * corner, 3u));"));
+        assert!(src.contains("out.top = select(0u, 1u, extractBits(q.x, 25u, 3u) == 2u);"));
+        assert_eq!(Face::PosY.index(), 2);
+        let d = QuadDesc {
+            pos: UVec3::new(3, 4, 5),
+            w: 1,
+            h: 1,
+            face: Face::PosY,
+            flip: true,
+            layer: Tex::Water as u32,
+            ao: [3; 4],
+            sky: [60; 4],
+            block: [0; 4],
+            lowered: true,
+            emissive: false,
+            depth: [0, 3, 7, 5],
+        };
+        let q = Quad::pack(&d);
+        for vi in 0..4u32 {
+            let corner = ((vi & 3) + ((q.0[0] >> 28) & 1)) & 3;
+            let depth = (q.0[1] >> (18 + 3 * corner)) & 7;
+            assert_eq!(depth as u8, d.depth[corner as usize]);
+        }
+        assert_eq!((q.0[0] >> 25) & 7, 2, "top");
+        assert_eq!(q.0[1] & 0xFFFF, Tex::Water as u32, "layer bits untouched");
+        assert_eq!(q.0[1] >> 30, 0, "bits 30-31 reserved");
     }
 
     #[test]
@@ -1130,6 +1309,7 @@ mod tests {
             block: [0; 4],
             lowered: false,
             emissive: false,
+            depth: [0; 4],
         });
         for v in 0..4 {
             let corner = (v + 1) & 3;
@@ -1235,6 +1415,7 @@ mod tests {
                 merge_key(&d),
                 merge_key(&QuadDesc {
                     emissive: false,
+                    depth: [0; 4],
                     ..d
                 })
             );
@@ -1312,6 +1493,7 @@ mod tests {
             block: [0; 4],
             lowered: false,
             emissive: false,
+            depth: [0; 4],
         });
         let corners: Vec<UVec3> = (0..4).map(|v| decode_corner(q, v)).collect();
         assert!(corners.contains(&UVec3::new(4, 1, 2)));

@@ -1,0 +1,18 @@
+# Water and night (Phase 5b) at 00:00: moonlit sand reads beige-grey, not
+# white; water is blue-grey, not saturated; under water the fog is dark
+# (no glow) and the surface from below shows Snell's window: the sky
+# overhead within the critical angle, dark mirrored water outside it.
+time 00:00
+tp -100.5 68 -12.5 30 -35
+mode fly
+ui off
+shot shots/water_night_above.png
+tp -159.5 58 160.5 0 60
+expect time 00:00
+shot shots/water_night_up.png
+time 12:00
+shot shots/water_noon_up.png
+look 0 20
+shot shots/water_noon_up20.png
+look 0 -10
+shot shots/water_noon_level.png

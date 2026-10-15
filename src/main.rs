@@ -18,6 +18,7 @@ mod noise;
 mod parallel;
 mod qos;
 mod renderer;
+mod save;
 mod script;
 mod session;
 mod settings;
@@ -41,7 +42,7 @@ fn main() -> anyhow::Result<()> {
     qos::set_frame_thread_qos();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match cli::parse(&args)? {
-        Command::Play { world, play } => {
+        Command::Play { world, play, save } => {
             // AI agents work headlessly; a window would pop up over the
             // user's desktop. A human sets VOXEN_ALLOW_WINDOW=1 to opt in.
             let agent_env = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "AI_AGENT"]
@@ -57,25 +58,28 @@ fn main() -> anyhow::Result<()> {
                      VOXEN_ALLOW_WINDOW=1"
                 );
             }
-            app::run(world, play)
+            app::run(world, play, save)
         }
         Command::Script {
             path,
             world,
             ui_scale,
-        } => headless::run_script(&path, world, ui_scale),
+            save,
+        } => headless::run_script(&path, world, ui_scale, &save),
         Command::Screenshot {
             path,
             cam,
             scene,
             world,
-        } => headless::screenshot(&path, cam, scene, world),
+            save,
+        } => headless::screenshot(&path, cam, scene, world, &save),
         Command::Bench {
             frames,
             scene,
             world,
             fly_seconds,
-        } => bench::run(frames, scene, world, fly_seconds),
+            save,
+        } => bench::run(frames, scene, world, fly_seconds, &save),
         Command::Poses { seed } => {
             headless::print_poses(seed);
             Ok(())

@@ -7,7 +7,10 @@
 //! blocks/s (Ctrl+Tab) diagonally, running the game's own per-frame loop; a
 //! render-distance jump 12 → 24 timed until it is filled; then a
 //! render-distance probe at R = 24 (and 32). `VOXEN_WORKERS=2` reruns it all
-//! as a small machine would.
+//! as a small machine would. With `--world <missing or empty dir>` it also
+//! measures saving and loading (`save.*`, `load.*`; scratch worlds are
+//! written there, never into an existing world) and flies with a disk store
+//! and a 2 s autosave.
 //!
 //! Prints `key: value` lines, then one `BENCH_JSON {...}` line with the same
 //! data so runs can be diffed by scripts. Only `--release` numbers mean
@@ -15,6 +18,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use glam::{DVec3, IVec3};
@@ -23,7 +27,7 @@ use crate::atmosphere::{fog_range, follow_fog_end};
 use crate::block::Block;
 use crate::camera::{CamPose, Camera};
 use crate::chunk::{CHUNK_VOLUME, Chunk};
-use crate::cli::{Scene, WorldOpts};
+use crate::cli::{SaveOpts, Scene, WorldOpts};
 use crate::frame_log::FrameRing;
 use crate::headless::GAMMA_FORMAT;
 use crate::headless::{
@@ -35,7 +39,9 @@ use crate::light::edit::EditRecord;
 use crate::mesh::{MeshScratch, remesh};
 use crate::noise::hash32;
 use crate::parallel::thread_count;
-use crate::renderer::{Renderer, WorldOverlay};
+use crate::renderer::{Environment, Renderer, RendererSink, WorldOverlay};
+use crate::save::WorldDir;
+use crate::save::codec::{Encoding, compress, decode_column, decompress, encode_column_with};
 use crate::sim::raycast::raycast;
 use crate::sim::{REACH, Sim, TickInput};
 use crate::stream::{EditReport, Streamer};
@@ -171,10 +177,33 @@ fn block_bytes(world: &World) -> (u64, u64) {
     (dense, bytes)
 }
 
-pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyhow::Result<()> {
+/// The `--world` directory the bench may write scratch worlds into: it
+/// must be missing or empty, so the bench can never touch a real world.
+fn bench_world_dir(save: &SaveOpts) -> anyhow::Result<Option<PathBuf>> {
+    let Some(dir) = &save.world else {
+        return Ok(None);
+    };
+    if dir.exists() && std::fs::read_dir(dir)?.next().is_some() {
+        anyhow::bail!(
+            "--bench --world needs a missing or empty directory (it writes scratch worlds there), and {} isn't empty",
+            dir.display()
+        );
+    }
+    std::fs::create_dir_all(dir)?;
+    Ok(Some(dir.clone()))
+}
+
+pub fn run(
+    frames: u32,
+    scene: Scene,
+    opts: WorldOpts,
+    fly_seconds: f64,
+    save: &SaveOpts,
+) -> anyhow::Result<()> {
     if cfg!(debug_assertions) {
         eprintln!("WARNING: debug build; benchmark numbers are meaningless. Use --release.");
     }
+    let world_dir = bench_world_dir(save)?;
     let gpu = Gpu::new(true)?;
     let timestamps = gpu
         .device
@@ -284,12 +313,68 @@ pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyh
             *pose,
             frames,
             timestamps,
+            false,
             &mut r,
         )?;
+    }
+    if scene != Scene::Phase1 {
+        // Phase 5b: the night grade's cost (spawn at 00:00), and the
+        // underwater path (fog, Snell's window) in the static region.
+        let day = headless_environment(&opts);
+        renderer.set_environment(&Environment {
+            time: 18_000.0,
+            ..day
+        });
+        bench_camera(
+            &gpu,
+            &mut renderer,
+            &target,
+            "night_spawn",
+            worldgen::spawn_pose(&generator),
+            frames,
+            timestamps,
+            false,
+            &mut r,
+        )?;
+        // Water at night: the night grade on top of the water path.
+        if let Some((_, pose)) = cameras.iter().find(|(n, _)| *n == "ocean_down") {
+            bench_camera(
+                &gpu,
+                &mut renderer,
+                &target,
+                "night_ocean_down",
+                *pose,
+                frames,
+                timestamps,
+                false,
+                &mut r,
+            )?;
+        }
+        renderer.set_environment(&day);
+        if let Some(pose) = underwater_pose(&generator) {
+            bench_camera(
+                &gpu,
+                &mut renderer,
+                &target,
+                "underwater",
+                pose,
+                frames,
+                timestamps,
+                true,
+                &mut r,
+            )?;
+        }
     }
     bench_edits(&gpu, &mut renderer, &mut world, &mut r);
     if scene != Scene::Phase1 {
         bench_sim(&mut world, &generator, &mut r);
+        match &world_dir {
+            Some(dir) => {
+                bench_codec(&mut world, &generator, &mut r);
+                bench_save(&gpu, opts, dir, &mut r)?;
+            }
+            None => r.text("save.skipped", "needs --world <empty dir>"),
+        }
     }
     bench_ui(&gpu, &renderer, &target, frames, timestamps, &mut r)?;
     drop(renderer);
@@ -300,16 +385,46 @@ pub fn run(frames: u32, scene: Scene, opts: WorldOpts, fly_seconds: f64) -> anyh
 
     if scene != Scene::Phase1 {
         for (speed, diagonal) in FLY_RUNS {
-            fly(
-                &gpu,
-                &target,
-                opts,
+            let world = world_dir
+                .as_ref()
+                .map(|d| d.join(format!("fly{}", speed as u32)));
+            let run = FlyRun {
+                key: format!("fly{}", speed as u32),
                 speed,
                 diagonal,
-                fly_seconds,
-                timestamps,
-                &mut r,
-            )?;
+                edits: world.is_some(),
+                world,
+                reverse: false,
+            };
+            fly(&gpu, &target, opts, &run, fly_seconds, timestamps, &mut r)?;
+        }
+        if let Some(d) = &world_dir {
+            // The with-world run above mixes two costs; separate them, and
+            // stream the saved columns back from disk.
+            let runs = [
+                // World I/O (autosaves) without edits.
+                (
+                    "fly200_world_noedit",
+                    Some(d.join("fly200_noedit")),
+                    false,
+                    false,
+                ),
+                // Edits (sync remesh + relight) without a world.
+                ("fly200_edit_noworld", None, true, false),
+                // Back along fly200's edited path: its columns load from disk.
+                ("fly200_back", Some(d.join("fly200")), false, true),
+            ];
+            for (key, world, edits, reverse) in runs {
+                let run = FlyRun {
+                    key: key.into(),
+                    speed: 200.0,
+                    diagonal: false,
+                    world,
+                    edits,
+                    reverse,
+                };
+                fly(&gpu, &target, opts, &run, fly_seconds, timestamps, &mut r)?;
+            }
         }
         jump_radius(&gpu, &target, opts, JUMP, &mut r)?;
         let mut probes = vec![24];
@@ -336,23 +451,21 @@ fn bench_camera(
     pose: CamPose,
     frames: u32,
     timestamps: bool,
+    underwater: bool,
     r: &mut Report,
 ) -> anyhow::Result<()> {
     let (device, queue) = (&gpu.device, &gpu.queue);
     let camera = Camera::from_pose(pose);
     let key = |k: &str| format!("cam.{name}.{k}");
+    let overlay = WorldOverlay {
+        underwater,
+        ..Default::default()
+    };
 
     let mut frame = |ts: Option<wgpu::RenderPassTimestampWrites<'_>>| {
         let t = Instant::now();
         let mut encoder = device.create_command_encoder(&Default::default());
-        let info = renderer.render(
-            queue,
-            &mut encoder,
-            &target.view,
-            &camera,
-            &WorldOverlay::default(),
-            ts,
-        );
+        let info = renderer.render(queue, &mut encoder, &target.view, &camera, &overlay, ts);
         let cmd = encoder.finish();
         let record = t.elapsed();
         let idx = queue.submit([cmd]);
@@ -1044,25 +1157,51 @@ fn report_memory(s: &StreamSession, prefix: &str, r: &mut Report) {
 /// game's main thread and `gpu_pass` what the GPU spends, so compare those
 /// against the 16.6 ms budget.
 #[allow(clippy::too_many_arguments)]
+/// One fly-through: its report key, speed and direction, the world
+/// directory if any (autosaves every 2 s of game time), whether to edit
+/// (a block every 10 frames), and whether to fly the path backwards from
+/// its end (over a forward run's saved columns).
+struct FlyRun {
+    key: String,
+    speed: f64,
+    diagonal: bool,
+    world: Option<std::path::PathBuf>,
+    edits: bool,
+    reverse: bool,
+}
+
 fn fly(
     gpu: &Gpu,
     target: &OffscreenTarget,
     opts: WorldOpts,
-    speed: f64,
-    diagonal: bool,
+    run: &FlyRun,
     seconds: f64,
     timestamps: bool,
     r: &mut Report,
 ) -> anyhow::Result<()> {
-    let k = |s: &str| format!("fly{}.{s}", speed as u32);
-    let mut session = StreamSession::new(gpu, WIDTH, HEIGHT, opts);
+    let speed = run.speed;
+    let k = |s: &str| format!("{}.{s}", run.key);
+    let store = match &run.world {
+        Some(d) => {
+            let (wd, _) = WorldDir::open(d, opts.seed, false)?;
+            Some(wd.into_store()?)
+        }
+        None => None,
+    };
+    let with_world = store.is_some();
+    let mut session = StreamSession::with_store(gpu, WIDTH, HEIGHT, opts, store);
     let mut start_pose = fly_start(&Generator::new(opts.seed));
-    let dir = if diagonal {
+    let mut dir = if run.diagonal {
         start_pose.yaw_deg = 45.0;
         DVec3::new(1.0, 0.0, 1.0).normalize()
     } else {
         DVec3::X
     };
+    if run.reverse {
+        start_pose.pos += dir * speed * seconds;
+        start_pose.yaw_deg += 180.0;
+        dir = -dir;
+    }
     let mut camera = Camera::from_pose(start_pose);
     let (fog_start, fog_end) = fog_range(session.streamer.config().radius);
 
@@ -1106,9 +1245,38 @@ fn fly(
             count: queries * 2,
         })
     });
+    let mut save_times = Vec::new();
     for i in 0..frames as u32 {
         let start = Instant::now();
         camera.pos += dir * (speed / FLY_HZ);
+        {
+            if run.edits && i % 10 == 5 {
+                // A block on the surface below the camera.
+                let (x, z) = (camera.pos.x.floor() as i32, camera.pos.z.floor() as i32);
+                if let Some(y) = session.world.highest_solid(x, z) {
+                    let p = IVec3::new(x, y + 1, z);
+                    if let Some(d) = session.world.set_block(p, Block::Log) {
+                        let mut sink = RendererSink {
+                            renderer: &mut session.renderer,
+                            device: &gpu.device,
+                            queue: &gpu.queue,
+                        };
+                        let rec = [EditRecord { pos: p, old: d.old }];
+                        session.streamer.apply_edit(
+                            &mut session.world,
+                            &rec,
+                            d.as_slice(),
+                            &mut sink,
+                        );
+                    }
+                }
+            }
+            if with_world && i % 120 == 119 {
+                let t = Instant::now();
+                session.streamer.snapshot_dirty(&session.world);
+                save_times.push(t.elapsed());
+            }
+        }
         let view = session.view(&camera);
         session.tick(gpu, &view);
         let tick = start.elapsed();
@@ -1241,7 +1409,225 @@ fn fly(
     r.float(&k("in_flight.avg"), flight_sum as f64 / frames as f64);
     r.int(&k("stale_dropped"), after.stale_dropped);
     r.int(&k("rejected"), after.rejected);
+    if with_world {
+        r.int(&k("io_loads"), after.columns_from_disk);
+        let (mut loads, _) = session.streamer.take_io_samples();
+        let mut loads: Vec<Duration> = loads
+            .drain(..)
+            .map(|us| Duration::from_micros(us as u64))
+            .collect();
+        r.stats_max(&k("io_load.per_column"), &mut loads);
+        r.int(&k("saves"), after.saves_sent);
+        r.stats_max(&k("autosave_main"), &mut save_times);
+        session
+            .streamer
+            .store_mut()
+            .flush_blocking(Duration::from_secs(60))
+            .map_err(|e| anyhow::anyhow!("flush: {e:?}"))?;
+    }
     report_memory(&session, &k(""), r);
+    Ok(())
+}
+
+/// The static region's ocean, 3 blocks under the surface looking along it:
+/// the underwater fog and the surface seen from below.
+fn underwater_pose(g: &Generator) -> Option<CamPose> {
+    use crate::worldgen::terrain::SEA_LEVEL;
+    let p = worldgen::spawn_column(g);
+    let w = worldgen::find_column_step(g, p, 8, |c, _, _| c.h <= SEA_LEVEL - 8, 200)?;
+    Some(CamPose {
+        pos: DVec3::new(w.x as f64 + 0.5, SEA_LEVEL as f64 - 2.0, w.y as f64 + 0.5),
+        yaw_deg: 0.0,
+        pitch_deg: 20.0,
+    })
+}
+
+/// Column payload costs on 200 surface-edited columns of the static
+/// region: encode + compress and decompress + decode per column, and sizes
+/// with the palette encoding and with raw ids (design §4.1).
+fn bench_codec(world: &mut World, g: &Generator, r: &mut Report) {
+    let cols = worldgen::big_region_columns(g);
+    let (mut enc, mut dec) = (Vec::new(), Vec::new());
+    let (mut bytes, mut raw_bytes, mut rawid_bytes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut raw = Vec::new();
+    for &col in cols.iter().take(200) {
+        let o = col.origin();
+        let (x, z) = (o.x + 16, o.y + 16);
+        if let Some(y) = world.highest_solid(x, z) {
+            world.set_block(IVec3::new(x, y + 1, z), Block::Log);
+        }
+        let chunks: Vec<_> = (0..8)
+            .map(|cy| world.chunk_arc(col.chunk(cy)).cloned().expect("loaded"))
+            .collect();
+        let chunks: [std::sync::Arc<Chunk>; 8] = chunks.try_into().expect("8 chunks");
+        let t = Instant::now();
+        raw.clear();
+        encode_column_with(&chunks, &mut raw, Encoding::Palette);
+        let (codec, packed) = compress(&raw);
+        enc.push(t.elapsed());
+        let t = Instant::now();
+        let back = decompress(codec, &packed, raw.len()).and_then(|b| decode_column(&b));
+        dec.push(t.elapsed());
+        assert!(back.is_ok());
+        bytes.push(packed.len() as u64);
+        raw_bytes.push(raw.len() as u64);
+        let mut ids = Vec::new();
+        encode_column_with(&chunks, &mut ids, Encoding::RawIds);
+        rawid_bytes.push(compress(&ids).1.len() as u64);
+    }
+    r.stats_us("save.encode", &mut enc);
+    r.us("save.encode.p50", Summary::of(&mut enc).p50);
+    r.stats_us("save.decode", &mut dec);
+    r.us("save.decode.p50", Summary::of(&mut dec).p50);
+    let avg = |v: &[u64]| v.iter().sum::<u64>() / v.len().max(1) as u64;
+    r.int("save.bytes_per_col.avg", avg(&bytes));
+    r.int("save.bytes_per_col.max", *bytes.iter().max().unwrap_or(&0));
+    r.int("save.raw_bytes_per_col.avg", avg(&raw_bytes));
+    r.int("save.bytes_per_col_rawids.avg", avg(&rawid_bytes));
+}
+
+/// Saving and loading through the game's own path, in scratch worlds
+/// under `dir`: autosave main-thread cost and flush time for 200 dirty
+/// columns (5 rounds), region writes, the open-time index scan, and the R
+/// settle at the fly start with every disc column edited, from disk vs
+/// generated.
+fn bench_save(gpu: &Gpu, opts: WorldOpts, dir: &Path, r: &mut Report) -> anyhow::Result<()> {
+    let world_path = dir.join("load");
+    let g = Generator::new(opts.seed);
+    let camera = Camera::from_pose(fly_start(&g));
+    let disc: Vec<crate::chunk::ColumnPos> = {
+        let c = crate::chunk::ColumnPos::of_block(camera.pos.x as i32, camera.pos.z as i32);
+        let rr = opts.radius as i32;
+        let mut v = Vec::new();
+        for dz in -rr..=rr {
+            for dx in -rr..=rr {
+                if dx * dx + dz * dz <= rr * rr {
+                    v.push(crate::chunk::ColumnPos(c.0 + glam::IVec2::new(dx, dz)));
+                }
+            }
+        }
+        v
+    };
+    let edit_columns = |session: &mut StreamSession, cols: &[crate::chunk::ColumnPos], b: Block| {
+        for col in cols {
+            let o = col.origin();
+            let (x, z) = (o.x + 16, o.y + 16);
+            let Some(y) = session.world.highest_solid(x, z) else {
+                continue;
+            };
+            // Replace the block placed last round, or place on the surface.
+            let top = session.world.get_block(IVec3::new(x, y, z));
+            let p = if matches!(top, Block::Log | Block::Gravel) {
+                IVec3::new(x, y, z)
+            } else {
+                IVec3::new(x, y + 1, z)
+            };
+            if let Some(d) = session.world.set_block(p, b) {
+                let mut sink = RendererSink {
+                    renderer: &mut session.renderer,
+                    device: &gpu.device,
+                    queue: &gpu.queue,
+                };
+                let rec = [EditRecord { pos: p, old: d.old }];
+                session
+                    .streamer
+                    .apply_edit(&mut session.world, &rec, d.as_slice(), &mut sink);
+            }
+        }
+    };
+    {
+        let (wd, _) = WorldDir::open(&world_path, opts.seed, false)?;
+        let mut session =
+            StreamSession::with_store(gpu, WIDTH, HEIGHT, opts, Some(wd.into_store()?));
+        let view = session.view(&camera);
+        session.settle(gpu, &view);
+        let (mut main, mut flush) = (Vec::new(), Vec::new());
+        for round in 0..5 {
+            let b = if round % 2 == 0 {
+                Block::Log
+            } else {
+                Block::Gravel
+            };
+            edit_columns(&mut session, &disc[..200.min(disc.len())], b);
+            let t = Instant::now();
+            let n = session.streamer.snapshot_dirty(&session.world);
+            main.push(t.elapsed());
+            session
+                .streamer
+                .store_mut()
+                .flush_blocking(Duration::from_secs(60))
+                .map_err(|e| anyhow::anyhow!("flush: {e:?}"))?;
+            flush.push(t.elapsed());
+            session.tick(gpu, &view);
+            if round == 0 {
+                r.int("save.autosave_columns", n as u64);
+            }
+        }
+        r.stats_us("save.autosave_main", &mut main);
+        r.stats_max("save.flush", &mut flush);
+        // Every disc column edited and saved, for the load comparison.
+        edit_columns(&mut session, &disc, Block::Log);
+        session.streamer.snapshot_dirty(&session.world);
+        session
+            .streamer
+            .store_mut()
+            .flush_blocking(Duration::from_secs(60))
+            .map_err(|e| anyhow::anyhow!("flush: {e:?}"))?;
+        session.tick(gpu, &view);
+        let (_, regions) = session.streamer.take_io_samples();
+        let mut writes: Vec<Duration> = regions
+            .iter()
+            .map(|&(_, w, _)| Duration::from_micros(w as u64))
+            .collect();
+        r.int("save.region_writes", writes.len() as u64);
+        r.stats_max("save.region_write", &mut writes);
+        let region_bytes: u64 = regions.iter().map(|&(_, _, b)| b as u64).sum();
+        r.int(
+            "save.region_bytes.avg",
+            region_bytes / regions.len().max(1) as u64,
+        );
+    }
+    // Load from disk.
+    let (wd, _) = WorldDir::open(&world_path, opts.seed, false)?;
+    r.ms("save.index", wd.index_time);
+    r.int("save.indexed_columns", wd.on_disk.len() as u64);
+    let mut session = StreamSession::with_store(gpu, WIDTH, HEIGHT, opts, Some(wd.into_store()?));
+    let view = session.view(&camera);
+    let t = Instant::now();
+    session.settle(gpu, &view);
+    r.ms("load.settle.disk", t.elapsed());
+    let st = session.streamer.stats();
+    r.int("load.columns_from_disk", st.columns_from_disk);
+    r.int("load.columns_generated", st.columns_generated);
+    r.int("load.disk_fallbacks", st.disk_fallbacks);
+    let (loads, _) = session.streamer.take_io_samples();
+    let mut per_col: Vec<Duration> = loads
+        .iter()
+        .map(|&u| Duration::from_micros(u as u64))
+        .collect();
+    if !per_col.is_empty() {
+        r.stats_us("load.per_column", &mut per_col);
+    }
+    let light: Duration = session
+        .streamer
+        .take_light_samples()
+        .iter()
+        .map(|l| l.0)
+        .sum();
+    r.ms("load.light_sum.disk", light);
+    drop(session);
+    // The same settle generated (no store).
+    let mut session = StreamSession::new(gpu, WIDTH, HEIGHT, opts);
+    let t = Instant::now();
+    session.settle(gpu, &view);
+    r.ms("load.settle.gen", t.elapsed());
+    let light: Duration = session
+        .streamer
+        .take_light_samples()
+        .iter()
+        .map(|l| l.0)
+        .sum();
+    r.ms("load.light_sum.gen", light);
     Ok(())
 }
 
@@ -1368,6 +1754,7 @@ fn probe_radius(
             *pose,
             frames,
             timestamps,
+            false,
             r,
         )?;
     }

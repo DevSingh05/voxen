@@ -9,7 +9,7 @@ use crate::sim::time::{DAY_MINUTES_RANGE, DEFAULT_DAY_MINUTES, parse_time};
 
 pub const USAGE: &str = "\
 usage:
-  voxen [--seed N] [--render-distance N] [--ui-scale N] [--frame-latency 1|2]
+  voxen [--seed N] [--render-distance N] [--ui-scale N] [--frame-latency 1|2] [--autosave S]
         [--autopilot] [--log-frame-times <csv>] [--log-seconds S] [--log-warmup S]   play
   voxen --screenshot <path> [--cam x,y,z,yaw_deg,pitch_deg] [--scene stream|big|phase1]
         [--seed N] [--render-distance N]
@@ -17,6 +17,8 @@ usage:
   voxen --bench [--frames N] [--fly-seconds S] [--scene big|phase1] [--seed N] [--render-distance N]
   voxen --poses [--seed N]                                     print named --cam poses
 every mode but --poses also takes:
+  --world <dir>           load/save this world directory (created if missing; --bench
+                          needs a missing or empty one)
   --time <0-24000|hh:mm>  time of day (play starts at 07:00; headless at noon, paused)
   --day-minutes N         real minutes per day (default 20)
   --no-ao  --fast-leaves  --brightness 0..1  --ambient 0..0.5   graphics settings";
@@ -54,6 +56,11 @@ pub struct WorldOpts {
     /// Real minutes per in-game day.
     pub day_minutes: f64,
     pub gfx: GraphicsSettings,
+    /// `--seed` was given (a saved world's own seed wins otherwise).
+    pub seed_given: bool,
+    /// `--day-minutes` was given (a saved world's day length wins
+    /// otherwise).
+    pub day_minutes_given: bool,
 }
 
 impl Default for WorldOpts {
@@ -64,6 +71,28 @@ impl Default for WorldOpts {
             time: None,
             day_minutes: DEFAULT_DAY_MINUTES,
             gfx: GraphicsSettings::default(),
+            seed_given: false,
+            day_minutes_given: false,
+        }
+    }
+}
+
+/// Default `--autosave`: seconds of game time between autosaves.
+pub const DEFAULT_AUTOSAVE_S: f64 = 45.0;
+
+/// Where a world is saved (`--world`) and how often (`--autosave`).
+#[derive(Clone, PartialEq, Debug)]
+pub struct SaveOpts {
+    pub world: Option<std::path::PathBuf>,
+    /// Seconds of game time between autosaves; 0 = off.
+    pub autosave_s: f64,
+}
+
+impl Default for SaveOpts {
+    fn default() -> Self {
+        Self {
+            world: None,
+            autosave_s: DEFAULT_AUTOSAVE_S,
         }
     }
 }
@@ -75,6 +104,7 @@ impl WorldOpts {
         Self {
             seed,
             radius,
+            seed_given: seed != crate::worldgen::DEFAULT_SEED,
             ..Self::default()
         }
     }
@@ -130,18 +160,21 @@ pub enum Command {
     Play {
         world: WorldOpts,
         play: PlayOpts,
+        save: SaveOpts,
     },
     /// Run an input script headlessly (`script.rs`).
     Script {
         path: String,
         world: WorldOpts,
         ui_scale: Option<u32>,
+        save: SaveOpts,
     },
     Screenshot {
         path: String,
         cam: Option<CamPose>,
         scene: Scene,
         world: WorldOpts,
+        save: SaveOpts,
     },
     Bench {
         frames: u32,
@@ -149,6 +182,7 @@ pub enum Command {
         world: WorldOpts,
         /// Simulated seconds per fly-through speed.
         fly_seconds: f64,
+        save: SaveOpts,
     },
     Poses {
         seed: u64,
@@ -193,6 +227,8 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
     let mut day_minutes = None;
     let mut gfx = GraphicsSettings::default();
     let mut world_flags = Vec::new();
+    let mut save = SaveOpts::default();
+    let mut autosave = None;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -256,6 +292,22 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
                 world_flags.push("--ambient");
             }
             "--script" => script = Some(value("--script")?),
+            "--world" => {
+                let v = value("--world")?;
+                if v.is_empty() {
+                    bail!("--world needs a directory");
+                }
+                save.world = Some(v.into());
+                world_flags.push("--world");
+            }
+            "--autosave" => {
+                let v = value("--autosave")?;
+                let s: f64 = v.parse().with_context(|| format!("bad --autosave {v:?}"))?;
+                if !(s.is_finite() && (s == 0.0 || (5.0..=3600.0).contains(&s))) {
+                    bail!("--autosave must be 0 (off) or 5..=3600 seconds, got {v}");
+                }
+                autosave = Some(s);
+            }
             "--ui-scale" => {
                 let v = value("--ui-scale")?;
                 let n: u32 = v.parse().with_context(|| format!("bad --ui-scale {v:?}"))?;
@@ -338,7 +390,20 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
         time,
         day_minutes: day_minutes.unwrap_or(DEFAULT_DAY_MINUTES),
         gfx,
+        seed_given: seed.is_some(),
+        day_minutes_given: day_minutes.is_some(),
     };
+    if let Some(s) = autosave {
+        if save.world.is_none() {
+            bail!("--autosave needs --world\n{USAGE}");
+        }
+        save.autosave_s = s;
+    }
+    if save.world.is_some() && scene.is_some_and(|s| s != Scene::Stream) && screenshot.is_some() {
+        bail!(
+            "--world only applies to the streamed world (not --scene big/phase1 screenshots)\n{USAGE}"
+        );
+    }
     let modes = screenshot.is_some() as u32 + bench as u32 + poses as u32 + script.is_some() as u32;
     if modes > 1 {
         bail!("--screenshot, --script, --bench and --poses are exclusive\n{USAGE}");
@@ -373,6 +438,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
             cam,
             scene: scene.unwrap_or(Scene::Stream),
             world,
+            save,
         });
     }
     if cam.is_some() {
@@ -386,6 +452,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
             path,
             world,
             ui_scale: play.ui_scale,
+            save,
         });
     }
     if bench {
@@ -393,11 +460,15 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
         if scene == Scene::Stream {
             bail!("--bench takes --scene big or phase1 (big includes the streaming fly-through)");
         }
+        if save.world.is_some() && scene != Scene::Big {
+            bail!("--world needs the big scene (its fly-throughs stream)\n{USAGE}");
+        }
         return Ok(Command::Bench {
             frames: frames.unwrap_or(300),
             scene,
             world,
             fly_seconds: fly_seconds.unwrap_or(20.0),
+            save,
         });
     }
     if scene.is_some() {
@@ -412,7 +483,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
         }
         return Ok(Command::Poses { seed: world.seed });
     }
-    Ok(Command::Play { world, play })
+    Ok(Command::Play { world, play, save })
 }
 
 /// Parses `x,y,z,yaw_deg,pitch_deg`.
@@ -475,6 +546,7 @@ mod tests {
             Command::Play {
                 world: WorldOpts::default(),
                 play: PlayOpts::default(),
+                save: SaveOpts::default(),
             }
         );
         assert_eq!(
@@ -482,6 +554,7 @@ mod tests {
             Command::Play {
                 world: WorldOpts::with(16, 24),
                 play: PlayOpts::default(),
+                save: SaveOpts::default(),
             }
         );
     }
@@ -519,6 +592,7 @@ mod tests {
                 path: "s.vxs".into(),
                 world: WorldOpts::with(7, DEFAULT_RENDER_DISTANCE),
                 ui_scale: Some(2),
+                save: SaveOpts::default(),
             }
         );
     }
@@ -532,6 +606,7 @@ mod tests {
                 cam: None,
                 scene: Scene::Stream,
                 world: WorldOpts::default(),
+                save: SaveOpts::default(),
             }
         );
         let Command::Screenshot { cam, scene, .. } =
@@ -632,6 +707,7 @@ mod tests {
                 scene: Scene::Big,
                 world: WorldOpts::default(),
                 fly_seconds: 20.0,
+                save: SaveOpts::default(),
             }
         );
         assert_eq!(
@@ -641,6 +717,7 @@ mod tests {
                 scene: Scene::Phase1,
                 world: WorldOpts::default(),
                 fly_seconds: 20.0,
+                save: SaveOpts::default(),
             }
         );
         let Command::Bench {
@@ -650,6 +727,45 @@ mod tests {
             panic!()
         };
         assert_eq!((fly_seconds, world.radius), (5.5, 24));
+    }
+
+    #[test]
+    fn world_flags() {
+        let save = |s: &str| match p(s).unwrap() {
+            Command::Play { save, .. }
+            | Command::Script { save, .. }
+            | Command::Screenshot { save, .. }
+            | Command::Bench { save, .. } => save,
+            Command::Poses { .. } => panic!(),
+        };
+        let s = save("--world w --autosave 60");
+        assert_eq!(s.world, Some("w".into()));
+        assert_eq!(s.autosave_s, 60.0);
+        assert_eq!(save("--world w --autosave 0").autosave_s, 0.0);
+        assert_eq!(save("--script a.vxs --world d").world, Some("d".into()));
+        assert_eq!(save("--screenshot a.png --world d").world, Some("d".into()));
+        assert_eq!(save("--bench --world d").autosave_s, DEFAULT_AUTOSAVE_S);
+        assert_eq!(save(""), SaveOpts::default());
+        let Command::Play { world, .. } = p("--seed 5 --day-minutes 3").unwrap() else {
+            panic!()
+        };
+        assert!(world.seed_given && world.day_minutes_given);
+        let Command::Play { world, .. } = p("").unwrap() else {
+            panic!()
+        };
+        assert!(!world.seed_given && !world.day_minutes_given);
+        for bad in [
+            "--autosave 60",
+            "--world w --autosave 3",
+            "--world w --autosave 4000",
+            "--world w --autosave nan",
+            "--world",
+            "--poses --world w",
+            "--bench --scene phase1 --world w",
+            "--screenshot a.png --scene big --world w",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -1,0 +1,14 @@
+# Water polish (Phase 5b): the shoreline fades from clear, lighter shallow
+# water to opaque deep water, and the surface animates with the sim tick
+# (32 frames, one per 2 ticks). Shots: frame at script start, 2 ticks
+# later (only water pixels change), 64 ticks later (identical to the
+# first: the animation's period).
+tp -100.5 68 -12.5 30 -35
+mode fly
+ui off
+shot shots/water_shore_a.png
+tick 2
+shot shots/water_shore_b.png
+tick 62
+shot shots/water_shore_c.png
+expect time 12:00

@@ -4,15 +4,17 @@ A fast, Minecraft-inspired voxel sandbox written in Rust.
 
 The goal is a refined take on the block-building genre: high frame rates, long render distances, and no garbage-collector stutter, built on a small custom engine (`wgpu` + `winit`) rather than a general-purpose game engine.
 
-> Early development. Currently: an infinite, seeded world streamed on worker threads (continents, oceans, mountains, biomes, caves, trees, translucent water, distance fog) that you walk, swim and fly through as a player with Minecraft-style physics, breaking and placing blocks, with a pixel-art HUD (crosshair, hotbar, F3 debug overlay). Lit like Minecraft with a modern touch: sky light and block light (glowstone, lamps) flood-filled on worker threads and updated instantly on edits, smooth lighting with ambient occlusion, see-through fancy leaves, and a day/night cycle with a sun, moon, stars and sunset skies.
+> Early development. Currently: an infinite, seeded world streamed on worker threads (continents, oceans, mountains, biomes, caves, trees, translucent water, distance fog) that you walk, swim and fly through as a player with Minecraft-style physics, breaking and placing blocks, with a pixel-art HUD (crosshair, hotbar, F3 debug overlay). Lit like Minecraft with a modern touch: sky light and block light (glowstone, lamps) flood-filled on worker threads and updated instantly on edits, smooth lighting with ambient occlusion, see-through fancy leaves, and a day/night cycle with a sun, moon, stars, sunset skies and a moonlit night grade. Animated water that is clear at the shore and deep blue offshore, with a Snell's window when you look up from below. Worlds save to disk (`--world`): only the blocks you changed are stored, written crash-safely on a background thread.
 
 ## Running
 
 Requires [Rust](https://rustup.rs).
 
 ```sh
-cargo run --release [-- --seed N --render-distance N --ui-scale N]
+cargo run --release [-- --seed N --render-distance N --ui-scale N --world DIR --autosave S]
 ```
+
+`--world DIR` plays (and keeps) a saved world: the directory is created if it doesn't exist, and holds `world.meta` (seed, time of day, player position, flight mode and hotbar) and `region/` files with only the columns you edited; everything else regenerates from the seed. The game autosaves every `--autosave S` seconds of game time (default 45, `0` = off) and saves when you close the window. A crash or a killed process loses at most the edits since the last autosave; files are never left half-written (each is written to a temporary file, synced and renamed, keeping the previous version as `.bak`). A damaged region file is detected by its checksums, set aside as `.corrupt-<time>` (never deleted) and its columns regenerate. A world remembers its seed: `--seed` with a different value is refused, and so is a world created by a build whose terrain generator differs. Without `--world` nothing is written.
 
 `--seed` picks the world (decimal or `0x` hex). `--render-distance` is in chunks of 32 blocks (4 to 64, default 12). `--ui-scale` fixes the HUD's pixel scale (default and maximum: the largest that keeps a 320×240 virtual screen).
 
@@ -51,12 +53,12 @@ The game runs at a fixed 20 ticks per second (Minecraft's rate) and renders at t
 ```sh
 cargo run --release -- --screenshot out.png [--cam x,y,z,yaw_deg,pitch_deg] [--scene stream|big|phase1] [--seed N] [--render-distance N]
 cargo run --release -- --poses [--seed N]      # named camera poses for --cam
-cargo run --release -- --bench [--frames N] [--fly-seconds S] [--render-distance N]
-cargo run --release -- --script scripts/walk.vxs [--seed N] [--ui-scale N]   # headless input script (PNGs + checks)
+cargo run --release -- --bench [--frames N] [--fly-seconds S] [--render-distance N] [--world EMPTY_DIR]
+cargo run --release -- --script scripts/walk.vxs [--seed N] [--ui-scale N] [--world DIR]   # headless input script (PNGs + checks)
 cargo run --release -- --autopilot --log-frame-times frames.csv [--log-seconds S] [--frame-latency 1|2]
 ```
 
-`--script` plays a scripted session without a window (teleport, hold keys for N ticks, break/place, set the time and graphics settings, screenshots of world + HUD, expectations including light levels); see `scripts/` and `src/script.rs`. Headless tools draw at noon with time paused unless `--time` (or the script's `time`) says otherwise. `--autopilot` flies a fixed 30-second path with periodic edits and exits; with `--log-frame-times` it records every real (vsynced) frame's timing to a CSV and prints a percentile summary with the worst hitches attributed to their cause.
+`--script` plays a scripted session without a window (teleport, hold keys for N ticks, break/place, set the time and graphics settings, screenshots of world + HUD, expectations including light levels; with `--world`, `save`, `reload` and `expect source`); see `scripts/` and `src/script.rs`. `--screenshot` and `--script` accept `--world` too (a screenshot without `--cam` then shows the saved player's view); `--bench --world` needs a missing or empty directory and measures saving and loading there. Headless tools draw at noon with time paused unless `--time` (or the script's `time`) says otherwise. `--autopilot` flies a fixed 30-second path with periodic edits and exits; with `--log-frame-times` it records every real (vsynced) frame's timing to a CSV and prints a percentile summary with the worst hitches attributed to their cause.
 
 ## Roadmap
 
@@ -65,7 +67,8 @@ cargo run --release -- --autopilot --log-frame-times frames.csv [--log-seconds S
 - [x] Infinite procedural terrain, generated on background threads
 - [x] Player physics, breaking and placing blocks, HUD
 - [x] Lighting (sky and block light, smooth lighting, ambient occlusion), day/night
-- [ ] Water reflections, saving worlds
+- [x] Saving worlds; animated water with a shoreline, underwater view, moonlit nights
+- [ ] Flowing water, water reflections
 - [ ] Greedy meshing, LOD, very long render distances
 - [ ] Mobs, items, crafting, multiplayer
 

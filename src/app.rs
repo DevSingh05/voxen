@@ -14,11 +14,11 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::atmosphere::{fog_ending_at, fog_range, follow_fog_end};
-use crate::cli::{PlayOpts, WorldOpts};
+use crate::cli::{PlayOpts, SaveOpts, WorldOpts};
 use crate::frame_log::{CSV_HEADER, FrameRing, FrameSample, summarize};
 use crate::input::{Input, keys};
 use crate::renderer::{FrameInfo, Renderer, RendererSink, WorldOverlay, device_descriptor};
-use crate::session::{FrameReport, Session, Spawn};
+use crate::session::{FrameReport, SaveState, Session, Spawn};
 use crate::sim::Command;
 use crate::stream::{MAX_RADIUS, MIN_RADIUS, StreamConfig, Streamer, reserve_quads_for};
 use crate::ui::hud::{Hud, HudInput};
@@ -30,13 +30,14 @@ use crate::worldgen::{self, Generator};
 /// Radians of look per raw mouse count.
 const MOUSE_SENSITIVITY: f32 = 0.002;
 
-pub fn run(opts: WorldOpts, play: PlayOpts) -> anyhow::Result<()> {
+pub fn run(opts: WorldOpts, play: PlayOpts, save: SaveOpts) -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     // Render continuously, like a game, instead of waiting for OS events.
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
         opts,
         play,
+        save,
         state: None,
         error: None,
     };
@@ -47,6 +48,7 @@ pub fn run(opts: WorldOpts, play: PlayOpts) -> anyhow::Result<()> {
 struct App {
     opts: WorldOpts,
     play: PlayOpts,
+    save: SaveOpts,
     state: Option<State>,
     error: Option<anyhow::Error>,
 }
@@ -249,14 +251,20 @@ struct State {
     gpu_timer: Option<GpuTimer>,
     gpu_times: Vec<(u64, f64)>,
     meshes_seen: u64,
+    /// Since when column writes have been pending (the title says so after
+    /// a second).
+    saving_since: Option<Instant>,
 }
 
 impl State {
     async fn new(
         event_loop: &ActiveEventLoop,
-        opts: WorldOpts,
+        mut opts: WorldOpts,
         play: PlayOpts,
+        save: &SaveOpts,
     ) -> anyhow::Result<Self> {
+        // The world directory first: a refused world opens no window.
+        let opened = SaveState::open(save, &opts)?;
         let window = Arc::new(
             event_loop.create_window(
                 Window::default_attributes()
@@ -328,14 +336,24 @@ impl State {
         // No blocking world build: the first frames show sky while the
         // columns around the camera stream in, nearest first; the player
         // waits (frozen) until its column is loaded.
+        let (store, saved) = match opened {
+            Some((store, st)) => (Some(store), Some(st)),
+            None => (None, None),
+        };
+        if let Some(st) = &saved {
+            opts.seed = st.meta.seed;
+        }
         let generator = Arc::new(Generator::new(opts.seed));
         let (feet, surface_h) = worldgen::spawn_feet(&generator);
         let workers = WorkerPool::default_workers();
-        let streamer = Streamer::new(
+        let mut streamer = Streamer::new(
             StreamConfig::new(opts.radius, workers),
             generator.clone(),
             workers,
         );
+        if let Some(store) = store {
+            streamer = streamer.with_store(store);
+        }
         let radius = streamer.config().radius;
         let fog = fog_range(radius);
         renderer.set_atmosphere(fog);
@@ -347,10 +365,24 @@ impl State {
             pitch_deg: -10.0,
         };
         let mut session = Session::new(streamer, spawn).with_generator(generator);
-        session.sim.day = crate::sim::time::DayClock::new(
-            opts.time.unwrap_or(crate::sim::time::PLAY_START),
-            opts.day_minutes,
-        );
+        let resumed = saved.as_ref().is_some_and(|st| !st.created);
+        if let Some(st) = saved {
+            session = session.with_save(st);
+        }
+        if resumed {
+            // The stored clock, unless --time/--day-minutes override it.
+            if let Some(t) = opts.time {
+                session.sim.day.set_time_of_day(t);
+            }
+            if opts.day_minutes_given {
+                session.sim.day.rate = crate::sim::time::rate_for(opts.day_minutes);
+            }
+        } else {
+            session.sim.day = crate::sim::time::DayClock::new(
+                opts.time.unwrap_or(crate::sim::time::PLAY_START),
+                opts.day_minutes,
+            );
+        }
         session.set_graphics(opts.gfx);
         let refresh_mhz = window
             .current_monitor()
@@ -401,6 +433,7 @@ impl State {
             gpu_timer,
             gpu_times: Vec::new(),
             meshes_seen: 0,
+            saving_since: None,
         })
     }
 
@@ -658,11 +691,20 @@ impl State {
             player.mode.name()
         };
         // Refused meshes are missing terrain; only shown when they happen.
-        let rejected = if st.rejected > 0 {
+        let mut rejected = if st.rejected > 0 {
             format!(" | {} meshes refused", st.rejected)
         } else {
             String::new()
         };
+        // Column writes still pending after a second (slow disk, big save).
+        if st.saves_pending > 0 {
+            let since = *self.saving_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(1) {
+                rejected += &format!(" · saving {}", st.saves_pending);
+            }
+        } else {
+            self.saving_since = None;
+        }
         self.window.set_title(&format!(
             "voxen | {fps:.0} fps ({avg:.2} ms) | {mode} | rd {} | chunks {} drawn / {} loaded | jobs {} running, {} pending{rejected} | {:.1} {:.1} {:.1}",
             self.session.streamer.config().radius,
@@ -842,7 +884,12 @@ impl ApplicationHandler for App {
         if self.state.is_some() {
             return;
         }
-        match pollster::block_on(State::new(event_loop, self.opts, self.play.clone())) {
+        match pollster::block_on(State::new(
+            event_loop,
+            self.opts,
+            self.play.clone(),
+            &self.save,
+        )) {
             Ok(state) => {
                 state.window.request_redraw();
                 self.state = Some(state);
@@ -941,6 +988,30 @@ impl ApplicationHandler for App {
                 state.window.request_redraw();
             }
             _ => {}
+        }
+    }
+
+    /// Every orderly exit (window close, ⌘Q, autopilot end) passes here:
+    /// save the world and wait for the writes.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if state.session.save.is_none() {
+            return;
+        }
+        let t = Instant::now();
+        let mut sink = RendererSink {
+            renderer: &mut state.renderer,
+            device: &state.device,
+            queue: &state.queue,
+        };
+        match state.session.close(&mut sink) {
+            Ok(()) => log::info!("world saved in {:.0} ms", ms(t.elapsed())),
+            Err(e) => {
+                log::error!("saving the world at exit failed: {e:#}");
+                self.error.get_or_insert(e);
+            }
         }
     }
 

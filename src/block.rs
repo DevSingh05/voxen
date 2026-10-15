@@ -141,6 +141,20 @@ impl Block {
         Block::Lamp,
     ];
 
+    /// Number of block ids in use (ids are `0..COUNT`).
+    pub const COUNT: usize = Block::ALL.len();
+
+    /// The block with id `id`, or `None` for an id no block has: saved
+    /// payloads go through this (never a transmute), so an unknown id is
+    /// detected as corruption.
+    pub const fn from_id(id: u8) -> Option<Block> {
+        if (id as usize) < Block::COUNT {
+            Some(Block::ALL[id as usize])
+        } else {
+            None
+        }
+    }
+
     /// Collides with the player (everything but air and water). Kept apart
     /// from [`Block::is_opaque`]: cutout leaves (Phase 5/6) stay solid.
     pub const fn is_solid(self) -> bool {
@@ -319,6 +333,13 @@ mod tests {
         assert!(Block::Leaves.is_solid(), "leaves collide");
         assert_eq!(Block::SnowyGrass.name(), "Snowy Grass");
         assert_eq!(Block::from_debug_name("stone"), None, "case-sensitive");
+        for id in 0..=255u8 {
+            match Block::from_id(id) {
+                Some(b) => assert_eq!(b as u8, id),
+                None => assert!(id as usize >= Block::COUNT),
+            }
+        }
+        assert_eq!(Block::COUNT, 14);
     }
 
     #[test]

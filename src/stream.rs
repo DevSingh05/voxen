@@ -34,6 +34,8 @@ use crate::frustum::Frustum;
 use crate::light::column::{ColumnLight, LightJob};
 use crate::light::edit::{EditRecord, EditScratch, relight_edits, view_columns};
 use crate::mesh::{ChunkMesh, MeshScratch, mesh_chunk};
+use crate::save::io::IoDone;
+use crate::save::store::{ColumnStore, Lookup};
 use crate::settings::MeshOpts;
 use crate::workers::{Done, Job, JobTarget, Lane, Output, WorkerPool};
 use crate::world::{COLUMN_CHUNKS, MeshPlan, World};
@@ -254,11 +256,46 @@ enum MeshState {
     Done,
 }
 
+/// Where a column's current blocks came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Source {
+    Generated,
+    /// The modified-column store's memory (an unloaded edited column, or a
+    /// write still in flight).
+    Memory,
+    /// A region file.
+    Disk,
+}
+
+/// How a ready column arrived, for insertion.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Arrival {
+    Generated,
+    /// From the store's memory; `unsaved`: no durable copy exists.
+    Memory {
+        unsaved: bool,
+    },
+    Disk,
+}
+
 struct Column {
     state: ColumnState,
-    /// Edited by the player since it was generated: on unload its chunks go
-    /// to the modified-column store instead of being dropped.
+    /// Edited since it was generated (or restored from the store): stats
+    /// and tests. Whether it must be stored on unload is [`Column::dirty`].
     modified: bool,
+    source: Source,
+    /// `World::epoch` when the column's blocks were last known to be
+    /// reproducible: generated, loaded, or handed to a write. Edits after it
+    /// make the column dirty (an edit's epoch is strictly greater than any
+    /// epoch read before it).
+    saved_epoch: u64,
+    /// Its blocks can't be reproduced from disk or generation even without
+    /// new edits (restored from an `Unsaved` memory entry, or a write
+    /// failed).
+    unsaved: bool,
+    /// Regenerated because its stored copy was corrupt: at insert, its
+    /// neighbours' light (computed against the old blocks) is redone.
+    regenerated: bool,
     /// Loaded horizontal neighbour columns, 0..=8.
     loaded_neighbours: u8,
     light: LightState,
@@ -280,6 +317,10 @@ impl Column {
         Self {
             state: ColumnState::Generating { ticket },
             modified: false,
+            source: Source::Generated,
+            saved_epoch: 0,
+            unsaved: false,
+            regenerated: false,
             loaded_neighbours: 0,
             light: LightState::Needed,
             lit_neighbours: 0,
@@ -292,6 +333,12 @@ impl Column {
 
     fn is_loaded(&self) -> bool {
         self.state == ColumnState::Loaded
+    }
+
+    /// Must be stored before its blocks are dropped: edited since its last
+    /// save (or load), or never durable.
+    fn dirty(&self, world: &World, col: ColumnPos) -> bool {
+        self.unsaved || world.last_edit_epoch(col) > self.saved_epoch
     }
 
     /// Its chunks may be meshed: it and all 8 neighbours have light (so
@@ -368,8 +415,20 @@ pub struct StreamStats {
     pub recv_time: Duration,
     /// Time spent generating, summed over applied columns (worker time).
     pub gen_ns: u64,
-    /// Edited columns kept in memory while unloaded.
+    /// Modified-column store entries in memory (unloaded edited columns,
+    /// and snapshots whose write isn't acknowledged yet).
     pub saved_columns: usize,
+    /// Columns restored from a region file / from the store's memory.
+    pub columns_from_disk: u64,
+    pub columns_from_memory: u64,
+    pub disk_loads_in_flight: usize,
+    /// Stored columns that failed to load (corrupt) and were regenerated.
+    pub disk_fallbacks: u64,
+    /// Writes not acknowledged yet, and entries with no durable copy.
+    pub saves_pending: usize,
+    pub unsaved_columns: usize,
+    /// Column writes sent to the I/O thread (unload and autosave).
+    pub saves_sent: u64,
     /// Chunks meshed synchronously by edits, and the last edit's cost.
     pub edit_remeshed: u64,
     pub last_edit_chunks: u32,
@@ -450,9 +509,20 @@ pub struct Streamer {
     /// most one job per chunk per load of its column.
     outstanding: FxHashMap<ChunkPos, Vec<(u64, u64)>>,
     /// The modified-column store: chunks of edited columns that were
-    /// unloaded, restored instead of regenerated (edits survive unloading).
-    /// In memory until Phase 5 saves put disk I/O behind it.
-    saved: FxHashMap<ColumnPos, [Arc<Chunk>; COLUMN_CHUNKS]>,
+    /// unloaded, restored instead of regenerated (edits survive unloading),
+    /// with a world directory's region files behind it (`--world`).
+    store: ColumnStore,
+    /// Loaded columns flagged `unsaved` (autosave candidates besides the
+    /// world's edited columns).
+    unsaved_cols: FxHashSet<ColumnPos>,
+    /// The sim tick, stamped on stored columns (informational).
+    sim_tick: u64,
+    /// I/O results being handled (reused).
+    io_done: Vec<IoDone>,
+    /// Bench samples: per-column load µs (I/O thread) and per-region
+    /// writes (encode µs, write µs, bytes).
+    load_samples: Vec<u32>,
+    region_samples: Vec<(u32, u32, u32)>,
     /// Mesher buffers for synchronous edit remeshes.
     edit_scratch: MeshScratch,
     /// Queues for incremental relights.
@@ -462,8 +532,8 @@ pub struct Streamer {
 }
 
 /// A column ready to insert: (ticket, column, chunks, generation time,
-/// restored from the modified-column store).
-type ReadyColumn = (u64, ColumnPos, GeneratedColumn, Duration, bool);
+/// where it came from).
+type ReadyColumn = (u64, ColumnPos, GeneratedColumn, Duration, Arrival);
 
 impl Streamer {
     pub fn new(cfg: StreamConfig, source: Arc<dyn ColumnSource>, workers: usize) -> Self {
@@ -487,7 +557,12 @@ impl Streamer {
             candidates: Vec::new(),
             stats: StreamStats::default(),
             outstanding: FxHashMap::default(),
-            saved: FxHashMap::default(),
+            store: ColumnStore::memory(),
+            unsaved_cols: FxHashSet::default(),
+            sim_tick: 0,
+            io_done: Vec::new(),
+            load_samples: Vec::new(),
+            region_samples: Vec::new(),
             edit_scratch: MeshScratch::default(),
             relight_scratch: EditScratch::default(),
             relight_budget: RELIGHT_BUDGET,
@@ -496,8 +571,56 @@ impl Streamer {
         s
     }
 
+    /// Puts a world directory's store behind the modified-column store
+    /// (`--world`); without it the store is memory-only.
+    pub fn with_store(mut self, store: ColumnStore) -> Self {
+        self.store = store;
+        self
+    }
+
     pub fn config(&self) -> &StreamConfig {
         &self.cfg
+    }
+
+    #[cfg(test)]
+    pub fn store(&self) -> &ColumnStore {
+        &self.store
+    }
+
+    pub fn store_mut(&mut self) -> &mut ColumnStore {
+        &mut self.store
+    }
+
+    /// Edited columns with no durable copy and no write in flight: failed
+    /// writes kept in the store's memory, and loaded columns flagged
+    /// `unsaved` (a write of them failed while they were loaded).
+    pub fn unsaved_count(&self) -> usize {
+        self.store.unsaved() + self.unsaved_cols.len()
+    }
+
+    /// Where a loaded column's blocks came from: `"generated"`, `"memory"`
+    /// (the store) or `"disk"`; `None` if it isn't loaded.
+    pub fn column_source(&self, col: ColumnPos) -> Option<&'static str> {
+        let c = self.columns.get(&col).filter(|c| c.is_loaded())?;
+        Some(match c.source {
+            Source::Generated => "generated",
+            Source::Memory => "memory",
+            Source::Disk => "disk",
+        })
+    }
+
+    /// The current sim tick (stamped on stored columns).
+    pub fn set_sim_tick(&mut self, tick: u64) {
+        self.sim_tick = tick;
+    }
+
+    /// Takes the I/O samples since the last call (bench): per-column load
+    /// µs, and per-region (encode µs, write µs, bytes).
+    pub fn take_io_samples(&mut self) -> (Vec<u32>, Vec<(u32, u32, u32)>) {
+        (
+            std::mem::take(&mut self.load_samples),
+            std::mem::take(&mut self.region_samples),
+        )
     }
 
     pub fn workers(&self) -> usize {
@@ -563,6 +686,7 @@ impl Streamer {
         while let Some(done) = self.pool.try_recv() {
             self.accept(done);
         }
+        self.poll_io();
         self.stats.recv_time = t.elapsed();
         let start = Instant::now();
         self.apply_columns(world);
@@ -585,7 +709,14 @@ impl Streamer {
             if self.is_settled() {
                 break;
             }
-            if let Some(done) = self.pool.recv_timeout(Duration::from_millis(50)) {
+            if self.store.loads_in_flight() > 0 {
+                // Disk loads outstanding: don't sleep on the pool alone.
+                if self.pool.in_flight() == 0 {
+                    self.store.wait(Duration::from_millis(5));
+                } else if let Some(done) = self.pool.recv_timeout(Duration::from_millis(2)) {
+                    self.accept(done);
+                }
+            } else if let Some(done) = self.pool.recv_timeout(Duration::from_millis(50)) {
                 self.accept(done);
             }
         }
@@ -989,8 +1120,14 @@ impl Streamer {
     }
 
     fn unload(&mut self, col: ColumnPos, world: &mut World, sink: &mut impl MeshSink) {
-        // Taken whatever the state, so the record never outlives a load.
-        let edited = world.take_column_edited(col);
+        // Decided before the edit record is taken (whatever the state, so
+        // the record never outlives a load).
+        let dirty = self
+            .columns
+            .get(&col)
+            .is_some_and(|c| c.is_loaded() && c.dirty(world, col));
+        world.take_column_edited(col);
+        self.unsaved_cols.remove(&col);
         let Some(c) = self.columns.remove(&col) else {
             return;
         };
@@ -1001,10 +1138,13 @@ impl Streamer {
                 chunks.extend(world.remove_chunk(pos));
                 sink.remove(pos);
             }
-            if c.modified || edited {
+            // Clean columns are reproducible (generation, the disk, or a
+            // write still in flight in the store) and are just dropped.
+            if dirty {
                 match <[Arc<Chunk>; COLUMN_CHUNKS]>::try_from(chunks) {
                     Ok(chunks) => {
-                        self.saved.insert(col, chunks);
+                        self.store.store(col, chunks, self.sim_tick);
+                        self.stats.saves_sent += self.store.has_io() as u64;
                     }
                     Err(chunks) => {
                         // A loaded column always holds every chunk.
@@ -1035,7 +1175,7 @@ impl Streamer {
                 column,
             }) => self
                 .ready_columns
-                .push((ticket, col, column, done.busy, false)),
+                .push((ticket, col, column, done.busy, Arrival::Generated)),
             Ok(Output::Light(l)) => self.ready_lights.push((l, done.busy)),
             Ok(Output::Mesh(m)) => {
                 self.forget_outstanding(m.pos, m.epoch);
@@ -1076,17 +1216,18 @@ impl Streamer {
     fn apply_columns(&mut self, world: &mut World) {
         let n = self.ready_columns.len().min(self.cfg.budget.columns);
         let batch: Vec<_> = self.ready_columns.drain(..n).collect();
-        for (ticket, col, gc, busy, restored) in batch {
+        for (ticket, col, gc, busy, arrival) in batch {
             let current = self.columns.get(&col).map(|c| c.state);
             if current != Some(ColumnState::Generating { ticket }) {
                 self.stats.stale_dropped += 1;
-                // A stale restored entry needs nothing: `saved` still holds
-                // the edits (a newer request queued its own copy).
+                // A stale restored entry needs nothing: the store still
+                // holds the edits (a newer request queued its own copy).
                 continue;
             }
-            if restored {
-                self.saved.remove(&col);
-            }
+            // The store decides `unsaved` now: a write failing since the
+            // lookup turned a clean entry `Unsaved` (its only copy).
+            let restored_unsaved =
+                matches!(arrival, Arrival::Memory { .. }) && self.store.restored(col);
             let mut dense = 0;
             for (cy, chunk) in gc.chunks.into_iter().enumerate() {
                 dense += chunk.as_dense().is_some() as u8;
@@ -1120,14 +1261,38 @@ impl Streamer {
             let c = self.columns.get_mut(&col).expect("checked above");
             c.state = ColumnState::Loaded;
             c.load_epoch = world.epoch();
+            c.saved_epoch = world.epoch();
+            c.unsaved = arrival == Arrival::Memory { unsaved: true } || restored_unsaved;
+            if c.unsaved {
+                self.unsaved_cols.insert(col);
+            }
+            let regenerated = std::mem::take(&mut c.regenerated);
             c.loaded_neighbours = own;
             c.lit_neighbours = lit;
             c.light = LightState::Needed;
             c.dense = dense;
             c.mesh = [MeshState::Needed; COLUMN_CHUNKS];
-            if !restored {
-                self.stats.columns_generated += 1;
-                self.stats.gen_ns += busy.as_nanos() as u64;
+            match arrival {
+                Arrival::Generated => {
+                    self.stats.columns_generated += 1;
+                    self.stats.gen_ns += busy.as_nanos() as u64;
+                }
+                Arrival::Memory { .. } => self.stats.columns_from_memory += 1,
+                Arrival::Disk => self.stats.columns_from_disk += 1,
+            }
+            if regenerated {
+                // Neighbours were lit (and meshed) against this column's
+                // stored blocks, which are gone: relight them urgently.
+                for d in NEIGHBOURS {
+                    let n = ColumnPos(col.0 + d);
+                    if let Some(nc) = self.columns.get_mut(&n)
+                        && nc.is_loaded()
+                        && matches!(nc.light, LightState::Lit | LightState::Stale)
+                    {
+                        nc.light = LightState::Stale;
+                        self.urgent_light.push(n);
+                    }
+                }
             }
             self.idle = false;
         }
@@ -1423,24 +1588,43 @@ impl Streamer {
             c.light_ticket = job.epoch;
             jobs.push((Job::Light(job), lane));
         } else if cand.kind == 2 {
+            let lookup = self.store.lookup(col);
+            if matches!(lookup, Lookup::Disk) && !self.store.can_load() {
+                // Too many disk loads queued: stays absent, the next scan
+                // asks again.
+                return;
+            }
             let ticket = self.next_ticket;
             self.next_ticket += 1;
             let mut column = Column::generating(ticket);
-            if let Some(chunks) = self.saved.get(&col).cloned() {
-                // An edited column comes back from the store, no job. The
-                // store keeps it until `apply_columns` inserts it: swept away
-                // and wanted again before that, it must restore again, not
-                // regenerate (that lost the edits).
-                column.modified = true;
-                self.columns.insert(col, column);
-                self.ready_columns.push((
-                    ticket,
-                    col,
-                    GeneratedColumn { chunks },
-                    Duration::ZERO,
-                    true,
-                ));
-                return;
+            match lookup {
+                Lookup::Memory { chunks, clean } => {
+                    // An edited column comes back from the store, no job.
+                    // The store keeps it until `apply_columns` inserts it
+                    // (or its write is acknowledged): swept away and wanted
+                    // again before that, it must restore again, not
+                    // regenerate (that lost the edits).
+                    column.modified = true;
+                    column.source = Source::Memory;
+                    self.columns.insert(col, column);
+                    self.ready_columns.push((
+                        ticket,
+                        col,
+                        GeneratedColumn { chunks },
+                        Duration::ZERO,
+                        Arrival::Memory { unsaved: !clean },
+                    ));
+                    return;
+                }
+                Lookup::Disk => {
+                    // Not generated: the I/O thread answers with `ticket`.
+                    column.modified = true;
+                    column.source = Source::Disk;
+                    self.columns.insert(col, column);
+                    self.store.load(col, ticket);
+                    return;
+                }
+                Lookup::Generate => {}
             }
             self.columns.insert(col, column);
             jobs.push((
@@ -1599,6 +1783,151 @@ impl Streamer {
         }
     }
 
+    /// Handles finished I/O: loaded columns join `ready_columns` under their
+    /// ticket (stale ones are dropped), corrupt ones are generated with the
+    /// same ticket, and acknowledged writes leave the store's memory.
+    pub fn poll_io(&mut self) {
+        if !self.store.has_io() {
+            return;
+        }
+        let mut done = std::mem::take(&mut self.io_done);
+        self.store.poll(&mut done);
+        for d in done.drain(..) {
+            match d {
+                IoDone::Loaded {
+                    col,
+                    ticket,
+                    result,
+                    micros,
+                } => {
+                    self.load_samples.push(micros);
+                    self.store.load_done(col, result.as_ref().map(|_| ()));
+                    let current = self
+                        .columns
+                        .get(&col)
+                        .is_some_and(|c| c.state == ColumnState::Generating { ticket });
+                    match result {
+                        Ok(chunks) if current => self.ready_columns.push((
+                            ticket,
+                            col,
+                            GeneratedColumn { chunks },
+                            Duration::ZERO,
+                            Arrival::Disk,
+                        )),
+                        Ok(_) => self.stats.stale_dropped += 1,
+                        Err(e) => {
+                            if !current {
+                                continue;
+                            }
+                            log::warn!(
+                                "column {:?} couldn't be loaded ({e:?}); regenerating it",
+                                col.0
+                            );
+                            self.stats.disk_fallbacks += 1;
+                            let c = self.columns.get_mut(&col).expect("current");
+                            c.source = Source::Generated;
+                            c.modified = false;
+                            c.regenerated = true;
+                            self.pool.submit_batch([(
+                                Job::Generate {
+                                    ticket,
+                                    col,
+                                    source: self.source.clone(),
+                                },
+                                Lane::Interactive,
+                            )]);
+                        }
+                    }
+                    self.idle = false;
+                }
+                IoDone::Saved { col, seq } => self.store.saved(col, seq),
+                IoDone::SaveFailed { col, seq, err } => {
+                    let loaded = self.columns.get(&col).is_some_and(Column::is_loaded);
+                    log::error!("saving column {:?} failed: {err}", col.0);
+                    if self.store.save_failed(col, seq, loaded)
+                        && let Some(c) = self.columns.get_mut(&col)
+                    {
+                        // The loaded column holds the same or newer blocks:
+                        // it is the copy to save next time.
+                        c.unsaved = true;
+                        self.unsaved_cols.insert(col);
+                    }
+                }
+                IoDone::MetaFailed(e) => log::error!("saving world.meta failed: {e}"),
+                IoDone::Flushed(_) => {}
+                IoDone::RegionWritten {
+                    encode_us,
+                    write_us,
+                    bytes,
+                } => self.region_samples.push((encode_us, write_us, bytes)),
+            }
+        }
+        self.io_done = done;
+    }
+
+    /// Autosave: hands every loaded dirty column's chunks (8 `Arc` clones
+    /// each) to the store, which writes them on the I/O thread, and retries
+    /// failed writes. Returns the columns sent. Later edits copy the
+    /// snapshotted chunks (`Arc::make_mut`), so the write is consistent.
+    /// No-op without a world directory.
+    pub fn snapshot_dirty(&mut self, world: &World) -> usize {
+        if !self.store.has_io() {
+            return 0;
+        }
+        let mut cands: Vec<ColumnPos> = world
+            .edited_columns()
+            .chain(self.unsaved_cols.iter().copied())
+            .collect();
+        cands.sort_unstable();
+        cands.dedup();
+        let mut n = 0;
+        for col in cands {
+            let Some(c) = self.columns.get_mut(&col) else {
+                continue;
+            };
+            if !c.is_loaded() || !c.dirty(world, col) {
+                continue;
+            }
+            let chunks: Option<Vec<Arc<Chunk>>> = (0..COLUMN_CHUNKS as i32)
+                .map(|cy| world.chunk_arc(col.chunk(cy)).cloned())
+                .collect();
+            let Some(Ok(chunks)) = chunks.map(<[Arc<Chunk>; COLUMN_CHUNKS]>::try_from) else {
+                debug_assert!(false, "{col:?} loaded without its chunks");
+                continue;
+            };
+            c.saved_epoch = world.epoch();
+            c.unsaved = false;
+            self.unsaved_cols.remove(&col);
+            self.store.store(col, chunks, self.sim_tick);
+            self.stats.saves_sent += 1;
+            n += 1;
+        }
+        self.store.retry_unsaved(self.sim_tick);
+        n
+    }
+
+    /// Unloads everything (reload, close): dirty columns go to the store
+    /// like any unload; queued work is dropped and in-flight results are
+    /// stale. The store keeps its entries.
+    pub fn unload_all(&mut self, world: &mut World, sink: &mut impl MeshSink) {
+        let mut cols: Vec<ColumnPos> = self.columns.keys().copied().collect();
+        cols.sort_unstable();
+        for col in cols {
+            self.unload(col, world, sink);
+        }
+        self.pool.retain_queued(|_| false);
+        self.ready_columns.clear();
+        self.ready_meshes.clear();
+        self.ready_lights.clear();
+        self.urgent.clear();
+        self.urgent_inflight.clear();
+        self.urgent_light.clear();
+        self.outstanding.clear();
+        self.center = None;
+        self.idle = false;
+        self.update_stats(world);
+    }
+
     fn forget_outstanding(&mut self, pos: ChunkPos, epoch: u64) {
         if let Some(v) = self.outstanding.get_mut(&pos) {
             v.retain(|&(_, e)| e != epoch);
@@ -1622,7 +1951,10 @@ impl Streamer {
         s.in_flight = self.pool.in_flight();
         s.ready = self.ready_columns.len() + self.ready_meshes.len() + self.ready_lights.len();
         s.busy_ns = self.pool.busy_ns_total();
-        s.saved_columns = self.saved.len();
+        s.saved_columns = self.store.len();
+        s.disk_loads_in_flight = self.store.loads_in_flight();
+        s.saves_pending = self.store.saves_pending();
+        s.unsaved_columns = self.store.unsaved() + self.unsaved_cols.len();
         s.block_bytes = (s.dense_chunks * CHUNK_VOLUME) as u64
             + (s.loaded_chunks * size_of::<Chunk>()) as u64
             + world.capacity() as u64 * 24;
@@ -2468,7 +2800,7 @@ mod tests {
             col,
             TestGen.generate_column(col, &mut GenScratch::default()),
             Duration::ZERO,
-            false,
+            Arrival::Generated,
         ));
         s.apply_columns(&mut w);
         let p = IVec3::new(5, 40, 5);
@@ -2545,5 +2877,539 @@ mod tests {
         assert!(s.columns[&ColumnPos::of_block(p.x, p.z)].modified);
         assert_eq!(s.stats().saved_columns, 0);
         assert_consistent(&s, &w, &sink, &view);
+    }
+
+    // ---- Persistence with a world directory (Phase 5b) ----
+
+    use crate::save::WorldDir;
+    use crate::save::atomic::tests::temp_dir;
+    use crate::save::store::MemState;
+    use std::sync::Mutex;
+
+    /// `LitGen`, counting generations per column.
+    #[derive(Default)]
+    struct Counting {
+        calls: Mutex<FxHashMap<ColumnPos, u32>>,
+    }
+    impl ColumnSource for Counting {
+        fn generate_column(&self, col: ColumnPos, g: &mut GenScratch) -> GeneratedColumn {
+            *self.calls.lock().unwrap().entry(col).or_default() += 1;
+            LitGen.generate_column(col, g)
+        }
+    }
+
+    fn disk_streamer(dir: &std::path::Path, counter: Arc<dyn ColumnSource>) -> Streamer {
+        let (wd, _) = WorldDir::open(dir, 1, false).unwrap();
+        Streamer::new(StreamConfig::new(3, 2), counter, 2).with_store(wd.into_store().unwrap())
+    }
+
+    /// Autosave-style save: snapshot, wait for the I/O thread, take acks.
+    fn save_now(s: &mut Streamer, w: &World) -> usize {
+        let n = s.snapshot_dirty(w);
+        s.store_mut()
+            .flush_blocking(Duration::from_secs(10))
+            .unwrap();
+        s.poll_io();
+        n
+    }
+
+    /// Blocks and effective light of every chunk of the 5×5 columns
+    /// around `centre`.
+    type ColumnDump = Vec<(ChunkPos, Vec<Block>, Vec<(u8, u8)>)>;
+    fn dump(w: &World, centre: ColumnPos) -> ColumnDump {
+        let mut out = Vec::new();
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                let col = ColumnPos(centre.0 + IVec2::new(dx, dz));
+                for cy in 0..COLUMN_CHUNKS as i32 {
+                    let pos = col.chunk(cy);
+                    let c = w.chunk(pos).unwrap();
+                    let l = w.light(pos).unwrap();
+                    let blocks: Vec<Block> = (0..CHUNK_VOLUME).map(|i| c.get_index(i)).collect();
+                    let light = blocks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &b)| l.effective(b, i))
+                        .collect();
+                    out.push((pos, blocks, light));
+                }
+            }
+        }
+        out
+    }
+
+    fn region_file(dir: &std::path::Path, col: ColumnPos) -> std::path::PathBuf {
+        let r = crate::save::region::RegionPos::of(col);
+        dir.join("region").join(r.file_name())
+    }
+
+    /// Edits of every kind, saved, everything dropped, reopened: blocks and
+    /// light come back identical (and exact), the edited columns come from
+    /// disk without generation, and clean reloaded columns aren't
+    /// rewritten.
+    #[test]
+    fn reload_is_equivalent() {
+        let dir = temp_dir("reload");
+        let view = view_at(16.0, 16.0, 0.0);
+        let before;
+        {
+            let counter = Arc::new(Counting::default());
+            let mut s = disk_streamer(&dir, counter);
+            let mut w = World::streamed();
+            let mut sink = Sink::default();
+            s.settle(&mut w, &view, &mut sink);
+            // Surface, a chunk-corner fill, glowstone in a cave pocket, a
+            // sealed shaft.
+            fill(
+                &mut s,
+                &mut w,
+                &mut sink,
+                [IVec3::new(5, 41, 5)],
+                Block::Log,
+            );
+            fill(
+                &mut s,
+                &mut w,
+                &mut sink,
+                (30..34).flat_map(|x| (30..34).map(move |z| IVec3::new(x, 40, z))),
+                Block::Sand,
+            );
+            fill(
+                &mut s,
+                &mut w,
+                &mut sink,
+                [IVec3::new(1, 31, 0)],
+                Block::Glowstone,
+            );
+            dig(&mut s, &mut w, &mut sink, 8..9, 20..44);
+            fill(
+                &mut s,
+                &mut w,
+                &mut sink,
+                [IVec3::new(8, 43, 10)],
+                Block::Stone,
+            );
+            s.settle(&mut w, &view, &mut sink);
+            assert_light_exact(&s, &w, &view);
+            before = dump(&w, ColumnPos::new(0, 0));
+            let n = save_now(&mut s, &w);
+            assert!(n >= 3, "{n} columns saved");
+            assert_eq!(s.stats().saves_pending, 0);
+            s.unload_all(&mut w, &mut sink);
+            assert!(sink.meshes.is_empty());
+            assert_eq!(
+                s.stats().saves_sent as usize,
+                n,
+                "clean columns aren't stored"
+            );
+        }
+        let file = region_file(&dir, ColumnPos::new(0, 0));
+        let bytes = std::fs::read(&file).unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let counter = Arc::new(Counting::default());
+        let mut s = disk_streamer(&dir, counter.clone());
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(
+            dump(&w, ColumnPos::new(0, 0)),
+            before,
+            "blocks and light identical"
+        );
+        assert_light_exact(&s, &w, &view);
+        assert_consistent(&s, &w, &sink, &view);
+        let edited = ColumnPos::of_block(5, 5);
+        assert_eq!(s.columns[&edited].source, Source::Disk);
+        assert!(s.stats().columns_from_disk >= 3);
+        let calls = counter.calls.lock().unwrap();
+        assert_eq!(
+            calls.get(&edited),
+            None,
+            "a column loaded from disk is never generated"
+        );
+        drop(calls);
+        // Clean reloaded columns aren't rewritten.
+        assert_eq!(save_now(&mut s, &w), 0);
+        s.unload_all(&mut w, &mut sink);
+        s.store_mut()
+            .flush_blocking(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(s.stats().saves_sent, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), mtime);
+    }
+
+    /// A write held up on the I/O thread: the column unloads and is wanted
+    /// again before the write lands; it comes back from memory, not from
+    /// generation or a half-written disk.
+    #[test]
+    fn write_in_flight_then_reload_reads_memory() {
+        let dir = temp_dir("inflight");
+        let mut s = disk_streamer(&dir, Arc::new(LitGen));
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        s.store().io().unwrap().set_paused(true);
+        let p = IVec3::new(5, 41, 5);
+        fill(&mut s, &mut w, &mut sink, [p], Block::Log);
+        let col = ColumnPos::of_block(p.x, p.z);
+        let far = view_at(16.0 + 32.0 * 20.0, 16.0, 0.0);
+        s.settle(&mut w, &far, &mut sink);
+        assert!(matches!(s.store().state(col), Some(MemState::InFlight(_))));
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(s.columns[&col].source, Source::Memory);
+        assert!(
+            !s.columns[&col].unsaved,
+            "a write of these blocks is in flight"
+        );
+        assert_eq!(w.get_block(p), Block::Log);
+        s.store().io().unwrap().set_paused(false);
+        s.store_mut()
+            .flush_blocking(Duration::from_secs(10))
+            .unwrap();
+        s.poll_io();
+        assert_eq!(s.store().state(col), None, "acknowledged");
+        assert_light_exact(&s, &w, &view);
+    }
+
+    /// A newer save of a column keeps its entry when the older one is
+    /// acknowledged.
+    #[test]
+    fn ack_of_older_seq_keeps_newer_entry() {
+        let dir = temp_dir("seq");
+        let (wd, _) = WorldDir::open(&dir, 1, false).unwrap();
+        let mut st = wd.into_store().unwrap();
+        st.io().unwrap().set_paused(true);
+        let col = ColumnPos::new(2, -3);
+        let chunks = || std::array::from_fn(|_| Arc::new(Chunk::uniform(Block::Stone)));
+        st.store(col, chunks(), 1);
+        st.store(col, chunks(), 2);
+        assert_eq!(st.state(col), Some(MemState::InFlight(2)));
+        st.saved(col, 1);
+        assert_eq!(st.state(col), Some(MemState::InFlight(2)), "kept");
+        assert!(st.contains(col));
+        st.saved(col, 2);
+        assert_eq!(st.state(col), None);
+        assert!(matches!(st.lookup(col), Lookup::Disk));
+        st.io().unwrap().set_paused(false);
+    }
+
+    /// A failed write leaves the loaded column `unsaved`; the next autosave
+    /// writes it.
+    #[test]
+    fn save_failure_marks_unsaved_and_retries() {
+        let dir = temp_dir("fail");
+        let mut s = disk_streamer(&dir, Arc::new(LitGen));
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        let p = IVec3::new(5, 41, 5);
+        fill(&mut s, &mut w, &mut sink, [p], Block::Log);
+        let col = ColumnPos::of_block(p.x, p.z);
+        s.store().io().unwrap().set_fail_writes(true);
+        assert_eq!(save_now(&mut s, &w), 1);
+        assert!(s.columns[&col].unsaved);
+        assert!(!region_file(&dir, col).exists());
+        assert!(s.columns[&col].dirty(&w, col));
+        s.store().io().unwrap().set_fail_writes(false);
+        assert_eq!(save_now(&mut s, &w), 1, "retried");
+        assert!(!s.columns[&col].unsaved);
+        assert!(region_file(&dir, col).exists());
+        // Unloaded while a write fails: the entry stays `Unsaved` and is
+        // retried by the next autosave.
+        fill(&mut s, &mut w, &mut sink, [p], Block::Lamp);
+        s.store().io().unwrap().set_fail_writes(true);
+        let far = view_at(16.0 + 32.0 * 20.0, 16.0, 0.0);
+        s.settle(&mut w, &far, &mut sink);
+        s.store_mut()
+            .flush_blocking(Duration::from_secs(10))
+            .unwrap();
+        s.poll_io();
+        assert_eq!(s.store().state(col), Some(MemState::Unsaved));
+        s.store().io().unwrap().set_fail_writes(false);
+        save_now(&mut s, &w);
+        assert_eq!(s.store().state(col), None);
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(w.get_block(p), Block::Lamp);
+        assert_eq!(s.columns[&col].source, Source::Disk);
+    }
+
+    /// A write failing after the column was looked up in memory (clean,
+    /// write in flight) but before it is inserted: the column must come
+    /// back `unsaved` (the store's entry was its only copy), so the edit is
+    /// saved later instead of vanishing on the next unload.
+    #[test]
+    fn save_failing_between_lookup_and_insert_keeps_the_edit() {
+        let dir = temp_dir("failbetween");
+        let mut s = disk_streamer(&dir, Arc::new(LitGen));
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        let p = IVec3::new(5, 41, 5);
+        fill(&mut s, &mut w, &mut sink, [p], Block::Log);
+        let col = ColumnPos::of_block(p.x, p.z);
+        fn io(s: &Streamer) -> &crate::save::io::SaveIo {
+            s.store().io().unwrap()
+        }
+        io(&s).set_fail_writes(true);
+        io(&s).set_paused(true);
+        let far = view_at(16.0 + 32.0 * 20.0, 16.0, 0.0);
+        s.settle(&mut w, &far, &mut sink);
+        assert!(matches!(s.store().state(col), Some(MemState::InFlight(_))));
+        // Back, one tick at a time, until the column is queued from memory.
+        for _ in 0..100 {
+            s.tick(&mut w, &view, &mut sink);
+            if s.columns.get(&col).is_some_and(|c| !c.is_loaded()) {
+                break;
+            }
+        }
+        assert_eq!(s.columns[&col].source, Source::Memory);
+        assert!(!s.columns[&col].is_loaded(), "queued, not inserted yet");
+        // The write fails now; its result is taken by the next tick's
+        // `poll_io`, right before the insert.
+        io(&s).set_paused(false);
+        s.store_mut()
+            .flush_blocking(Duration::from_secs(10))
+            .unwrap();
+        s.tick(&mut w, &view, &mut sink);
+        assert!(s.columns[&col].is_loaded());
+        assert!(s.columns[&col].unsaved, "its only copy is the loaded one");
+        assert_eq!(s.store().state(col), None);
+        assert_eq!(s.unsaved_count(), 1);
+        io(&s).set_fail_writes(false);
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(save_now(&mut s, &w), 1, "the next save writes it");
+        s.settle(&mut w, &far, &mut sink);
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(w.get_block(p), Block::Log);
+        assert_eq!(s.columns[&col].source, Source::Disk);
+    }
+
+    /// A region file that exists but can't be read is never treated as
+    /// empty: saves to it fail (kept in memory), its stored columns stay
+    /// indexed, and its bytes survive untouched.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_region_is_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("unreadable");
+        let view = view_at(16.0, 16.0, 0.0);
+        let (a, b) = (IVec3::new(5, 41, 5), IVec3::new(9, 41, 40));
+        {
+            let mut s = disk_streamer(&dir, Arc::new(LitGen));
+            let mut w = World::streamed();
+            let mut sink = Sink::default();
+            s.settle(&mut w, &view, &mut sink);
+            fill(&mut s, &mut w, &mut sink, [a, b], Block::Log);
+            assert_eq!(save_now(&mut s, &w), 2);
+            s.unload_all(&mut w, &mut sink);
+        }
+        let file = region_file(&dir, ColumnPos::of_block(a.x, a.z));
+        let original = std::fs::read(&file).unwrap();
+        let set_mode =
+            |m: u32| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(m)).unwrap();
+        set_mode(0o000);
+        if std::fs::read(&file).is_ok() {
+            // Running as root: permissions don't stop reads.
+            set_mode(0o644);
+            return;
+        }
+        {
+            let (wd, _) = WorldDir::open(&dir, 1, false).unwrap();
+            assert_eq!(wd.unreadable.len(), 1);
+            let mut s = Streamer::new(StreamConfig::new(3, 2), Arc::new(LitGen), 2)
+                .with_store(wd.into_store().unwrap());
+            let mut w = World::streamed();
+            let mut sink = Sink::default();
+            s.settle(&mut w, &view, &mut sink);
+            let c = IVec3::new(12, 41, 12);
+            fill(&mut s, &mut w, &mut sink, [c], Block::Glowstone);
+            save_now(&mut s, &w);
+            save_now(&mut s, &w);
+            assert!(s.unsaved_count() >= 1, "kept, not written");
+            s.unload_all(&mut w, &mut sink);
+            s.store_mut()
+                .flush_blocking(Duration::from_secs(10))
+                .unwrap();
+            s.poll_io();
+            assert!(s.unsaved_count() >= 1);
+        }
+        set_mode(0o644);
+        assert_eq!(std::fs::read(&file).unwrap(), original, "untouched");
+        assert!(!crate::save::atomic::with_suffix(&file, ".bak").exists());
+        // Readable again: the stored edits load.
+        let mut s = disk_streamer(&dir, Arc::new(LitGen));
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(w.get_block(a), Block::Log);
+        assert_eq!(w.get_block(b), Block::Log);
+    }
+
+    /// A flipped byte in a stored payload: the column regenerates (the edit
+    /// is lost, never a crash), its neighbours are relit exactly, the
+    /// region is copied aside with the original bytes, and the other stored
+    /// column of the region still loads.
+    #[test]
+    fn corrupt_payload_regenerates_and_relights_neighbours() {
+        use crate::save::region::{RegionPos, parse_region};
+        let dir = temp_dir("corrupt");
+        let view = view_at(16.0, 16.0, 0.0);
+        let (a, b) = (IVec3::new(5, 41, 5), IVec3::new(37, 41, 5));
+        {
+            let mut s = disk_streamer(&dir, Arc::new(LitGen));
+            let mut w = World::streamed();
+            let mut sink = Sink::default();
+            s.settle(&mut w, &view, &mut sink);
+            // A glowstone at the surface lights the neighbouring column.
+            fill(
+                &mut s,
+                &mut w,
+                &mut sink,
+                [IVec3::new(31, 41, 5)],
+                Block::Glowstone,
+            );
+            fill(&mut s, &mut w, &mut sink, [a], Block::Log);
+            fill(&mut s, &mut w, &mut sink, [b], Block::Log);
+            save_now(&mut s, &w);
+        }
+        let col = ColumnPos::of_block(a.x, a.z);
+        let file = region_file(&dir, col);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let original = bytes.clone();
+        let r = RegionPos::of(col);
+        let (f, _) = parse_region(r, &bytes).unwrap();
+        assert!(f.entries.len() >= 2);
+        // The last byte of column (0, 0)'s payload: entries are contiguous
+        // in index order, and index 0 comes first.
+        let first_len = f.entries[&RegionPos::index(col)].data.len();
+        let data_start = 24 + 32 * f.entries.len() + 4;
+        bytes[data_start + first_len - 1] ^= 0x55;
+        std::fs::write(&file, &bytes).unwrap();
+
+        let mut s = disk_streamer(&dir, Arc::new(LitGen));
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(s.columns[&col].source, Source::Generated);
+        assert_eq!(s.stats().disk_fallbacks, 1);
+        assert_ne!(w.get_block(a), Block::Log, "regenerated");
+        assert_eq!(w.get_block(b), Block::Log, "the other column still loads");
+        assert_light_exact(&s, &w, &view);
+        assert_consistent(&s, &w, &sink, &view);
+        let aside: Vec<_> = std::fs::read_dir(dir.join("region"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(
+            std::fs::read(aside[0].path()).unwrap(),
+            bytes,
+            "kept as found"
+        );
+        assert_ne!(bytes, original);
+    }
+
+    /// A region with a garbage header is set aside at open; its columns
+    /// generate.
+    #[test]
+    fn corrupt_header_set_aside() {
+        let dir = temp_dir("corrupt-header");
+        let view = view_at(16.0, 16.0, 0.0);
+        let p = IVec3::new(5, 41, 5);
+        {
+            let mut s = disk_streamer(&dir, Arc::new(LitGen));
+            let mut w = World::streamed();
+            let mut sink = Sink::default();
+            s.settle(&mut w, &view, &mut sink);
+            fill(&mut s, &mut w, &mut sink, [p], Block::Log);
+            save_now(&mut s, &w);
+        }
+        let file = region_file(&dir, ColumnPos::new(0, 0));
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[0] = b'Z';
+        std::fs::write(&file, &bytes).unwrap();
+        let mut s = disk_streamer(&dir, Arc::new(LitGen));
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        s.settle(&mut w, &view, &mut sink);
+        assert_eq!(s.columns[&ColumnPos::new(0, 0)].source, Source::Generated);
+        assert_ne!(w.get_block(p), Block::Log);
+        assert!(!file.exists());
+        assert_light_exact(&s, &w, &view);
+    }
+
+    /// An edit after a snapshot makes the column dirty again (edit epochs
+    /// are strictly newer than any epoch read before).
+    #[test]
+    fn edit_after_snapshot_is_dirty() {
+        let dir = temp_dir("dirty");
+        let mut s = disk_streamer(&dir, Arc::new(LitGen));
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        let col = ColumnPos::new(0, 0);
+        assert!(!s.columns[&col].dirty(&w, col));
+        let before = w.epoch();
+        fill(
+            &mut s,
+            &mut w,
+            &mut sink,
+            [IVec3::new(5, 41, 5)],
+            Block::Log,
+        );
+        assert!(w.last_edit_epoch(col) > before);
+        assert!(s.columns[&col].dirty(&w, col));
+        assert_eq!(save_now(&mut s, &w), 1);
+        assert!(!s.columns[&col].dirty(&w, col));
+        assert_eq!(save_now(&mut s, &w), 0);
+        fill(
+            &mut s,
+            &mut w,
+            &mut sink,
+            [IVec3::new(6, 41, 5)],
+            Block::Log,
+        );
+        assert!(s.columns[&col].dirty(&w, col));
+    }
+
+    /// The snapshot is what gets written, even if the column is edited
+    /// again before the I/O thread runs (copy-on-write).
+    #[test]
+    fn autosave_snapshot_is_consistent_under_copy_on_write() {
+        use crate::save::codec::{decode_column, decompress};
+        use crate::save::region::{RegionPos, parse_region};
+        let dir = temp_dir("cow");
+        let mut s = disk_streamer(&dir, Arc::new(LitGen));
+        let mut w = World::streamed();
+        let mut sink = Sink::default();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        let p = IVec3::new(5, 41, 5);
+        fill(&mut s, &mut w, &mut sink, [p], Block::Log);
+        s.store().io().unwrap().set_paused(true);
+        assert_eq!(s.snapshot_dirty(&w), 1);
+        fill(&mut s, &mut w, &mut sink, [p], Block::Glowstone);
+        s.store().io().unwrap().set_paused(false);
+        s.store_mut()
+            .flush_blocking(Duration::from_secs(10))
+            .unwrap();
+        let col = ColumnPos::of_block(p.x, p.z);
+        let r = RegionPos::of(col);
+        let (f, bad) = parse_region(r, &std::fs::read(region_file(&dir, col)).unwrap()).unwrap();
+        assert!(bad.is_empty());
+        let e = &f.entries[&RegionPos::index(col)];
+        let chunks =
+            decode_column(&decompress(e.codec, &e.data, e.raw_len as usize).unwrap()).unwrap();
+        let (cp, l) = crate::chunk::split(p);
+        assert_eq!(chunks[cp.0.y as usize].get(l), Block::Log, "the snapshot");
+        assert_eq!(w.get_block(p), Block::Glowstone, "the world moved on");
+        assert!(s.columns[&col].dirty(&w, col));
     }
 }

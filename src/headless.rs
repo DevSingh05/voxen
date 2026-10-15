@@ -8,14 +8,14 @@ use anyhow::{Context, bail};
 
 use crate::atmosphere::fog_range;
 use crate::camera::{CamPose, Camera};
-use crate::cli::{Scene, WorldOpts};
+use crate::cli::{SaveOpts, Scene, WorldOpts};
 use crate::frame_log::FrameRing;
 use crate::mesh::{MeshStats, build_meshes};
 use crate::renderer::{
     Environment, FrameInfo, Renderer, RendererSink, WorldOverlay, device_descriptor,
 };
-use crate::script::{Actions, Expect, Line, Step, TimeCmd, parse_script};
-use crate::session::{FrameReport, Session, Spawn};
+use crate::script::{Actions, Expect, Line, SourceKind, Step, TimeCmd, parse_script};
+use crate::session::{FrameReport, SAVE_FLUSH_TIMEOUT, SaveState, Session, Spawn};
 use crate::sim::Command;
 use crate::sim::time::{DAY_TICKS, DayClock, HEADLESS_START};
 use crate::stream::{StreamConfig, StreamView, Streamer, reserve_quads_for};
@@ -160,6 +160,7 @@ pub fn headless_environment(opts: &WorldOpts) -> Environment {
     Environment {
         time: opts.time.unwrap_or(HEADLESS_START),
         settings: opts.gfx,
+        ..Environment::default()
     }
 }
 
@@ -210,9 +211,24 @@ pub struct StreamSession {
 
 impl StreamSession {
     pub fn new(gpu: &Gpu, width: u32, height: u32, opts: WorldOpts) -> Self {
+        Self::with_store(gpu, width, height, opts, None)
+    }
+
+    /// Like [`Self::new`], streaming through a world directory's store
+    /// (`opts.seed` must be the world's).
+    pub fn with_store(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        opts: WorldOpts,
+        store: Option<crate::save::store::ColumnStore>,
+    ) -> Self {
         let workers = WorkerPool::default_workers();
         let source = Arc::new(Generator::new(opts.seed));
-        let streamer = Streamer::new(StreamConfig::new(opts.radius, workers), source, workers);
+        let mut streamer = Streamer::new(StreamConfig::new(opts.radius, workers), source, workers);
+        if let Some(store) = store {
+            streamer = streamer.with_store(store);
+        }
         let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
         renderer.set_atmosphere(fog_range(opts.radius));
         renderer.reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(opts.radius));
@@ -267,19 +283,37 @@ pub fn screenshot(
     path: &str,
     pose: Option<CamPose>,
     scene: Scene,
-    opts: WorldOpts,
+    mut opts: WorldOpts,
+    save: &SaveOpts,
 ) -> anyhow::Result<()> {
     const WIDTH: u32 = 1280;
     const HEIGHT: u32 = 720;
     let gpu = Gpu::new(false)?;
+    // With --world: its seed, and (without --cam) its player's view.
+    let opened = SaveState::open(save, &opts)?;
+    let mut saved_pose = None;
+    let store = opened.map(|(store, st)| {
+        opts.seed = st.meta.seed;
+        saved_pose = st.meta.player.map(|p| CamPose {
+            pos: p.feet + glam::DVec3::Y * crate::sim::player::EYE,
+            yaw_deg: p.yaw.to_degrees(),
+            pitch_deg: p.pitch.to_degrees(),
+        });
+        store
+    });
     let generator = Generator::new(opts.seed);
-    let camera = Camera::from_pose(pose.unwrap_or_else(|| default_pose(scene, &generator)));
+    let camera = Camera::from_pose(
+        pose.or(saved_pose)
+            .unwrap_or_else(|| default_pose(scene, &generator)),
+    );
 
     let mut session;
     let mut static_renderer;
+    let env = headless_environment(&opts);
+    let mut overlay = WorldOverlay::default();
     let renderer: &mut Renderer = match scene {
         Scene::Stream => {
-            session = StreamSession::new(&gpu, WIDTH, HEIGHT, opts);
+            session = StreamSession::with_store(&gpu, WIDTH, HEIGHT, opts, store);
             let view = session.view(&camera);
             let t = Instant::now();
             session.settle(&gpu, &view);
@@ -299,6 +333,7 @@ pub fn screenshot(
                     st.rejected
                 );
             }
+            overlay.underwater = eye_overlay(&session.world, &camera, env, &mut session.renderer);
             &mut session.renderer
         }
         Scene::Big | Scene::Phase1 => {
@@ -308,12 +343,13 @@ pub fn screenshot(
             let mut world = build_scene(scene, &generator);
             world.set_mesh_opts(opts.gfx.mesh_opts());
             upload_world(&mut static_renderer, &gpu.device, &gpu.queue, &world);
+            overlay.underwater = eye_overlay(&world, &camera, env, &mut static_renderer);
             &mut static_renderer
         }
     };
 
     let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT);
-    let info = render_once(&gpu, renderer, &target, &camera);
+    let info = render_once(&gpu, renderer, &target, &camera, &overlay);
     let pixels = target.read_pixels(&gpu.device, &gpu.queue)?;
     image::save_buffer(path, &pixels, WIDTH, HEIGHT, image::ColorType::Rgba8)?;
     log::info!(
@@ -330,12 +366,27 @@ pub fn screenshot(
     Ok(())
 }
 
+/// A screenshot's view from under water gets the play view's underwater
+/// overlay (short fog toward the water colour, lit by the eye's light), as
+/// `--script` shots do; returns whether the eye is under water.
+fn eye_overlay(world: &World, camera: &Camera, mut env: Environment, r: &mut Renderer) -> bool {
+    let under = crate::sim::physics::eye_in_water(world, camera.pos);
+    if under {
+        if let Some((s, b)) = world.light_at(camera.pos.floor().as_ivec3()) {
+            env.eye_light = glam::Vec2::new(s as f32, b as f32);
+        }
+        r.set_environment(&env);
+    }
+    under
+}
+
 /// Records and submits one frame into `target`.
 pub fn render_once(
     gpu: &Gpu,
     renderer: &mut Renderer,
     target: &OffscreenTarget,
     camera: &Camera,
+    overlay: &WorldOverlay,
 ) -> FrameInfo {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let info = renderer.render(
@@ -343,7 +394,7 @@ pub fn render_once(
         &mut encoder,
         &target.view,
         camera,
-        &WorldOverlay::default(),
+        overlay,
         None,
     );
     gpu.queue.submit([encoder.finish()]);
@@ -380,32 +431,84 @@ fn synthetic_frame_ring() -> FrameRing {
 /// settles every tick and shots render the current tick (alpha 1), so two
 /// runs give byte-identical PNGs. Fails (non-zero exit) on the first
 /// `expect` that doesn't hold, naming its line.
-pub fn run_script(path: &str, opts: WorldOpts, ui_scale: Option<u32>) -> anyhow::Result<()> {
-    let src = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-    let steps = parse_script(&src)?;
-    let (mut width, mut height) = (1280u32, 720u32);
-    let gpu = Gpu::new(false)?;
-    let info = gpu.adapter.get_info();
-    let generator = Arc::new(Generator::new(opts.seed));
+/// A script's session: settling every update, paused at `--time` (default
+/// noon), with the world directory if any (its player, tick and clock are
+/// restored; scripts have no autosave timer).
+fn script_session(opts: &WorldOpts, save: &SaveOpts) -> anyhow::Result<Session> {
+    let opened = SaveState::open(save, opts)?;
+    let seed = opened.as_ref().map_or(opts.seed, |(_, st)| st.meta.seed);
+    let generator = Arc::new(Generator::new(seed));
     let (feet, surface) = worldgen::spawn_feet(&generator);
+    let (store, state) = match opened {
+        Some((store, st)) => (Some(store), Some(st)),
+        None => (None, None),
+    };
     let workers = WorkerPool::default_workers();
-    let streamer = Streamer::new(
+    let mut streamer = Streamer::new(
         StreamConfig::new(opts.radius, workers),
         generator.clone(),
         workers,
     );
+    if let Some(store) = store {
+        streamer = streamer.with_store(store);
+    }
     let spawn = Spawn {
         feet,
         surface,
         yaw_deg: worldgen::spawn_pose(&generator).yaw_deg,
         pitch_deg: 0.0,
     };
+    let mut resumed = false;
+    let mut minutes = opts.day_minutes;
+    let state = state.map(|mut st| {
+        st.autosave_ticks = 0;
+        resumed = !st.created;
+        if resumed && !opts.day_minutes_given {
+            minutes = st.meta.day_minutes;
+        }
+        st
+    });
     let mut session = Session::new(streamer, spawn).with_generator(generator);
+    if let Some(st) = state {
+        session = session.with_save(st);
+    }
     session.settle = true;
     session.set_graphics(opts.gfx);
-    // Scripts start paused at `--time` (default noon): stable output.
-    session.sim.day = DayClock::new(opts.time.unwrap_or(HEADLESS_START), opts.day_minutes);
+    // Scripts run paused at `--time` (default noon, or a resumed world's
+    // stored time): stable output.
+    let stored = resumed.then_some(session.sim.day.ticks);
+    let start = opts.time.or(stored).unwrap_or(HEADLESS_START);
+    session.sim.day = DayClock::new(start, minutes);
+    if let Some(t) = stored.filter(|_| opts.time.is_none()) {
+        session.sim.day.ticks = t; // keep the day count too
+    }
     session.sim.day.paused = true;
+    if let Some(st) = &mut session.save {
+        // Not saved: the world keeps its own clock state.
+        st.day_paused_kept = Some(st.meta.day_paused);
+    }
+    Ok(session)
+}
+
+/// Settles the area around a fresh session and stands the player on the
+/// ground (two ticks), as at script start and after `reload`.
+fn script_start(session: &mut Session, aspect: f32, sink: &mut RendererSink) {
+    session.update_view(1.0, aspect, sink, &mut FrameReport::default());
+    run_ticks(session, &Actions::default(), 2, aspect, sink);
+}
+
+pub fn run_script(
+    path: &str,
+    opts: WorldOpts,
+    ui_scale: Option<u32>,
+    save: &SaveOpts,
+) -> anyhow::Result<()> {
+    let src = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    let steps = parse_script(&src)?;
+    let (mut width, mut height) = (1280u32, 720u32);
+    let gpu = Gpu::new(false)?;
+    let info = gpu.adapter.get_info();
+    let mut session = script_session(&opts, save)?;
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
     renderer.set_atmosphere(fog_range(opts.radius));
     renderer.reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(opts.radius));
@@ -427,20 +530,8 @@ pub fn run_script(path: &str, opts: WorldOpts, ui_scale: Option<u32>) -> anyhow:
         };
     }
     let aspect = |w: u32, h: u32| w as f32 / h as f32;
-    session.update_view(
-        1.0,
-        aspect(width, height),
-        sink!(),
-        &mut FrameReport::default(),
-    );
     // Stand on the ground before the first command.
-    run_ticks(
-        &mut session,
-        &Actions::default(),
-        2,
-        aspect(width, height),
-        sink!(),
-    );
+    script_start(&mut session, aspect(width, height), sink!());
 
     for Line { line, step } in steps {
         let a = aspect(width, height);
@@ -523,8 +614,13 @@ pub fn run_script(path: &str, opts: WorldOpts, ui_scale: Option<u32>) -> anyhow:
             Step::F3(on) => show_f3 = on,
             Step::Time(cmd) => match cmd {
                 TimeCmd::Set(t) => session.sim.day.set_time_of_day(t),
-                TimeCmd::Run => session.sim.day.paused = false,
-                TimeCmd::Pause => session.sim.day.paused = true,
+                TimeCmd::Run | TimeCmd::Pause => {
+                    session.sim.day.paused = cmd == TimeCmd::Pause;
+                    // An explicit choice is saved.
+                    if let Some(st) = &mut session.save {
+                        st.day_paused_kept = None;
+                    }
+                }
             },
             Step::Brightness(b) => session.gfx.brightness = b,
             // Both are baked into meshes: remesh (settled like any step).
@@ -603,7 +699,41 @@ pub fn run_script(path: &str, opts: WorldOpts, ui_scale: Option<u32>) -> anyhow:
             Step::Expect(e) => {
                 check(&session, &e).with_context(|| format!("script line {line}: expect failed"))?
             }
+            Step::Save => {
+                if session.save.is_none() {
+                    bail!("script line {line}: save needs --world <dir>");
+                }
+                let n = session
+                    .save(Some(SAVE_FLUSH_TIMEOUT))
+                    .with_context(|| format!("script line {line}: save failed"))?;
+                // Take the acknowledgements (one settled update).
+                session.update_view(1.0, a, sink!(), &mut FrameReport::default());
+                log::info!("script line {line}: saved {n} columns");
+            }
+            Step::Reload => {
+                if session.save.is_none() {
+                    bail!("script line {line}: reload needs --world <dir>");
+                }
+                // Save and drop everything (the lock is released), then
+                // reopen the world from disk.
+                session
+                    .close(sink!())
+                    .with_context(|| format!("script line {line}: saving before reload"))?;
+                drop(session);
+                session = script_session(&opts, save)
+                    .with_context(|| format!("script line {line}: reopening the world"))?;
+                script_start(&mut session, a, sink!());
+                log::info!(
+                    "script line {line}: reloaded {}",
+                    session.save.as_ref().unwrap().dir.display()
+                );
+            }
         }
+    }
+    if session.save.is_some() {
+        session
+            .close(sink!())
+            .context("saving at the end of the script")?;
     }
     println!("script {path}: ok");
     Ok(())
@@ -663,6 +793,22 @@ fn check(s: &Session, e: &Expect) -> anyhow::Result<()> {
             let got = s.world.light_at(pos);
             if got != Some((sky, block)) {
                 bail!("light at {pos} is {got:?} (sky, block), expected ({sky}, {block})");
+            }
+        }
+        Expect::Source(x, z, want) => {
+            let col = crate::chunk::ColumnPos::of_block(x, z);
+            let got = s.streamer.column_source(col);
+            let ok = match (want, got) {
+                (_, None) => false,
+                (SourceKind::Generated, Some(g)) => g == "generated",
+                (SourceKind::Disk, Some(g)) => g == "disk",
+                (SourceKind::Stored, Some(g)) => g == "disk" || g == "memory",
+            };
+            if !ok {
+                bail!(
+                    "column of ({x}, {z}) came from {}, expected {want:?}",
+                    got.unwrap_or("nowhere (not loaded)")
+                );
             }
         }
         Expect::Time(t) => {

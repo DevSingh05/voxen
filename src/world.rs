@@ -568,6 +568,11 @@ impl World {
         Some(out)
     }
 
+    /// Columns edited since they loaded (autosave candidates).
+    pub fn edited_columns(&self) -> impl Iterator<Item = ColumnPos> + '_ {
+        self.edited_columns.keys().copied()
+    }
+
     /// Whether `col` was edited since it loaded, clearing the record (the
     /// streamer calls this as it unloads the column).
     pub fn take_column_edited(&mut self, col: ColumnPos) -> bool {

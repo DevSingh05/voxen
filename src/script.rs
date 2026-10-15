@@ -61,6 +61,18 @@ pub enum Expect {
     Light(IVec3, u8, u8),
     /// Time of day in day ticks (±1).
     Time(f64),
+    /// The column holding block (x, z) is loaded and came from there.
+    Source(i32, i32, SourceKind),
+}
+
+/// Where `expect source` wants a column to come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    Generated,
+    /// The modified-column store: memory or disk (whether an unload write
+    /// was acknowledged yet is timing-dependent).
+    Stored,
+    Disk,
 }
 
 /// The `time` command.
@@ -102,6 +114,10 @@ pub enum Step {
     Ao(bool),
     Leaves(bool),
     Brightness(f32),
+    /// Save the world (`--world`) and wait for the writes.
+    Save,
+    /// Save, drop all loaded state and reopen the world from disk.
+    Reload,
 }
 
 /// A parsed step and its 1-based line number (for error messages).
@@ -309,6 +325,14 @@ fn parse_line(words: &[&str]) -> anyhow::Result<Step> {
                 w => bail!("expected fancy or fast, got {w:?}"),
             })
         }
+        "save" => {
+            argc(0)?;
+            Step::Save
+        }
+        "reload" => {
+            argc(0)?;
+            Step::Reload
+        }
         "brightness" => {
             argc(1)?;
             let b = finite(words[1], "brightness")?;
@@ -345,8 +369,18 @@ fn parse_line(words: &[&str]) -> anyhow::Result<Step> {
                 Some("time") if rest.len() == 1 => {
                     Expect::Time(crate::sim::time::parse_time(rest[0])?)
                 }
+                Some("source") if rest.len() == 3 => Expect::Source(
+                    num(rest[0], "x")?,
+                    num(rest[1], "z")?,
+                    match rest[2] {
+                        "generated" => SourceKind::Generated,
+                        "stored" => SourceKind::Stored,
+                        "disk" => SourceKind::Disk,
+                        w => bail!("expected generated, stored or disk, got {w:?}"),
+                    },
+                ),
                 _ => bail!(
-                    "expect takes: block X Y Z BLOCK | feet X Y Z TOL | target X Y Z|none | mode walk|fly | ground true|false | light X Y Z SKY BLOCK | time T"
+                    "expect takes: block X Y Z BLOCK | feet X Y Z TOL | target X Y Z|none | mode walk|fly | ground true|false | light X Y Z SKY BLOCK | time T | source X Z generated|stored|disk"
                 ),
             };
             Step::Expect(e)
@@ -420,9 +454,18 @@ leaves fast
 brightness 0.75
 expect light 1 2 3 15 0
 expect time 00:00
+save
+reload
+expect source -5 70 stored
 ";
         let steps = parse_script(src).unwrap();
-        assert_eq!(steps.len(), 32);
+        assert_eq!(steps.len(), 35);
+        assert_eq!(steps[32].step, Step::Save);
+        assert_eq!(steps[33].step, Step::Reload);
+        assert_eq!(
+            steps[34].step,
+            Step::Expect(Expect::Source(-5, 70, SourceKind::Stored))
+        );
         assert_eq!(steps[24].step, Step::Time(TimeCmd::Set(12_500.0)));
         assert_eq!(steps[25].step, Step::Time(TimeCmd::Run));
         assert_eq!(steps[26].step, Step::Time(TimeCmd::Pause));
@@ -501,6 +544,10 @@ expect time 00:00
             ("expect light 1 2 3 16 0", 1),
             ("expect light 1 2 3 15", 1),
             ("expect time noon", 1),
+            ("save now", 1),
+            ("\nreload 2", 2),
+            ("expect source 1 2 somewhere", 1),
+            ("expect source 1 generated", 1),
         ] {
             let e = parse_script(src).unwrap_err();
             let msg = format!("{e:#}");

@@ -9,7 +9,7 @@
 //! level, glow, stars), so time never remeshes anything. See
 //! `docs/design/phase5a-lighting.md` §10-11.
 
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Vec2, Vec3};
 
 use crate::sim::time::celestial_angle;
 
@@ -79,7 +79,11 @@ struct Key {
 }
 
 /// Highest elevation first. Noon (≥ 0.40) is exactly the Phase 3 sky, so
-/// the daytime look doesn't change; night keeps a blue moonlight floor.
+/// the daytime look doesn't change. Night moonlight is near-neutral (Phase
+/// 5b; was (0.60, 0.68, 1.0) × 0.24): its blue now comes from the night
+/// grade's tint, which no longer turns yellow sand neutral grey (it read as
+/// snow) or blue water saturated. 0.19 keeps a grey surface's night
+/// luminance within 5% of Phase 5a.
 const KEYS: [Key; 5] = [
     Key {
         elevation: 0.40,
@@ -113,10 +117,31 @@ const KEYS: [Key; 5] = [
         elevation: -0.25,
         zenith: [0.012, 0.016, 0.040],
         horizon: [0.040, 0.050, 0.095],
-        sky_light: [0.60, 0.68, 1.0],
-        intensity: 0.24,
+        sky_light: [0.85, 0.86, 1.0],
+        intensity: 0.19,
     },
 ];
+
+/// Rec. 709 luma weights (the shader's `LUMA`).
+pub const LUMA: Vec3 = Vec3::new(0.2126, 0.7152, 0.0722);
+/// Scotopic weights of linear sRGB (`SCOT` in the shader).
+pub const SCOT: Vec3 = Vec3::new(0.033, 0.766, 0.202);
+/// Moonlight's hue, luma 1 (`MOON_TINT`).
+pub const MOON_TINT: Vec3 = Vec3::new(0.97, 0.99, 1.10);
+/// The night grade's strength and its albedo contrast (`NIGHT_K`,
+/// `NIGHT_CONTRAST`).
+pub const NIGHT_K: f32 = 0.6;
+pub const NIGHT_CONTRAST: f32 = 0.3;
+/// How much of the albedo's own hue the graded colour keeps (`NIGHT_HUE`):
+/// at 0 moonlit sand turned neutral grey concrete.
+pub const NIGHT_HUE: f32 = 0.3;
+
+/// The night factor: 0 while the sun is up (so day frames skip the grade
+/// and stay bit-identical), 1 once it is 0.10 below the horizon.
+pub fn night_factor(sun_y: f32) -> f32 {
+    let t = (sun_y / -0.10).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 /// Sunset glow colour (linear) at full strength, and its Henyey-Greenstein
 /// anisotropy (how tightly it hugs the sun).
@@ -140,6 +165,8 @@ pub struct SkyState {
     pub stars: f32,
     /// The sky's rotation (radians, 0 at noon): the star field turns with it.
     pub celestial: f32,
+    /// [`night_factor`] of the sun's elevation.
+    pub night: f32,
 }
 
 impl SkyState {
@@ -180,6 +207,7 @@ impl SkyState {
             glow_g: GLOW_G,
             stars: s * s * 0.5,
             celestial: theta as f32,
+            night: night_factor(sun_dir.y),
         }
     }
 }
@@ -234,6 +262,70 @@ pub fn light_mult(
     let luma = p.dot(Vec3::new(0.2126, 0.7152, 0.0722));
     let p = (p + Vec3::splat((floor - luma).max(0.0))).min(Vec3::ONE);
     p.powf(2.2)
+}
+
+/// CPU mirror of `night_grade` in shader.wgsl: moves the sky-lit share of
+/// colour `c` (albedo × light) toward its scotopic, moon-tinted version,
+/// by `n` (the night factor). Block light stays photopic.
+pub fn night_grade(albedo: Vec3, c: Vec3, sky: f32, blk: f32, n: f32, sky_light: Vec3) -> Vec3 {
+    let ps = (bright(sky) * sky_light).dot(LUMA);
+    let pb = warm(bright(blk)).dot(LUMA);
+    let s = ps / (ps + pb).max(1e-4);
+    let a = albedo.dot(SCOT);
+    let lum = c.dot(LUMA) / albedo.dot(LUMA).max(1e-4) * a * (a / 0.5).powf(NIGHT_CONTRAST);
+    let hue = albedo / albedo.dot(LUMA).max(1e-4);
+    c.lerp(lum * MOON_TINT.lerp(hue, NIGHT_HUE), n * s * NIGHT_K)
+}
+
+/// CPU mirror of `lit()` without AO and face shade: a surface of linear
+/// `albedo` at (fractional) sky and block levels under `sky`, with the
+/// brightness slider `gamma` and the ambient floor.
+pub fn shade(
+    albedo: Vec3,
+    sky_level: f32,
+    blk: f32,
+    sky: &SkyState,
+    gamma: f32,
+    ambient: f32,
+) -> Vec3 {
+    let c = albedo * light_mult(sky_level, blk, sky.sky_light, Vec3::ONE, gamma, ambient);
+    if sky.night > 0.0 {
+        night_grade(albedo, c, sky_level, blk, sky.night, sky.sky_light)
+    } else {
+        c
+    }
+}
+
+/// sRGB colour of underwater fog in full daylight (and the sky seen from
+/// below water outside Snell's window).
+pub const WATER_FOG_SRGB: [f64; 3] = [0.07, 0.20, 0.42];
+
+/// The underwater fog colour for an eye at (sky, block) light `eye`: the
+/// water colour lit like a white surface there (sky light × time of day,
+/// warm block light, the ambient floor, the night grade). Noon in open
+/// water is exactly the Phase 5a colour; at night it darkens instead of
+/// glowing, and a flooded cave falls to the ambient floor.
+pub fn underwater_fog(eye: Vec2, sky: &SkyState, gamma: f32, ambient: f32) -> Vec3 {
+    let s = water_scatter_level(eye.x);
+    linear(WATER_FOG_SRGB) * shade(Vec3::ONE, s, eye.y, sky, gamma, ambient)
+}
+
+/// The sky level that lights the water *around* an eye whose cell has sky
+/// level `s`. Sky light drops one level per block of water, which through
+/// the full light curve made the fog near-black 3 blocks under a noon
+/// surface (the volume scattering toward the eye is lit from the bright
+/// water above it, not by the eye's cell alone). `15·(s/15)^0.25` keeps
+/// open water bright for the first ~10 blocks (13 → 14.5, 9 → 13.2,
+/// 4 → 10.8; noon luminance 87%, 64%, 36% of the surface's) and still
+/// reaches 0 in flooded caves and the deep sea.
+pub fn water_scatter_level(s: f32) -> f32 {
+    15.0 * (s / 15.0).clamp(0.0, 1.0).powf(0.25)
+}
+
+/// The sky seen through the surface from below (Snell's window): the
+/// above-water sky three quarters of the way up, plus some sunset glow.
+pub fn window_sky(sky: &SkyState) -> Vec3 {
+    sky.horizon.lerp(sky.zenith, 0.75) + sky.glow * 0.5
 }
 
 /// CPU mirror of `sky()` in shader.wgsl: the colour seen along `dir`.
@@ -343,8 +435,9 @@ mod tests {
         assert!(noon.sun_dir.x.abs() < 1e-6);
         let night = SkyState::at(18000.0);
         assert!(night.sun_dir.y < -0.9);
-        assert!(night.sky_light.min_element() >= 0.14 && night.sky_light.z >= 0.2);
-        assert!(night.sky_light.z > night.sky_light.x, "blue moonlight");
+        assert!(night.sky_light.min_element() >= 0.14 && night.sky_light.z >= 0.18);
+        assert!(night.sky_light.z > night.sky_light.x, "bluish moonlight");
+        assert_eq!((noon.night, night.night), (0.0, 1.0));
         assert!(night.stars > 0.4);
         let dawn = SkyState::at(0.0);
         assert!(dawn.sun_dir.x > 0.9, "east at 06:00: {}", dawn.sun_dir);
@@ -370,6 +463,127 @@ mod tests {
             assert!((s.stars - last.stars).abs() < 0.01, "t {i}");
             last = s;
         }
+    }
+
+    fn srgb(c: [u8; 3]) -> Vec3 {
+        Vec3::from(c.map(|v| srgb_to_linear(v as f64 / 255.0) as f32))
+    }
+
+    fn sat(c: Vec3) -> f32 {
+        (c.max_element() - c.min_element()) / c.max_element()
+    }
+
+    /// The night grade: day output is untouched; at midnight under open
+    /// sky sand is clearly darker and warmer than snow, grey keeps its
+    /// Phase 5a luminance, water isn't saturated; block-lit surfaces and
+    /// caves are unchanged.
+    #[test]
+    fn night_grade_bounds() {
+        let (g, amb) = (0.5, 0.25);
+        // The sun up anywhere in the day: no grade, bit for bit.
+        for t in (0..=12_000).step_by(50) {
+            let st = SkyState::at(t as f64);
+            if st.sun_dir.y >= 0.0 {
+                assert_eq!(st.night, 0.0, "t {t}");
+            }
+        }
+        let noon = SkyState::at(6000.0);
+        for i in 0..1000u32 {
+            let h = |k: u32| (crate::noise::hash32(i, k, 0x6A) >> 8) as f32 / (1 << 24) as f32;
+            let albedo = Vec3::new(h(0), h(1), h(2));
+            let (sky, blk) = (h(3) * 15.0, h(4) * 15.0);
+            let plain = albedo * light_mult(sky, blk, noon.sky_light, Vec3::ONE, g, amb);
+            assert_eq!(shade(albedo, sky, blk, &noon, g, amb), plain);
+        }
+        let night = SkyState::at(18_000.0);
+        assert_eq!(night.night, 1.0);
+        let sand = srgb([215, 202, 157]);
+        let snow = srgb([240, 246, 250]);
+        let (sa, sn) = (
+            shade(sand, 15.0, 0.0, &night, g, amb),
+            shade(snow, 15.0, 0.0, &night, g, amb),
+        );
+        assert!(sa.dot(LUMA) <= 0.60 * sn.dot(LUMA), "sand {sa} snow {sn}");
+        assert!(sa.x / sa.z > sn.x / sn.z, "sand warmer than snow");
+        // Still beige, not neutral grey (sRGB red over blue).
+        let to_srgb = |v: Vec3| v.powf(1.0 / 2.2);
+        let (r, b) = (to_srgb(sa).x, to_srgb(sa).z);
+        assert!(r / b >= 1.08, "sand {} at night", r / b);
+        // Grey within ±5% of Phase 5a's night (blue moonlight × 0.24).
+        let old_light = Vec3::new(0.60, 0.68, 1.0) * 0.24;
+        let grey = Vec3::splat(0.5);
+        let old = (grey * light_mult(15.0, 0.0, old_light, Vec3::ONE, g, amb)).dot(LUMA);
+        let new = shade(grey, 15.0, 0.0, &night, g, amb).dot(LUMA);
+        assert!((new / old - 1.0).abs() <= 0.05, "grey {new} vs {old}");
+        // Deep water (the shader's tint is 1 at depth 7).
+        let water = srgb(crate::texture::WATER_BASE);
+        let w = shade(water, 15.0, 0.0, &night, g, amb);
+        let w_old = srgb([30, 82, 200]) * light_mult(15.0, 0.0, old_light, Vec3::ONE, g, amb);
+        assert!(
+            // (0.75 before NIGHT_HUE kept some of the albedo's hue.)
+            sat(w) <= 0.80 && sat(w_old) > 0.95,
+            "{} vs {}",
+            sat(w),
+            sat(w_old)
+        );
+        // Block light only (sky 0): unchanged at night.
+        for blk in [4.0, 9.0, 15.0] {
+            let plain = sand * light_mult(0.0, blk, night.sky_light, Vec3::ONE, g, amb);
+            let got = shade(sand, 0.0, blk, &night, g, amb);
+            assert!((got - plain).abs().max_element() < 1e-6, "blk {blk}");
+        }
+    }
+
+    #[test]
+    fn underwater_fog_follows_the_eye_light() {
+        let (g, amb) = (0.5, 0.25);
+        let noon = SkyState::at(6000.0);
+        let fog = |eye: Vec2, st: &SkyState| underwater_fog(eye, st, g, amb);
+        // Noon, open water: the Phase 5a colour exactly.
+        assert_eq!(fog(Vec2::new(15.0, 0.0), &noon), linear(WATER_FOG_SRGB));
+        let night = SkyState::at(18_000.0);
+        let n = fog(Vec2::new(15.0, 0.0), &night);
+        assert!(n.dot(LUMA) <= 0.2 * linear(WATER_FOG_SRGB).dot(LUMA), "{n}");
+        // A flooded cave: the ambient floor, day or night.
+        let floor =
+            linear(WATER_FOG_SRGB) * light_mult(0.0, 0.0, noon.sky_light, Vec3::ONE, g, amb);
+        assert_eq!(fog(Vec2::ZERO, &noon), floor);
+        assert!((fog(Vec2::ZERO, &night) - floor).abs().max_element() < 1e-6);
+        // A few blocks down at noon (sky 13 → 10): still bright, well
+        // above half the surface colour, and darker with depth.
+        let surf = linear(WATER_FOG_SRGB).dot(LUMA);
+        let mut last = surf;
+        for s in [13.0, 12.0, 11.0, 10.0] {
+            let l = fog(Vec2::new(s, 0.0), &noon).dot(LUMA);
+            assert!(l > 0.5 * surf && l <= last, "sky {s}: {l} vs {surf}");
+            last = l;
+        }
+        // Next to glowstone: warm (red over blue relative to the water).
+        let lit = fog(Vec2::new(0.0, 14.0), &night) / linear(WATER_FOG_SRGB);
+        assert!(lit.x > lit.z);
+    }
+
+    /// The grade and its constants in the shader match this mirror.
+    #[test]
+    fn night_grade_matches_wgsl() {
+        let src = include_str!("shader.wgsl");
+        for line in [
+            "const SCOT = vec3(0.033, 0.766, 0.202);",
+            "const MOON_TINT = vec3(0.97, 0.99, 1.10);",
+            "const NIGHT_K: f32 = 0.6;",
+            "const NIGHT_CONTRAST: f32 = 0.3;",
+            "let s = ps / max(ps + pb, 1e-4);",
+            "let a = dot(albedo, SCOT);",
+            "let lum = dot(c, LUMA) / max(dot(albedo, LUMA), 1e-4) * a * pow(a / 0.5, NIGHT_CONTRAST);",
+            "let hue = albedo / max(dot(albedo, LUMA), 1e-4);",
+            "return mix(c, lum * mix(MOON_TINT, hue, NIGHT_HUE), camera.misc.x * s * NIGHT_K);",
+            "const NIGHT_HUE: f32 = 0.3;",
+            "if camera.misc.x > 0.0 {",
+        ] {
+            assert!(src.contains(line), "{line}");
+        }
+        assert_eq!(SCOT, Vec3::new(0.033, 0.766, 0.202));
+        assert_eq!((NIGHT_K, NIGHT_CONTRAST, NIGHT_HUE), (0.6, 0.3, 0.3));
     }
 
     /// The light curve, pinned at sample points, with its WGSL twin.
