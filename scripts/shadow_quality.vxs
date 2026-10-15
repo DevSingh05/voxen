@@ -1,0 +1,14 @@
+# Shadow quality toggles on one view (Phase 6b): off, low, high (the
+# `setting` command, applied like the menu). Off is the Phase 6a lighting.
+spawn
+mode fly
+ui off
+time 15:00
+tp 0.5 100 0.5 45 -30
+setting shadows off
+expect setting shadows off
+shot shots/shadow_quality_off.png
+setting shadows low
+shot shots/shadow_quality_low.png
+setting shadows high
+shot shots/shadow_quality_high.png

@@ -1,0 +1,29 @@
+# Sun shadows at noon (Phase 6b): a log pillar, a stone wall, an overhang
+# on a post and a tree on flat stone, seen from the south-west at 45°, with
+# shadows high, low and off; a close-up of the wall base (no light leak,
+# no acne, crisp pixel-locked edges); the GPU path matches.
+spawn
+fill 0 67 0 30 95 30 Air
+fill 0 60 0 30 66 30 Stone
+fill 10 67 10 10 72 10 Log
+fill 16 67 14 22 70 14 Stone
+fill 6 67 18 6 70 18 Log
+fill 4 71 16 9 71 21 Stone
+fill 24 67 8 24 70 8 Log
+fill 22 71 6 26 73 10 Leaves
+mode fly
+ui off
+time 12:00
+tp 2.5 80 -6.5 60 -35
+expect paths_match
+shot shots/shadow_noon_high.png
+setting shadows low
+shot shots/shadow_noon_low.png
+setting shadows off
+shot shots/shadow_noon_off.png
+setting shadows high
+# The wall's base on its shadow side (-Z, toward the sun's far side).
+tp 19.5 69 9.5 90 -30
+shot shots/shadow_noon_wall_base.png
+tp 10.5 70 4.5 90 -55
+shot shots/shadow_noon_pillar.png

@@ -248,10 +248,15 @@ pub fn run(
     r.text(
         "features",
         &format!(
-            "indirect_first_instance={} multi_draw_indirect_count={} gpu_path={}",
+            "indirect_first_instance={} multi_draw_indirect_count={} gpu_path={} rg11b10_renderable={} shadow_format={:?} hdr={:?}",
             feats.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
             feats.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
-            gpu_ok
+            gpu_ok,
+            gpu.device
+                .features()
+                .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE),
+            crate::shadow_pass::SHADOW_FORMAT,
+            crate::post::HDR_FORMAT,
         ),
     );
     r.text(
@@ -391,6 +396,34 @@ pub fn run(
         }
     }
     if scene != Scene::Phase1 && section("static") {
+        // Phase 6b: looking at the noon sun (its bloom), and the shadow
+        // and bloom quality sweep at spawn.
+        let spawn = worldgen::spawn_pose(&generator);
+        bench_camera(
+            &gpu,
+            &mut renderer,
+            &target,
+            "noon_up",
+            CamPose {
+                yaw_deg: 90.0,
+                pitch_deg: 65.0,
+                ..spawn
+            },
+            frames,
+            timestamps,
+            false,
+            &mut r,
+        )?;
+        quality_sweep(
+            &gpu,
+            &mut renderer,
+            &target,
+            "spawn",
+            spawn,
+            frames,
+            timestamps,
+            &mut r,
+        )?;
         // Phase 5b: the night grade's cost (spawn at 00:00), and the
         // underwater path (fog, Snell's window) in the static region.
         let day = headless_environment(&opts);
@@ -575,7 +608,7 @@ fn bench_camera(
         ..Default::default()
     };
 
-    let mut frame = |ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    let mut frame = |ts: Option<crate::renderer::PassTimers<'_>>,
                      cts: Option<wgpu::ComputePassTimestampWrites<'_>>| {
         let t = Instant::now();
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -601,7 +634,7 @@ fn bench_camera(
 
     // Latency mode: one frame in flight, wait for each to finish.
     let queries = if timestamps {
-        frames.min(wgpu::QUERY_SET_MAX_QUERIES / 2)
+        frames.min(wgpu::QUERY_SET_MAX_QUERIES / PASS_QUERIES)
     } else {
         0
     };
@@ -609,7 +642,7 @@ fn bench_camera(
         device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("bench timestamps"),
             ty: wgpu::QueryType::Timestamp,
-            count: queries * 2,
+            count: queries * PASS_QUERIES,
         })
     });
     // The GPU path's cull pass, timed separately.
@@ -624,15 +657,13 @@ fn bench_camera(
     let mut total = Vec::with_capacity(frames as usize);
     let mut last_info = Default::default();
     for i in 0..frames {
-        let ts =
-            query_set
-                .as_ref()
-                .filter(|_| i < queries)
-                .map(|qs| wgpu::RenderPassTimestampWrites {
-                    query_set: qs,
-                    beginning_of_pass_write_index: Some(2 * i),
-                    end_of_pass_write_index: Some(2 * i + 1),
-                });
+        let ts = query_set
+            .as_ref()
+            .filter(|_| i < queries)
+            .map(|qs| crate::renderer::PassTimers {
+                set: qs,
+                base: PASS_QUERIES * i,
+            });
         let cts =
             cull_set
                 .as_ref()
@@ -651,9 +682,9 @@ fn bench_camera(
         record.push(rec);
         last_info = info;
     }
-    let mut gpu_times = match &query_set {
-        Some(qs) => read_timestamps(device, queue, qs, queries)?,
-        None => Vec::new(),
+    let mut groups = match &query_set {
+        Some(qs) => read_pass_timestamps(device, queue, qs, queries)?,
+        None => Default::default(),
     };
     let mut cull_times = match &cull_set {
         Some(qs) => read_timestamps(device, queue, qs, queries)?,
@@ -678,7 +709,15 @@ fn bench_camera(
     r.ms(&key("cull"), last_info.cull_time);
     r.stats(&key("cpu_record"), &mut record);
     r.stats(&key("frame"), &mut total);
-    r.stats(&key("gpu"), &mut gpu_times);
+    report_pass_groups(&key(""), &mut groups, r);
+    let sh = last_info.shadow;
+    r.int(&key("shadow_cascades"), sh.cascades as u64);
+    if !gpu_path {
+        for (c, q) in sh.quads.iter().take(sh.cascades as usize).enumerate() {
+            r.int(&key(&format!("shadow_quads.c{c}")), *q);
+        }
+        r.ms(&key("shadow_cull_ms"), sh.cull_time);
+    }
 
     // Throughput mode: back-to-back submits, at most 2 frames in flight.
     let start = Instant::now();
@@ -769,6 +808,132 @@ fn read_u32(
     };
     rb.unmap();
     Ok(v)
+}
+
+/// Phase 6b quality sweep at one camera (direct path): shadows off, low and
+/// high (`cam.X.shadows_{q}.*`), then bloom off (`cam.X.bloom_off.*`),
+/// and the memory of the maps and the post chain at the default settings.
+#[allow(clippy::too_many_arguments)]
+fn quality_sweep(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    target: &OffscreenTarget,
+    name: &str,
+    pose: CamPose,
+    frames: u32,
+    timestamps: bool,
+    r: &mut Report,
+) -> anyhow::Result<()> {
+    use crate::settings::ShadowQuality;
+    let base = renderer.environment();
+    let path = renderer.draw_path();
+    renderer.set_draw_path(DrawPath::Direct);
+    let n = (frames / 2).max(10);
+    for q in [ShadowQuality::Off, ShadowQuality::Low, ShadowQuality::High] {
+        let mut env = base;
+        env.settings.shadows = q;
+        renderer.set_environment(&env);
+        let key = format!("{name}.shadows_{}", q.name());
+        bench_camera(gpu, renderer, target, &key, pose, n, timestamps, false, r)?;
+        r.int(
+            &format!("cam.{key}.mem.shadow_bytes"),
+            renderer.shadow_bytes(),
+        );
+    }
+    let mut env = base;
+    env.settings.bloom = false;
+    renderer.set_environment(&env);
+    bench_camera(
+        gpu,
+        renderer,
+        target,
+        &format!("{name}.bloom_off"),
+        pose,
+        n,
+        timestamps,
+        false,
+        r,
+    )?;
+    renderer.set_environment(&base);
+    // One default frame to allocate what the defaults use.
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.render(
+        &gpu.queue,
+        &mut encoder,
+        &target.view,
+        &Camera::from_pose(pose),
+        &WorldOverlay::default(),
+        None,
+    );
+    gpu.queue.submit([encoder.finish()]);
+    r.int("mem.shadow_bytes", renderer.shadow_bytes());
+    r.int("mem.post_bytes", renderer.post_bytes());
+    renderer.set_draw_path(path);
+    Ok(())
+}
+
+/// Queries per frame of a `PassTimers` block.
+const PASS_QUERIES: u32 = 2 * crate::renderer::PASS_GROUPS;
+
+/// Per pass group (shadow, world, bloom, tonemap), the durations of
+/// `frames` frames' `PassTimers` blocks. Unwritten or non-monotonic pairs
+/// are dropped (empty passes give 0).
+fn read_pass_timestamps(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    qs: &wgpu::QuerySet,
+    frames: u32,
+) -> anyhow::Result<[Vec<Duration>; 4]> {
+    let n = frames * PASS_QUERIES;
+    let bytes =
+        (n as u64 * wgpu::QUERY_SIZE as u64).next_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT);
+    let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("timestamp resolve"),
+        size: bytes,
+        usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("timestamp readback"),
+        size: bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.resolve_query_set(qs, 0..n, &resolve, 0);
+    encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, bytes);
+    queue.submit([encoder.finish()]);
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.expect("map timestamps"));
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    let period = queue.get_timestamp_period() as f64;
+    let mut out: [Vec<Duration>; 4] = Default::default();
+    {
+        let data = readback.slice(..).get_mapped_range()?;
+        let ticks: &[u64] = bytemuck::cast_slice(&data);
+        for (i, [start, end]) in ticks[..n as usize].as_chunks::<2>().0.iter().enumerate() {
+            if *start != 0 && end >= start {
+                out[i % 4].push(Duration::from_nanos(((end - start) as f64 * period) as u64));
+            }
+        }
+    }
+    readback.unmap();
+    Ok(out)
+}
+
+/// Reports pass-group GPU times under `prefix`: `gpu` (the world pass, the
+/// Phase 6a key), `shadow_gpu`, `bloom_gpu`, `tonemap_gpu` and `total_gpu`
+/// (their per-frame sum).
+fn report_pass_groups(prefix: &str, g: &mut [Vec<Duration>; 4], r: &mut Report) {
+    let n = g.iter().map(Vec::len).min().unwrap_or(0);
+    let mut total: Vec<Duration> = (0..n).map(|i| g.iter().map(|v| v[i]).sum()).collect();
+    let [shadow, world, bloom, tone] = g;
+    r.stats(&format!("{prefix}gpu"), world);
+    r.stats(&format!("{prefix}shadow_gpu"), shadow);
+    r.stats(&format!("{prefix}bloom_gpu"), bloom);
+    r.stats(&format!("{prefix}tonemap_gpu"), tone);
+    r.stats(&format!("{prefix}total_gpu"), &mut total);
 }
 
 /// Resolves `count` begin/end timestamp pairs into pass durations. Samples
@@ -1276,6 +1441,7 @@ fn bench_ui(
                 show_hud: true,
                 underwater: false,
                 can_invert: true,
+                menu_open: false,
                 debug: Some((&info, &ring)),
             },
         );
@@ -1366,6 +1532,11 @@ fn report_memory(s: &StreamSession, prefix: &str, r: &mut Report) {
         16 * store.quad_count(),
     );
     r.int(
+        &format!("{prefix}mem.shadow_bytes"),
+        s.renderer.shadow_bytes(),
+    );
+    r.int(&format!("{prefix}mem.post_bytes"), s.renderer.post_bytes());
+    r.int(
         &format!("{prefix}mem.gpu_allocated_bytes"),
         store.gpu_bytes(),
     );
@@ -1441,6 +1612,8 @@ fn fly(
         crate::gpu_cull::resolve(opts.gfx.draw_path, gpu_path_supported(&gpu.adapter), true)
     });
     session.renderer.set_draw_path(path);
+    // Like play: cascades re-render only when they change.
+    session.renderer.set_shadow_cache(true);
     let mut start_pose = fly_start(&Generator::new(opts.seed));
     let mut dir = if run.diagonal {
         start_pose.yaw_deg = 45.0;
@@ -1496,7 +1669,7 @@ fn fly(
     // GPU pass timestamps separate GPU execution from wake-up and clock
     // ramp latency in `gpu_wait`.
     let queries = if timestamps {
-        (frames as u32).min(wgpu::QUERY_SET_MAX_QUERIES / 2)
+        (frames as u32).min(wgpu::QUERY_SET_MAX_QUERIES / PASS_QUERIES)
     } else {
         0
     };
@@ -1504,10 +1677,11 @@ fn fly(
         gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("fly timestamps"),
             ty: wgpu::QueryType::Timestamp,
-            count: queries * 2,
+            count: queries * PASS_QUERIES,
         })
     });
     let mut save_times = Vec::new();
+    let (mut cascades_rendered, mut shadow_prep) = (0u64, Vec::with_capacity(frames));
     for i in 0..frames as u32 {
         let start = Instant::now();
         camera.pos += dir * (speed / FLY_HZ);
@@ -1543,15 +1717,13 @@ fn fly(
         session.tick(gpu, &view);
         let tick = start.elapsed();
         let st = session.streamer.stats();
-        let ts =
-            query_set
-                .as_ref()
-                .filter(|_| i < queries)
-                .map(|qs| wgpu::RenderPassTimestampWrites {
-                    query_set: qs,
-                    beginning_of_pass_write_index: Some(2 * i),
-                    end_of_pass_write_index: Some(2 * i + 1),
-                });
+        let ts = query_set
+            .as_ref()
+            .filter(|_| i < queries)
+            .map(|qs| crate::renderer::PassTimers {
+                set: qs,
+                base: PASS_QUERIES * i,
+            });
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let info = session.renderer.render(
             &gpu.queue,
@@ -1563,6 +1735,8 @@ fn fly(
         );
         dark.0 += info.view.dark_quads;
         dark.1 += info.view.opaque_quads;
+        cascades_rendered += info.shadow.rendered as u64;
+        shadow_prep.push(info.shadow.cull_time);
         fade_draws += info.fade_draws as u64;
         fades_max = fades_max.max(session.streamer.lod_stats().fades_active);
         gpu.queue.submit([encoder.finish()]);
@@ -1623,15 +1797,30 @@ fn fly(
     r.int(&k("frames_cpu_over_16_6"), cpu_over_budget);
     r.stats_max(&k("render_submit"), &mut render_times);
     r.stats_max(&k("gpu_wait"), &mut gpu_waits);
-    let mut gpu_pass = match &query_set {
-        Some(qs) => read_timestamps(&gpu.device, &gpu.queue, qs, queries)?,
-        None => Vec::new(),
+    let mut groups = match &query_set {
+        Some(qs) => read_pass_timestamps(&gpu.device, &gpu.queue, qs, queries)?,
+        None => Default::default(),
     };
-    r.int(
-        &k("gpu_pass_over_16_6"),
-        gpu_pass.iter().filter(|d| **d > FRAME_BUDGET).count() as u64,
+    {
+        let n = groups.iter().map(Vec::len).min().unwrap_or(0);
+        let mut total: Vec<Duration> = (0..n).map(|i| groups.iter().map(|v| v[i]).sum()).collect();
+        let mut post: Vec<Duration> = (0..n).map(|i| groups[2][i] + groups[3][i]).collect();
+        let gpu_pass = &mut groups[1];
+        r.int(
+            &k("gpu_pass_over_16_6"),
+            gpu_pass.iter().filter(|d| **d > FRAME_BUDGET).count() as u64,
+        );
+        // The world pass (the Phase 6a key), then the new groups.
+        r.stats_max(&k("gpu_pass"), gpu_pass);
+        r.stats_max(&k("shadow_gpu"), &mut groups[0]);
+        r.stats_max(&k("post_gpu"), &mut post);
+        r.stats_max(&k("total_gpu"), &mut total);
+    }
+    r.float(
+        &k("shadow.cascades_per_frame"),
+        cascades_rendered as f64 / frames.max(1) as f64,
     );
-    r.stats_max(&k("gpu_pass"), &mut gpu_pass);
+    r.stats_max(&k("shadow.prepare_ms"), &mut shadow_prep);
     let per_s = |a: u64, b: u64| (a - b) as f64 / wall;
     r.float(
         &k("columns_generated_per_s"),
@@ -1816,6 +2005,18 @@ fn bench_lod(
                 false,
                 r,
             )?;
+            if name.ends_with("_horizon") {
+                quality_sweep(
+                    gpu,
+                    &mut session.renderer,
+                    target,
+                    &name,
+                    pose,
+                    frames,
+                    timestamps,
+                    r,
+                )?;
+            }
             if gpu_path_supported(&gpu.adapter) {
                 session.renderer.set_draw_path(DrawPath::Gpu);
                 bench_camera(

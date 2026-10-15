@@ -1,7 +1,9 @@
-//! The world pass: opaque chunks, cutout leaves, the sky, translucent water.
+//! The frame's passes: GPU culls, sun shadow cascades, the world pass into
+//! the HDR target, bloom and the tonemap into the caller's sRGB view
+//! (`docs/design/phase6b-visuals.md` §6). The UI pass is the caller's.
 //!
-//! Pass order and depth states (see `docs/design/phase3-streaming.md` §9.3
-//! and `docs/design/phase5a-lighting.md` §10.3):
+//! World pass order and depth states (see `docs/design/phase3-streaming.md`
+//! §9.3 and `docs/design/phase5a-lighting.md` §10.3):
 //! - opaque: depth `Greater`, write on, back-face culling, front to back;
 //! - fading opaque ranges (LOD cross-fades): the same state with a dither
 //!   `discard`, in their own pipeline so the opaque one keeps HSR;
@@ -32,7 +34,10 @@ use crate::lod::LodKey;
 use crate::lod::mesh::LodMesh;
 use crate::mesh::ChunkMesh;
 use crate::meshlet::DrawList;
+use crate::post::{HDR_FORMAT, Post};
 use crate::settings::GraphicsSettings;
+use crate::shadow::{ShadowConfig, ShadowFrame, ShadowView};
+use crate::shadow_pass::{ShadowInfo, ShadowMaps, ShadowUniform};
 use crate::stream::{ColumnDraw, DrawState, MeshSink, Upsert};
 use crate::texture;
 
@@ -68,6 +73,8 @@ struct CameraUniform {
     /// start; where the haze starts), y = T-junction epsilon (pixels),
     /// z = haze scale (blocks, 0 = off), w = T-junction epsilon (blocks).
     lod: [f32; 4],
+    /// x = emissive gain, y = sun gain, z = moon gain, w = ripple drift.
+    hdr: [f32; 4],
 }
 
 /// How far (pixels at the vertex's distance) opaque and cutout quad corners
@@ -177,6 +184,10 @@ pub struct FrameInfo {
     pub fade_draws: u32,
     /// Indirect draws (GPU path: one per meshlet list).
     pub indirect_draws: u32,
+    /// The sun shadow passes.
+    pub shadow: ShadowInfo,
+    /// Bloom mip levels drawn (0 = bloom off).
+    pub bloom_levels: u8,
 }
 
 impl FrameInfo {
@@ -187,7 +198,38 @@ impl FrameInfo {
         d.draw_path = self.path.map_or("direct", DrawPath::name);
         d.draws = self.draw_calls + self.indirect_draws;
         d.meshlets = self.meshlets;
+        d.shadow_cascades = self.shadow.cascades;
+        d.shadow_rendered = self.shadow.rendered;
+        d.bloom_levels = self.bloom_levels;
     }
+}
+
+/// GPU timestamps around the frame's pass groups: 8 queries from `base` in
+/// `set`, as begin/end pairs for the shadow cascades, the world pass, the
+/// bloom chain and the tonemap. A group that didn't run this frame gets an
+/// empty pass (≈ 0 ms), so every pair is always written.
+#[derive(Clone, Copy)]
+pub struct PassTimers<'a> {
+    pub set: &'a wgpu::QuerySet,
+    pub base: u32,
+}
+
+/// Query pairs in a [`PassTimers`] block.
+pub const PASS_GROUPS: u32 = 4;
+
+/// Instance flags: the defaults without wgpu's indirect-call validation in
+/// release builds. That validation injects a compute pass per
+/// `draw_indexed_indirect` (sampled at ~8% of the frame thread with the
+/// 16 indirect draws of the GPU path plus shadow cascades); our arguments
+/// come from our own cull shader with a fixed index count and instance
+/// counts bounded by the list stride, so they can't read out of bounds.
+/// `WGPU_VALIDATION_INDIRECT_CALL=1` turns it back on.
+pub fn instance_flags() -> wgpu::InstanceFlags {
+    let mut f = wgpu::InstanceFlags::default();
+    if !cfg!(debug_assertions) {
+        f.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    f.with_env()
 }
 
 /// Device request for the renderer: raises the storage-buffer limits to what
@@ -198,11 +240,11 @@ pub fn device_descriptor(
     timestamps: bool,
 ) -> wgpu::DeviceDescriptor<'static> {
     let al = adapter.limits();
-    let wanted = if timestamps {
-        wgpu::Features::TIMESTAMP_QUERY
-    } else {
-        wgpu::Features::empty()
-    };
+    // Bloom in `Rg11b10Ufloat` where it is renderable (post.rs).
+    let mut wanted = wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+    if timestamps {
+        wanted |= wgpu::Features::TIMESTAMP_QUERY;
+    }
     wgpu::DeviceDescriptor {
         label: Some("voxen"),
         required_features: adapter.features() & wanted,
@@ -239,6 +281,16 @@ pub struct Renderer {
     lod_water_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
+    /// Sun shadow cascades (group 3 of the world pipelines).
+    shadows: ShadowMaps,
+    /// HDR target, bloom and tonemap.
+    post: Post,
+    /// Re-render a cascade only when its key or the store changed (play and
+    /// the fly-throughs; headless tools render every cascade every frame).
+    shadow_cache: bool,
+    /// A 1×1 target for the empty passes that keep skipped pass groups'
+    /// timestamps written.
+    timer_dummy: wgpu::TextureView,
     environment: Environment,
     /// Fog start and end in blocks; follows the render distance.
     fog: (f32, f32),
@@ -257,13 +309,16 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// `output_format` is the sRGB format the tonemap writes (the world
+    /// pipelines render into [`HDR_FORMAT`]).
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        color_format: wgpu::TextureFormat,
+        output_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
     ) -> Self {
+        let color_format = HDR_FORMAT;
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
             size: size_of::<CameraUniform>() as u64,
@@ -401,14 +456,24 @@ impl Renderer {
         });
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+        let shadows = ShadowMaps::new(
+            device,
+            &shader,
+            &cull,
+            &chunk_layout,
+            &texture_layout,
+            size_of::<CameraUniform>() as u64,
+        );
         // Group 0: the view (camera + visible lists), 1: geometry, 2:
-        // textures. One layout for every pipeline, direct and GPU path.
+        // textures, 3: the shadow maps. One layout for every world
+        // pipeline, direct and GPU path.
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blocks"),
             bind_group_layouts: &[
                 Some(cull.view_layout()),
                 Some(&chunk_layout),
                 Some(&texture_layout),
+                Some(shadows.layout()),
             ],
             immediate_size: 0,
         });
@@ -570,6 +635,25 @@ impl Renderer {
             lod_water_pipeline,
             water_pipeline,
             camera_buffer,
+            shadows,
+            post: Post::new(device, output_format, width, height),
+            shadow_cache: false,
+            timer_dummy: device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("timer dummy"),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default()),
             environment: Environment::default(),
             fog: atmosphere::fog_range(crate::stream::DEFAULT_RADIUS),
             full_fog: None,
@@ -630,6 +714,10 @@ impl Renderer {
         self.environment = *env;
     }
 
+    pub fn environment(&self) -> Environment {
+        self.environment
+    }
+
     /// Sets the fog distances (blocks); call with
     /// [`atmosphere::fog_range`] whenever the render distance changes.
     pub fn set_atmosphere(&mut self, fog: (f32, f32)) {
@@ -661,6 +749,30 @@ impl Renderer {
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         self.size = (width, height);
         self.depth_view = create_depth_view(device, width, height);
+        self.post.resize(width, height);
+    }
+
+    /// Re-render shadow cascades only when they changed (play, fly-through
+    /// benches); off, every cascade renders every frame (headless tools).
+    /// `VOXEN_SHADOW_CACHE=0` keeps it off for A/B runs.
+    pub fn set_shadow_cache(&mut self, on: bool) {
+        self.shadow_cache = on && std::env::var("VOXEN_SHADOW_CACHE").map_or(true, |v| v != "0");
+    }
+
+    /// GPU bytes of the shadow maps.
+    pub fn shadow_bytes(&self) -> u64 {
+        self.shadows.bytes()
+    }
+
+    /// GPU bytes of the HDR target and the bloom chain.
+    pub fn post_bytes(&self) -> u64 {
+        self.post.bytes()
+    }
+
+    /// The shadow configuration the current settings and fog give.
+    fn shadow_config(&self) -> Option<ShadowConfig> {
+        let full_end = self.full_fog.map_or(self.fog.1, |f| f.1);
+        ShadowConfig::for_quality(self.environment.settings.shadows, full_end)
     }
 
     /// Uploads (or replaces) one chunk's mesh. See [`ChunkStore::upsert`].
@@ -691,19 +803,46 @@ impl Renderer {
         (&self.block_view, &self.block_sampler)
     }
 
-    /// Culls chunks against `camera` and records the world pass into
-    /// `encoder`, with the `overlay` (outline, underwater fog). `timestamps`
-    /// optionally brackets the pass with GPU queries.
+    /// Culls against `camera` and records the frame into `encoder`: the
+    /// culls, shadow cascades, the world pass (with the `overlay`: outline,
+    /// underwater fog) into the HDR target, bloom and the tonemap into
+    /// `output` (an sRGB view). `timers` optionally timestamps each pass
+    /// group.
     pub fn render(
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
+        output: &wgpu::TextureView,
         camera: &Camera,
         overlay: &WorldOverlay,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        timers: Option<PassTimers<'_>>,
     ) -> FrameInfo {
-        self.render_with(queue, encoder, target, camera, overlay, timestamps, None)
+        self.render_with(queue, encoder, output, camera, overlay, timers, None)
+    }
+
+    /// An empty pass that writes timestamp pair `group` (a pass group that
+    /// didn't run this frame).
+    fn empty_timed_pass(&self, encoder: &mut wgpu::CommandEncoder, t: PassTimers<'_>, group: u32) {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("timer"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.timer_dummy,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                query_set: t.set,
+                beginning_of_pass_write_index: Some(t.base + 2 * group),
+                end_of_pass_write_index: Some(t.base + 2 * group + 1),
+            }),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
     }
 
     /// [`Self::render`] with optional timestamps around the GPU path's cull
@@ -713,10 +852,10 @@ impl Renderer {
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
+        output: &wgpu::TextureView,
         camera: &Camera,
         overlay: &WorldOverlay,
-        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        timers: Option<PassTimers<'_>>,
         cull_timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> FrameInfo {
         let view = self.view_cull(camera, overlay.underwater);
@@ -773,6 +912,13 @@ impl Renderer {
                 },
                 0.0,
             ],
+            hdr: [
+                crate::hdr::EMISSIVE_GAIN,
+                crate::hdr::SUN_GAIN,
+                crate::hdr::MOON_GAIN,
+                // 4 ticks per pixel of drift (5 px/s), wrapped to stay exact.
+                ((env.water_tick / 4.0).floor() as i64).rem_euclid(1 << 24) as f32,
+            ],
         };
         // Uniforms go with this frame's uploads (one belt copy each, not a
         // `queue.write_buffer`: each of those allocates a staging buffer).
@@ -781,6 +927,82 @@ impl Renderer {
             &self.camera_buffer,
             0,
             bytemuck::bytes_of(&uniform),
+        );
+        // Sun shadows: the fit (f64, quantised sun), each cascade's camera
+        // uniform, the receivers' uniform; nothing when off or the sun is
+        // too low (k = 0).
+        let shadow_start = Instant::now();
+        let config = self.shadow_config();
+        self.shadows.configure(&self.cull, config);
+        let theta = std::f64::consts::TAU * crate::sim::time::celestial_angle(env.time);
+        let frame: Option<ShadowFrame> = config
+            .map(|c| {
+                crate::shadow::shadow_frame(
+                    c,
+                    theta,
+                    &ShadowView {
+                        eye: camera.pos,
+                        fwd: camera.forward().as_dvec3(),
+                        fov_y: camera.fov_y as f64,
+                        aspect: self.aspect() as f64,
+                        cam_block,
+                    },
+                )
+            })
+            .filter(|f| f.k > 0.0);
+        let shadow_uniform = frame
+            .as_ref()
+            .map_or(ShadowUniform::off(), ShadowUniform::of);
+        self.chunks.stage(
+            &self.device,
+            self.shadows.uniform_buffer(),
+            0,
+            bytemuck::bytes_of(&shadow_uniform),
+        );
+        let mut shadow_info = ShadowInfo::default();
+        let version = self.chunks.content_version();
+        let stale = frame.as_ref().map_or_else(Vec::new, |f| {
+            self.shadows
+                .stale(f, version, self.draw_path, self.shadow_cache)
+        });
+        if let Some(f) = &frame {
+            shadow_info.cascades = f.cascades.len() as u8;
+            for (i, c) in f.cascades.iter().enumerate() {
+                if !stale[i] {
+                    continue;
+                }
+                let cu = CameraUniform {
+                    view_proj: c.view_proj.to_cols_array(),
+                    // T-junction epsilon: half a texel, constant (no
+                    // perspective term).
+                    lod: [uniform.lod[0], 0.0, uniform.lod[2], 0.5 * c.texel],
+                    ..uniform
+                };
+                self.chunks.stage(
+                    &self.device,
+                    self.shadows.camera_buffer(i),
+                    0,
+                    bytemuck::bytes_of(&cu),
+                );
+                if gpu {
+                    let vc = ShadowMaps::view_cull(f, i, &view);
+                    let p = self.shadows.prepare_cull(i, &self.cull, &self.chunks, &vc);
+                    self.chunks.stage(
+                        &self.device,
+                        self.shadows.cull_params_buffer(i),
+                        0,
+                        bytemuck::bytes_of(&p),
+                    );
+                }
+            }
+        }
+        shadow_info.cull_time = shadow_start.elapsed();
+        let post = self.post.prepare(gfx.bloom, gfx.bloom_strength);
+        self.chunks.stage(
+            &self.device,
+            self.post.uniform_buffer(),
+            0,
+            bytemuck::bytes_of(&post),
         );
         if let Some(block) = overlay.outline {
             let o = OutlineUniform {
@@ -815,7 +1037,41 @@ impl Renderer {
         // uniforms above: one submission before the frame's commands.
         self.chunks.flush(&self.device, queue);
         if gpu {
-            self.view.record(encoder, &self.cull, cull_timestamps);
+            // One compute pass: the camera's cull, then each cascade to
+            // re-render.
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("cull"),
+                timestamp_writes: cull_timestamps,
+            });
+            self.view.record_in(&mut pass, &self.cull);
+            if frame.is_some() {
+                for (i, &s) in stale.iter().enumerate() {
+                    if s {
+                        self.shadows.record_cull(i, &mut pass, &self.cull);
+                    }
+                }
+            }
+        }
+        // Shadow cascades (depth only), before the world pass samples them.
+        let pair = |g: u32| timers.map(|t| (t.set, t.base + 2 * g));
+        match &frame {
+            Some(f) if stale.iter().any(|&s| s) => self.shadows.record(
+                encoder,
+                f,
+                &stale,
+                &view,
+                &self.chunks,
+                &self.texture_bind_group,
+                self.draw_path,
+                version,
+                pair(0),
+                &mut shadow_info,
+            ),
+            _ => {
+                if let Some(t) = timers {
+                    self.empty_timed_pass(encoder, t, 0);
+                }
+            }
         }
 
         let cull_start = Instant::now();
@@ -840,6 +1096,8 @@ impl Renderer {
             translucent_draws: water as u32,
             translucent_quads: water_quads,
             cull_time: cull_start.elapsed(),
+            shadow: shadow_info,
+            bloom_levels: self.post.bloom_levels(gfx.bloom),
             path: Some(self.draw_path),
             view: stats,
             meshlets: self.chunks.meshlet_count(),
@@ -856,7 +1114,7 @@ impl Renderer {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: self.post.hdr_view(),
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -872,7 +1130,11 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: timestamps,
+            timestamp_writes: timers.map(|t| wgpu::RenderPassTimestampWrites {
+                query_set: t.set,
+                beginning_of_pass_write_index: Some(t.base + 2),
+                end_of_pass_write_index: Some(t.base + 3),
+            }),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -880,6 +1142,7 @@ impl Renderer {
         pass.set_bind_group(0, self.view.view_bind_group(), &[]);
         pass.set_bind_group(1, self.chunks.bind_group(), &[]);
         pass.set_bind_group(2, &self.texture_bind_group, &[]);
+        pass.set_bind_group(3, self.shadows.bind_group(), &[]);
         pass.set_index_buffer(
             self.chunks.index_buffer().slice(..),
             wgpu::IndexFormat::Uint32,
@@ -924,6 +1187,23 @@ impl Renderer {
             pass.set_bind_group(1, &self.outline_bind_group, &[]);
             pass.draw(0..72, 0..1);
         }
+        drop(pass);
+        // Bloom (if on), then the tonemap into the output view.
+        if gfx.bloom {
+            self.post.record_bloom(encoder, pair(2));
+        } else if let Some(t) = timers {
+            self.empty_timed_pass(encoder, t, 2);
+        }
+        self.post.record_tonemap(
+            encoder,
+            output,
+            gfx.bloom,
+            timers.map(|t| wgpu::RenderPassTimestampWrites {
+                query_set: t.set,
+                beginning_of_pass_write_index: Some(t.base + 6),
+                end_of_pass_write_index: Some(t.base + 7),
+            }),
+        );
         info
     }
 }
@@ -1023,6 +1303,7 @@ mod tests {
             ("cull.wgsl", include_str!("cull.wgsl")),
             ("outline.wgsl", include_str!("outline.wgsl")),
             ("ui.wgsl", include_str!("ui.wgsl")),
+            ("post.wgsl", include_str!("post.wgsl")),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
@@ -1045,7 +1326,7 @@ mod tests {
 
     #[test]
     fn camera_uniform_matches_wgsl() {
-        assert_eq!(size_of::<CameraUniform>(), 320);
+        assert_eq!(size_of::<CameraUniform>(), 336);
         let src = include_str!("shader.wgsl");
         let start = src.find("struct Camera {").unwrap();
         let body = &src[start..start + src[start..].find("};").unwrap()];
@@ -1071,7 +1352,8 @@ mod tests {
                 "glow",
                 "misc",
                 "water",
-                "lod"
+                "lod",
+                "hdr"
             ]
         );
     }
@@ -1086,17 +1368,6 @@ mod tests {
         assert!(src.contains(&format!("const MOON_LAYER: i32 = {moon};")));
         let water = crate::texture::Tex::Water as u32;
         assert!(src.contains(&format!("const WATER_TEX: u32 = {water};")));
-        // Snell's window normalises the ripple by the tile's base luma.
-        let base = atmosphere::linear(crate::texture::WATER_BASE.map(|c| c as f64 / 255.0));
-        let luma = base.dot(atmosphere::LUMA);
-        let start = src.find("const WATER_BASE_LUMA: f32 = ").unwrap() + 29;
-        let wgsl: f32 = src[start..start + src[start..].find(';').unwrap()]
-            .parse()
-            .unwrap();
-        assert!(
-            (wgsl - luma).abs() < 1e-4,
-            "WATER_BASE_LUMA should be {luma}"
-        );
         let t = (atmosphere::SUN_TILT_DEG as f64).to_radians();
         let num = |name: &str| -> f64 {
             let start = src.find(&format!("const {name}: f32 = ")).expect(name) + name.len() + 14;

@@ -228,7 +228,7 @@ pub const fn padded_index(x: usize, y: usize, z: usize) -> usize; // x + z*34 + 
 | w0 | 29–31 | y bits 5–7 for LOD tiles (y 0..255); 0 in chunk quads. Phase 6a: the LOD level lives in the slot (`origin.y = −level`), see `phase6a-performance.md` §3.1 | 0 |
 | w1 | 0–15 | texture array layer | `Tex as u32` |
 | w1 | 16 | `FLAG_LOWERED_TOP` (Phase 3: water surface) | 0 |
-| w1 | 17 | `FLAG_EMISSIVE` (Phase 5a: face of a light-emitting block, for Phase 6 bloom) | 0 |
+| w1 | 17 | `FLAG_EMISSIVE` (Phase 5a: face of a light-emitting block; Phase 6b: the shader multiplies it by `hdr::EMISSIVE_GAIN` into HDR, so it blooms) | 0 |
 | w1 | 18 + 3k .. 20 + 3k | Phase 5b: corner k water depth 0-7 (water quads only; `docs/design/phase5b-persistence-water.md` §11.3) | 0 |
 | w1 | 30–31 | reserved | 0 |
 | w2 | 0–7 | AO, 2 bits × 4 corners in `Face::corners()` order (BL, BR, TR, TL); 3 = unoccluded | `0xFF` |

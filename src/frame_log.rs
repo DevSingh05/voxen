@@ -31,10 +31,14 @@ pub struct FrameSample {
     pub meshes_applied: u32,
     pub pending: u32,
     pub in_flight: u32,
+    /// Phase 6b: shadow cascades' and post-processing's (bloom + tonemap)
+    /// GPU time, from the same timestamp block as `gpu_ms`.
+    pub shadow_gpu_ms: Option<f64>,
+    pub post_gpu_ms: Option<f64>,
 }
 
 /// The CSV header, exactly.
-pub const CSV_HEADER: &str = "frame,t,interval_ms,acquire_ms,sim_ms,ticks,edit_ms,stream_ms,ui_ms,record_ms,submit_ms,gpu_ms,upload_bytes,meshes_applied,pending,in_flight";
+pub const CSV_HEADER: &str = "frame,t,interval_ms,acquire_ms,sim_ms,ticks,edit_ms,stream_ms,ui_ms,record_ms,submit_ms,gpu_ms,upload_bytes,meshes_applied,pending,in_flight,shadow_gpu_ms,post_gpu_ms";
 
 impl FrameSample {
     /// CPU work on the frame thread (everything but the acquire wait).
@@ -44,9 +48,14 @@ impl FrameSample {
 
     /// One CSV line (no newline); an unknown GPU time is an empty field.
     pub fn csv_line(&self, frame: u64) -> String {
-        let gpu = self.gpu_ms.map_or(String::new(), |g| format!("{g:.3}"));
+        let opt = |v: Option<f64>| v.map_or(String::new(), |g| format!("{g:.3}"));
+        let (gpu, shadow, post) = (
+            opt(self.gpu_ms),
+            opt(self.shadow_gpu_ms),
+            opt(self.post_gpu_ms),
+        );
         format!(
-            "{frame},{:.4},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.3},{gpu},{},{},{},{}",
+            "{frame},{:.4},{:.3},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.3},{gpu},{},{},{},{},{shadow},{post}",
             self.t,
             self.interval_ms,
             self.acquire_ms,
@@ -181,6 +190,25 @@ pub fn summarize(samples: &[FrameSample], period_ms: f64) -> String {
         kv(&mut out, "gpu.p99", pick(&gpu, 99.0));
         kv(&mut out, "gpu.max", *gpu.last().unwrap());
     }
+    for (name, v) in [
+        (
+            "shadow_gpu",
+            sorted(samples.iter().filter_map(|s| s.shadow_gpu_ms)),
+        ),
+        (
+            "post_gpu",
+            sorted(samples.iter().filter_map(|s| s.post_gpu_ms)),
+        ),
+    ] {
+        if !v.is_empty() {
+            kv(
+                &mut out,
+                &format!("{name}.avg"),
+                v.iter().sum::<f64>() / v.len() as f64,
+            );
+            kv(&mut out, &format!("{name}.p99"), pick(&v, 99.0));
+        }
+    }
     let acq = sorted(samples.iter().map(|s| s.acquire_ms));
     kv(&mut out, "acquire.p50", pick(&acq, 50.0));
     let edits = sorted(samples.iter().map(|s| s.edit_ms).filter(|&e| e > 0.0));
@@ -229,7 +257,7 @@ mod tests {
 
     #[test]
     fn csv_format() {
-        assert_eq!(CSV_HEADER.split(',').count(), 16);
+        assert_eq!(CSV_HEADER.split(',').count(), 18);
         let s = FrameSample {
             gpu_ms: Some(1.25),
             ticks: 1,
@@ -237,14 +265,14 @@ mod tests {
             ..sample(1.5, 16.7)
         };
         let line = s.csv_line(7);
-        assert_eq!(line.split(',').count(), 16);
+        assert_eq!(line.split(',').count(), 18);
         assert!(
             line.starts_with("7,1.5000,16.700,14.700,0.100,1,"),
             "{line}"
         );
         assert!(line.contains(",1.250,4096,"));
         let none = sample(0.0, 16.7).csv_line(0);
-        assert!(none.contains(",,0,0,0,0"), "{none}");
+        assert!(none.contains(",,0,0,0,0,,"), "{none}");
     }
 
     #[test]

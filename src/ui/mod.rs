@@ -10,6 +10,7 @@
 
 pub mod font;
 pub mod hud;
+pub mod menu;
 
 use crate::block::{Block, Face};
 

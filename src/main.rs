@@ -11,6 +11,7 @@ mod cli;
 mod frame_log;
 mod frustum;
 mod gpu_cull;
+mod hdr;
 mod headless;
 mod input;
 mod light;
@@ -19,18 +20,22 @@ mod mesh;
 mod meshlet;
 mod noise;
 mod parallel;
+mod post;
 mod qos;
 mod renderer;
 mod save;
 mod script;
 mod session;
 mod settings;
+mod shadow;
+mod shadow_pass;
 mod sim;
 mod stream;
 mod sync_mesh;
 mod texture;
 mod ui;
 mod ui_pass;
+mod user_settings;
 mod workers;
 mod world;
 mod worldgen;
@@ -69,7 +74,8 @@ fn main() -> anyhow::Result<()> {
             world,
             ui_scale,
             save,
-        } => headless::run_script(&path, world, ui_scale, &save),
+            settings,
+        } => headless::run_script(&path, world, ui_scale, &save, settings.as_deref()),
         Command::Screenshot {
             path,
             cam,

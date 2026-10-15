@@ -145,6 +145,10 @@ pub struct Session {
     /// Graphics settings (F8-F10); the leaves mode goes through
     /// [`Session::set_graphics`], which remeshes.
     pub gfx: GraphicsSettings,
+    /// A menu is open (Phase 6b): no ticks (player, day and water
+    /// animation hold still) and no commands, while streaming and
+    /// rendering go on so setting changes fill in behind the menu.
+    pub paused: bool,
     spawn: Spawn,
     autopilot: Option<Autopilot>,
     /// For the F3 biome: the generator, and the last lookup (recomputed only
@@ -174,6 +178,7 @@ impl Session {
             eye_in_water: false,
             settle: false,
             gfx: GraphicsSettings::default(),
+            paused: false,
             spawn,
             autopilot: None,
             generator: None,
@@ -404,7 +409,12 @@ impl Session {
         sink: &mut impl MeshSink,
     ) -> FrameReport {
         let mut r = FrameReport::default();
-        let n = self.clock.advance(dt);
+        // Paused: the clock holds (alpha too), no ticks run.
+        let n = if self.paused {
+            0
+        } else {
+            self.clock.advance(dt)
+        };
         r.ticks = n;
         let t = Instant::now();
         for _ in 0..n {
@@ -430,6 +440,9 @@ impl Session {
 
     /// One tick with `ti`; edits are remeshed at once.
     pub fn step(&mut self, ti: &TickInput, sink: &mut impl MeshSink, r: &mut FrameReport) {
+        if self.paused {
+            return;
+        }
         if self.autopilot.is_some() {
             self.autopilot_tick(sink, r);
             return;
@@ -495,8 +508,29 @@ impl Session {
         self.eye_light_at = Some((self.sim.tick, self.camera.pos));
     }
 
+    /// Applies the GPU-free part of new user settings (Phase 6b §9.1):
+    /// graphics (remesh, LOD rings), the render distance and the field of
+    /// view. The caller handles its renderer (quad reserve, draw path,
+    /// fog), the surface and the UI scale.
+    pub fn apply_settings(&mut self, s: &crate::user_settings::UserSettings) {
+        let mut gfx = s.gfx;
+        // Debug-only settings stay as the session has them.
+        gfx.greedy = self.gfx.greedy;
+        gfx.ambient = self.gfx.ambient;
+        if gfx != self.gfx {
+            self.set_graphics(gfx);
+        }
+        if s.render_distance != self.streamer.config().radius {
+            self.streamer.set_radius(s.render_distance);
+        }
+        self.camera.fov_y = (s.fov_deg as f32).to_radians();
+    }
+
     /// A press-edge command (click), applied and remeshed now.
     pub fn command(&mut self, cmd: Command, sink: &mut impl MeshSink) -> Option<AppliedEdit> {
+        if self.paused {
+            return None;
+        }
         let e = self.sim.command(&mut self.world, cmd)?;
         self.remesh(&e, sink, &mut FrameReport::default());
         Some(e)
@@ -669,6 +703,53 @@ mod tests {
             s.step(&ti, sink, &mut r);
             s.update_view(1.0, 1.0, sink, &mut r);
         }
+    }
+
+    /// A menu pauses the simulation (Phase 6b): no ticks, the day and the
+    /// player hold still, commands are refused, while streaming still
+    /// follows a new render distance.
+    #[test]
+    fn paused_freezes_the_sim_but_streams() {
+        let (mut s, mut sink) = session();
+        ticks(&mut s, &mut sink, TickInput::default(), 3);
+        s.sim.day.paused = false;
+        let (tick, day, feet) = (s.sim.tick, s.sim.day.ticks, s.sim.player.feet);
+        s.paused = true;
+        let mut input = Input::default();
+        for _ in 0..10 {
+            let r = s.frame(0.1, &mut input, 1.0, &mut sink);
+            assert_eq!(r.ticks, 0);
+        }
+        let walk = TickInput {
+            forward: true,
+            ..Default::default()
+        };
+        ticks(&mut s, &mut sink, walk, 5);
+        assert_eq!(
+            (s.sim.tick, s.sim.day.ticks, s.sim.player.feet),
+            (tick, day, feet)
+        );
+        s.camera.pitch = (-60f32).to_radians();
+        s.update_view(1.0, 1.0, &mut sink, &mut FrameReport::default());
+        let t = s.target.expect("looking at the floor");
+        assert!(
+            s.command(Command::Break(t), &mut sink).is_none(),
+            "no edits while paused"
+        );
+        // The radius changes and the stream fills in behind the menu.
+        let us = crate::user_settings::UserSettings {
+            render_distance: 6,
+            fov_deg: 90,
+            ..Default::default()
+        };
+        s.apply_settings(&us);
+        s.update_view(1.0, 1.0, &mut sink, &mut FrameReport::default());
+        assert_eq!(s.streamer.config().radius, 6);
+        assert!((s.camera.fov_y - 90f32.to_radians()).abs() < 1e-6);
+        assert!(s.streamer.is_settled());
+        s.paused = false;
+        let r = s.frame(0.1, &mut input, 1.0, &mut sink);
+        assert!(r.ticks >= 1);
     }
 
     #[test]

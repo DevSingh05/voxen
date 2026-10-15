@@ -1,7 +1,10 @@
 // Block shader. Vertex pulling: there are no vertex buffers. Each 16-byte quad
 // in the `quads` pool expands to 4 vertices; see docs/design/phase2-chunks.md
 // §7 for the bit layout (mirrored by `Quad::pack` in mesh.rs). Lighting, the
-// sky and the day/night cycle: docs/design/phase5a-lighting.md §10.
+// sky and the day/night cycle: docs/design/phase5a-lighting.md §10. Sun
+// shadows and HDR: docs/design/phase6b-visuals.md §3-4. Every output here is
+// linear HDR (an `Rgba16Float` target); only emissive faces, the sun and the
+// moon exceed 1. The tonemap (post.wgsl) encodes and dithers.
 
 // Must match `CameraUniform` in renderer.rs (a test checks the field order).
 struct Camera {
@@ -43,6 +46,25 @@ struct Camera {
     // (blocks, 0 = no haze; `atmosphere::haze`), w = T-junction epsilon in
     // blocks (constant: an orthographic view's).
     lod: vec4<f32>,
+    // x = emissive gain, y = sun gain, z = moon gain (`hdr.rs`), w = the
+    // underwater ripple drift (pixels, from the sim tick).
+    hdr: vec4<f32>,
+};
+
+// Must match `ShadowUniform` in shadow_pass.rs (a test checks the order).
+struct Shadow {
+    // Light view-projection per cascade, relative to cam_block.
+    cascades: array<mat4x4<f32>, 4>,
+    // xyz = unit direction toward the (quantised) sun, w = k, the sun's
+    // share of the sky term (0: no shadow lookups at all).
+    sun: vec4<f32>,
+    // World size of one texel per cascade (blocks).
+    texel: vec4<f32>,
+    // x = cascade count, y = 1 / resolution, z = fade start, w = fade end
+    // (blocks, horizontal).
+    params: vec4<f32>,
+    // x = PCF taps (1 or 4), y = blend band (share of the half-size), zw = 0.
+    pcf: vec4<f32>,
 };
 
 // Group 0 is the view (`gpu_cull::CullView`): its camera and the GPU
@@ -64,6 +86,13 @@ struct Camera {
 @group(1) @binding(3) var<storage, read> meshlets: array<Meshlet>;
 @group(2) @binding(0) var block_textures: texture_2d_array<f32>;
 @group(2) @binding(1) var block_sampler: sampler;
+// Group 3 (world pipelines only; the shadow passes render into these maps):
+// the cascades' depth array (1 = nearest the sun), a comparison sampler
+// (`GreaterEqual`: lit iff the receiver's depth ≥ the stored one) and the
+// fit. Bound always; with shadows off it is a 1×1 dummy and `sun.w` is 0.
+@group(3) @binding(0) var shadow_map: texture_depth_2d_array;
+@group(3) @binding(1) var shadow_cmp: sampler_comparison;
+@group(3) @binding(2) var<uniform> shadow: Shadow;
 
 // `Face::corners()` for faces +X -X +Y -Y +Z -Z, each BL, BR, TR, TL.
 // A unit test in mesh.rs mirrors this decode on the CPU.
@@ -103,6 +132,8 @@ struct VertexOut {
     @location(3) light: vec3<f32>,
     // The cross-fade code of this quad's slot and quadrant (0 = none).
     @location(4) @interpolate(flat) fade: u32,
+    // Bits 0-2: the face (`Face` order), bit 3: emissive (word 1 bit 17).
+    @location(5) @interpolate(flat) face: u32,
 };
 
 // The water pass's vertex output: the shared one plus the corner's water
@@ -116,6 +147,7 @@ struct WaterOut {
     @location(4) depth: f32,
     @location(5) @interpolate(flat) top: u32,
     @location(6) @interpolate(flat) fade: u32,
+    @location(7) @interpolate(flat) face: u32,
 };
 
 // Opaque and cutout terrain: corner `vi & 3` of quad `vi >> 2` of chunk (or
@@ -201,6 +233,7 @@ fn water_vertex(qi: u32, vi: u32, slot: u32, expand: bool) -> WaterOut {
     out.light = v.light;
     out.depth = f32(extractBits(q.y, 18u + 3u * corner, 3u));
     out.fade = v.fade;
+    out.face = v.face;
     out.top = select(0u, 1u, extractBits(q.x, 25u, 3u) == 2u);
     return out;
 }
@@ -281,7 +314,129 @@ fn vertex(qi: u32, vi: u32, slot: u32, expand: bool) -> VertexOut {
     // LOD tiles: quadrant (x ≥ 16, z ≥ 16 cells); chunks: byte 0.
     let quadrant = select(0u, u32(p.x >= 16u) | (u32(p.z >= 16u) << 1u), level > 0u);
     out.fade = extractBits(slot_info[slot].y, 8u * quadrant, 8u);
+    out.face = face | (extractBits(q.y, 17u, 1u) << 3u);
     return out;
+}
+
+// Shadow casters (docs/design/phase6b-visuals.md §3.5): the shared vertex
+// through a cascade's camera uniform (its light matrix; `lod.y` = 0 and
+// `lod.w` = half a texel of T-junction epsilon), with casters nearer the
+// sun than the near plane pancaked onto it (w = 1 in an orthographic view;
+// the slab stays short, so Depth16 is precise enough). Back faces only: the
+// pipelines cull front faces.
+fn pancake(v: VertexOut) -> VertexOut {
+    var out = v;
+    out.clip.z = min(out.clip.z, out.clip.w);
+    return out;
+}
+
+@vertex
+fn vs_shadow(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> VertexOut {
+    return pancake(vertex(u32(chunks[slot].w) + (vi >> 2u), vi & 3u, slot, true));
+}
+
+@vertex
+fn vs_shadow_meshlet(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VertexOut {
+    return pancake(meshlet_vertex(visible_opaque[inst], vi));
+}
+
+@vertex
+fn vs_shadow_meshlet_fade(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VertexOut {
+    return pancake(meshlet_vertex(visible_fade[inst], vi));
+}
+
+@vertex
+fn vs_shadow_meshlet_cutout(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VertexOut {
+    return pancake(meshlet_vertex(visible_cutout[inst], vi));
+}
+
+// Fancy leaves cast cutout shadows: dappled light through the holes.
+@fragment
+fn fs_shadow_cutout(in: VertexOut) {
+    let a = textureSample(block_textures, block_sampler, in.uv, in.layer).a;
+    if a < 0.5 {
+        discard;
+    }
+}
+
+const FACE_NORMAL = array<vec3<f32>, 6>(
+    vec3(1., 0., 0.), vec3(-1., 0., 0.), vec3(0., 1., 0.),
+    vec3(0., -1., 0.), vec3(0., 0., 1.), vec3(0., 0., -1.),
+);
+
+// One tap of cascade `k` at `uv`.
+fn cascade_tap(k: u32, uv: vec2<f32>, dref: f32) -> f32 {
+    return textureSampleCompareLevel(shadow_map, shadow_cmp, uv, k, dref);
+}
+
+// One cascade's comparison at `p` (relative to cam_block): 1 = lit.
+fn shadow_tap(k: u32, p: vec3<f32>) -> f32 {
+    let lc = shadow.cascades[k] * vec4(p, 1.0);
+    let uv = lc.xy * vec2(0.5, -0.5) + 0.5;
+    // Beyond the near plane (pancaked casters live there): reads as lit
+    // unless something was pancaked on top.
+    let dref = min(lc.z, 1.0);
+    if shadow.pcf.x < 2.0 {
+        return cascade_tap(k, uv, dref);
+    }
+    // 4 bilinear taps half a texel apart: a 3×3 tent.
+    let d = 0.5 * shadow.params.y;
+    var s = cascade_tap(k, uv + vec2(-d, -d), dref);
+    s += cascade_tap(k, uv + vec2(d, -d), dref);
+    s += cascade_tap(k, uv + vec2(-d, d), dref);
+    s += cascade_tap(k, uv + vec2(d, d), dref);
+    return s * 0.25;
+}
+
+// How much direct sun reaches a fragment (docs/design/phase6b-visuals.md
+// §3.6): the N·L wrap times the shadow lookup. `view` is eye → fragment,
+// `face` the face bits, `xy` the pixel (the cascade blend dither). Mirrored
+// by `shadow::wrap` and `shadow::receiver_offset`.
+fn sun_vis(view: vec3<f32>, face: u32, xy: vec2<f32>) -> f32 {
+    if shadow.sun.w <= 0.0 {
+        return 1.0;
+    }
+    let n = FACE_NORMAL[face & 7u];
+    let sun = shadow.sun.xyz;
+    let ndl = dot(n, sun);
+    let w = smoothstep(-0.2, 0.2, ndl);
+    if w <= 0.0 {
+        return 0.0;
+    }
+    let fade = smoothstep(shadow.params.z, shadow.params.w, length(view.xz));
+    if fade >= 1.0 {
+        return w;
+    }
+    // Pixel lock: the in-plane axes snap to the 1/16 texture grid, so
+    // shadow edges step in whole texture pixels anchored to the world.
+    let p0 = view + camera.eye_frac.xyz;
+    let p = mix((floor(p0 * 16.0) + 0.5) / 16.0, p0, abs(n));
+    // The first cascade holding the point; in the outer band of one, a
+    // fixed screen dither hands a growing share to the next (seam blend).
+    let count = u32(shadow.params.x);
+    let band = shadow.pcf.y;
+    var k = count;
+    for (var c = 0u; c < count; c++) {
+        let lc = shadow.cascades[c] * vec4(p, 1.0);
+        let m = max(abs(lc.x), abs(lc.y));
+        if m <= 1.0 - band {
+            k = c;
+            break;
+        }
+        if m <= 1.0 && (c + 1u == count || ign(xy) >= (m - (1.0 - band)) / band) {
+            k = c;
+            break;
+        }
+    }
+    if k == count {
+        return w;
+    }
+    // Sun-facing: one texel along the normal (the wall-base edge texel).
+    // Facing away (the wrap band): half a block toward the sun, into its
+    // own block, so it never compares against itself.
+    let off = select(sun * 0.5, n * shadow.texel[k], ndl > 0.0);
+    let s = shadow_tap(k, p + off);
+    return w * mix(s, 1.0, fade);
 }
 
 // Minecraft's light-level curve.
@@ -302,9 +457,13 @@ const LUMA = vec3(0.2126, 0.7152, 0.0722);
 // fragment (a per-vertex curve washed gradients out). Minecraft's order, in
 // perceptual space: sky scaled by the time of day plus warm block light,
 // clamped, the brightness slider after the sum; then the ambient floor and
-// linearisation for the sRGB target. Mirrored by `atmosphere::light_mult`.
-fn light_mult(sky: f32, blk: f32) -> vec3<f32> {
-    var p = bright(sky) * camera.sky_light.rgb + warm(bright(blk)) * camera.block_light.rgb;
+// linearisation. `vis` is the direct sun reaching the fragment (`sun_vis`):
+// only the sun's share k of the sky term depends on it, so caves (sky 0)
+// never darken twice, and with k = 0 (night, shadows off) this is the Phase
+// 6a function exactly. Mirrored by `atmosphere::light_mult`.
+fn light_mult(sky: f32, blk: f32, vis: f32) -> vec3<f32> {
+    let k = shadow.sun.w;
+    var p = bright(sky) * camera.sky_light.rgb * (1.0 - k + k * vis) + warm(bright(blk)) * camera.block_light.rgb;
     p = clamp(p, vec3(0.0), vec3(1.0));
     let g = camera.block_light.w;
     let q = (1.0 - p) * (1.0 - p);
@@ -346,8 +505,8 @@ fn night_grade(albedo: vec3<f32>, c: vec3<f32>, sky: f32, blk: f32) -> vec3<f32>
 // Albedo × light × AO × face shade (`light` is the vertex light varying),
 // graded at night. The branch is uniform, and by day it skips the grade
 // entirely, so day frames are bit-identical to Phase 5a.
-fn lit(albedo: vec3<f32>, light: vec3<f32>) -> vec3<f32> {
-    var c = albedo * light_mult(light.x, light.y) * light.z;
+fn lit(albedo: vec3<f32>, light: vec3<f32>, vis: f32) -> vec3<f32> {
+    var c = albedo * light_mult(light.x, light.y, vis) * light.z;
     if camera.misc.x > 0.0 {
         c = night_grade(albedo, c, light.x, light.y);
     }
@@ -386,7 +545,8 @@ fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     // Off underwater and once the sun has set (`misc.w` = sky bodies on).
     let up = camera.misc.w * smoothstep(-0.05, 0.05, s.y);
     if up > 0.0 && ct > 0.5 {
-        let a = sqrt(2.0 * (1.0 - ct)); // ≈ the angle to the sun
+        // ≈ the angle to the sun (ct can round above 1: no NaN).
+        let a = sqrt(max(2.0 * (1.0 - ct), 0.0));
         c += HALO * up * (0.3 * exp(-a / 0.05) + 0.06 * exp(-a / 0.25));
     }
     return c;
@@ -436,12 +596,20 @@ fn faded_out(code: u32, xy: vec2<f32>) -> bool {
     return n < f32(code - 128u) / 128.0;
 }
 
+// Lit surface colour in HDR: the light, the sun's visibility, and the
+// emissive gain (before fog, so emitters fade into it like any surface).
+fn surface(albedo: vec3<f32>, in: VertexOut) -> vec3<f32> {
+    let vis = sun_vis(in.view, in.face, in.clip.xy);
+    let gain = select(1.0, camera.hdr.x, (in.face & 8u) != 0u);
+    return lit(albedo, in.light, vis) * gain;
+}
+
 // Opaque pass. Never `discard` here: on tile-based GPUs it disables hidden
 // surface removal for the whole draw.
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
-    return vec4<f32>(apply_fog(lit(color.rgb, in.light), in.view), 1.0);
+    return vec4<f32>(apply_fog(surface(color.rgb, in), in.view), 1.0);
 }
 
 // Cross-fading opaque ranges (their own pipeline, so `fs_main` never
@@ -452,7 +620,7 @@ fn fs_fade(in: VertexOut) -> @location(0) vec4<f32> {
     if faded_out(in.fade, in.clip.xy) {
         discard;
     }
-    return vec4<f32>(apply_fog(lit(color.rgb, in.light), in.view), 1.0);
+    return vec4<f32>(apply_fog(surface(color.rgb, in), in.view), 1.0);
 }
 
 // Cutout pass (fancy leaves): alpha-tested, depth-written, after the opaque
@@ -463,12 +631,56 @@ fn fs_cutout(in: VertexOut) -> @location(0) vec4<f32> {
     if color.a < 0.5 || faded_out(in.fade, in.clip.xy) {
         discard;
     }
-    return vec4<f32>(apply_fog(lit(color.rgb, in.light), in.view), 1.0);
+    return vec4<f32>(apply_fog(surface(color.rgb, in), in.view), 1.0);
 }
 
-// Luma of the water tile's base colour (`texture::WATER_BASE`, linear;
-// a test checks): the ripple pattern's brightness in Snell's window.
-const WATER_BASE_LUMA: f32 = 0.1372;
+// A hash of an integer pixel to [0, 1) (PCG; wrapping arithmetic).
+fn hash2i(p: vec2<i32>) -> f32 {
+    return f32(pcg((bitcast<u32>(p.x) * 0x8DA6B343u) ^ (bitcast<u32>(p.y) * 0xD8163841u))) / 4294967296.0;
+}
+
+// Floor division (negative-safe; WGSL integer division truncates).
+fn fdiv(a: vec2<i32>, b: i32) -> vec2<i32> {
+    return (a - select(vec2(0), vec2(b - 1), a < vec2(0))) / b;
+}
+
+// Value noise on a lattice of `cell` pixels: smooth bilinear blend of 4
+// hashes, with the fraction taken from the integer pixel, so it is constant
+// inside each texture pixel (pixel art). Mirrored by `texture::vnoise`.
+fn vnoise(p: vec2<i32>, cell: i32) -> f32 {
+    let c = fdiv(p, cell);
+    var f = vec2<f32>(p - c * cell) / f32(cell);
+    f = f * f * (3.0 - 2.0 * f);
+    let a = hash2i(c);
+    let b = hash2i(c + vec2(1, 0));
+    let d = hash2i(c + vec2(0, 1));
+    let e = hash2i(c + vec2(1, 1));
+    return mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
+}
+
+// Ripple constants (`texture::RIPPLE_*`; a test checks): crest lattice
+// cells, the contour band, crest brightness and the share of crest pixels
+// (so the mean brightness is 1).
+const RIPPLE_CELL_A: i32 = 7;
+const RIPPLE_CELL_B: i32 = 13;
+const RIPPLE_BAND: f32 = 0.04;
+const RIPPLE_CREST: f32 = 0.35;
+const RIPPLE_CREST_MEAN: f32 = 0.19;
+
+// Underwater surface ripples seen from below (docs/design/phase6b-visuals.md
+// §7): thin caustic-like lines along the 0.5 contour of two drifting value
+// noise octaves on the 1/16 pixel grid, times a broad patch layer. World
+// space, so no period (the old per-block tile stamp repeated every block).
+// Mirrored by `texture::ripple_noise`.
+fn ripple(view: vec3<f32>) -> f32 {
+    let pix = camera.cam_block.xz * 16 + vec2<i32>(floor((view.xz + camera.eye_frac.xz) * 16.0));
+    let t = i32(camera.hdr.w);
+    let n1 = vnoise(pix + vec2(t, 0), RIPPLE_CELL_A);
+    let n2 = vnoise(pix + vec2(-t / 2, t), RIPPLE_CELL_B);
+    let crest = select(0.0, 1.0, abs(0.6 * n1 + 0.4 * n2 - 0.5) < RIPPLE_BAND);
+    let broad = vnoise(pix, 96);
+    return (1.0 - RIPPLE_CREST * RIPPLE_CREST_MEAN + RIPPLE_CREST * crest) * (0.85 + 0.30 * broad);
+}
 
 // How much block light the water scatters (linear, at level 15).
 const WATER_GLOW: f32 = 0.45;
@@ -498,17 +710,17 @@ fn fs_water(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if camera.fog.w > 0.5 && !front && in.top == 1u {
         let c_up = normalize(in.view).y;
         let window = smoothstep(0.64, 0.69, c_up);
-        let ripple = dot(color.rgb, LUMA) / WATER_BASE_LUMA;
+        let rp = ripple(in.view);
         // The mirrored water (the fog colour) keeps half the ripple
         // pattern, so the surface still reads as a ceiling.
-        let tir = camera.sky_horizon.rgb * mix(1.0, ripple, 0.5);
-        let rgb = mix(tir, camera.water.rgb * ripple, window);
+        let tir = camera.sky_horizon.rgb * mix(1.0, rp, 0.5);
+        let rgb = mix(tir, camera.water.rgb * rp, window);
         return vec4<f32>(apply_fog(rgb, in.view), mix(1.0, 0.6, window));
     }
     let k = 1.0 - exp(-in.depth / 2.5);
     var alpha = mix(0.50, 0.88, k);
     let tint = mix(vec3(1.02, 1.10, 1.04), vec3(1.0), k);
-    var c = lit(color.rgb * tint, in.light);
+    var c = lit(color.rgb * tint, in.light, sun_vis(in.view, in.face, in.clip.xy));
     // Block light scattered in the water: added warm, not multiplied by
     // the blue albedo (which turned a glowstone's pool pale blue).
     let glow = pow(warm(bright(in.light.y)) * camera.block_light.rgb, vec3(2.2));
@@ -709,16 +921,14 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
         let s = camera.sun_dir.xyz;
         let px = camera.misc.y;
         // Bodies sink into the horizon colour as they set. Painted over the
-        // sky (an added sun washed its rim into one white square); Phase 6
-        // HDR can make the sun additive and brighter than 1.
+        // sky (coverage) with their colour × the HDR gain: the sun is far
+        // above 1 and blooms; the tonemap keeps its disc from clipping.
         let sun = body(dir, s, 0.1, SUN_LAYER, px) * smoothstep(-0.02, 0.02, s.y);
-        c = c * (1.0 - sun.a) + sun.rgb;
+        c = c * (1.0 - sun.a) + sun.rgb * camera.hdr.y;
         let moon = body(dir, -s, 0.07, MOON_LAYER, px) * smoothstep(-0.02, 0.02, -s.y);
-        c = c * (1.0 - moon.a) + moon.rgb;
+        c = c * (1.0 - moon.a) + moon.rgb * camera.hdr.z;
     }
-    // ±0.5 of an 8-bit step in the output (sRGB) space: no banding in the
-    // dark night gradient (until the Phase 6 HDR target).
-    let d = (ign(in.clip.xy) - 0.5) / 255.0;
-    c = pow(max(pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)) + d, vec3(0.0)), vec3(2.2));
+    // No dither here: the HDR target doesn't band; the tonemap dithers at
+    // the 8-bit quantisation.
     return vec4<f32>(c, 1.0);
 }

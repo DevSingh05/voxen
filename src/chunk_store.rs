@@ -314,6 +314,10 @@ pub struct ChunkStore {
     /// Bumped whenever a buffer bound by a bind group is replaced, so
     /// dependents (the cull pass) rebuild theirs.
     generation: u64,
+    /// Bumped whenever what is drawn changes (a mesh placed or removed, an
+    /// ownership or fade change): the shadow cascades' cache key (Phase 6b
+    /// §3.10). Separate from `generation`.
+    content_version: u64,
 }
 
 impl ChunkStore {
@@ -385,6 +389,7 @@ impl ChunkStore {
                 d
             },
             generation: 0,
+            content_version: 0,
         }
     }
 
@@ -502,6 +507,9 @@ impl ChunkStore {
         if let Some(&i) = self.by_pos.get(&ResKey::Lod(key)) {
             let r = &mut self.resident[i];
             if let Some(l) = &mut r.lod {
+                if l.owned != st.owned || l.fades != st.fades {
+                    self.content_version += 1;
+                }
                 l.owned = st.owned;
                 l.fades = st.fades;
                 self.slot_info[r.slot as usize] = [st.owned as u32, st.packed_fades()];
@@ -513,6 +521,14 @@ impl ChunkStore {
     /// Whether a column's chunk meshes are drawn, and their fade; applies
     /// to its resident chunks and to chunks uploaded later.
     pub fn set_column_draw(&mut self, col: ColumnPos, st: ColumnDraw) {
+        let old = self
+            .column_draw
+            .get(&col)
+            .copied()
+            .unwrap_or(ColumnDraw::SHOWN);
+        if old != st {
+            self.content_version += 1;
+        }
         if st == ColumnDraw::SHOWN {
             self.column_draw.remove(&col);
         } else {
@@ -547,6 +563,7 @@ impl ChunkStore {
         info: [u32; 2],
     ) -> Upsert {
         let len = quads.len() as u32;
+        self.content_version += 1;
         if quads.len() > MAX_QUADS_PER_CHUNK as usize {
             // Drawing it would read past the shared index buffer.
             log::error!(
@@ -775,6 +792,11 @@ impl ChunkStore {
         self.generation
     }
 
+    /// See the `content_version` field.
+    pub fn content_version(&self) -> u64 {
+        self.content_version
+    }
+
     pub fn meshlet_buffer(&self) -> &wgpu::Buffer {
         &self.meshlet_buf
     }
@@ -817,6 +839,7 @@ impl ChunkStore {
         let Some(i) = self.by_pos.remove(&key) else {
             return false;
         };
+        self.content_version += 1;
         let old = self.resident.swap_remove(i);
         if let Some(moved) = self.resident.get(i) {
             self.by_pos.insert(moved.key, i);

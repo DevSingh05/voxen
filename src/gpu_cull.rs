@@ -14,9 +14,9 @@
 //! [`GpuCull`] holds what every view shares (pipelines and layouts);
 //! [`CullView`] one view's parameters, scratch, visible lists, draw
 //! arguments and its render bind group (the view's camera uniform plus the
-//! lists). The camera is one view; a Phase 6b shadow cascade is another
-//! `CullView` with its own [`ViewCull`] (6 planes, no face test, no
-//! distance cull), recorded into the same encoder.
+//! lists). The camera is one view; each Phase 6b shadow cascade is another
+//! `CullView` with its own [`ViewCull`] (6 planes, the light's face mask,
+//! no distance cull), recorded into the same encoder.
 
 use wgpu::util::DeviceExt;
 
@@ -93,6 +93,7 @@ impl CullParams {
                 match view.faces {
                     FaceCull::Eye => 0,
                     FaceCull::Off => 1,
+                    FaceCull::Light(mask) => 2 | (mask as u32) << 8,
                 },
                 list_stride,
             ],
@@ -376,19 +377,10 @@ impl CullView {
         &self.params
     }
 
-    /// Records the three cull dispatches into `encoder` (in their own
-    /// compute pass), after `prepare` and once its parameters are uploaded.
-    pub fn record(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        cull: &GpuCull,
-        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
-    ) {
+    /// Records the three dispatches into an open compute pass (the camera
+    /// and every shadow cascade share one pass: a pass costs CPU time).
+    pub fn record_in(&self, pass: &mut wgpu::ComputePass<'_>, cull: &GpuCull) {
         let groups = self.groups;
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("cull"),
-            timestamp_writes: timestamps,
-        });
         pass.set_bind_group(0, self.bind_group.as_ref(), &[]);
         pass.set_pipeline(&cull.local);
         pass.dispatch_workgroups(groups, 1, 1);

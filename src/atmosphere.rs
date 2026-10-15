@@ -293,7 +293,30 @@ pub fn light_mult(
     gamma: f32,
     ambient: f32,
 ) -> Vec3 {
-    let p = (bright(sky) * sky_light + warm(bright(blk)) * block_tint).clamp(Vec3::ZERO, Vec3::ONE);
+    light_mult_sun(sky, blk, sky_light, block_tint, gamma, ambient, 0.0, 1.0)
+}
+
+/// [`light_mult`] with the Phase 6b sun term: `k` is the sun's share of the
+/// sky term (`shadow::sun_share`, 0 when shadows are off or at night) and
+/// `vis` the direct sun reaching the surface (N·L wrap × shadow). Only the
+/// sky term depends on them, so sky level 0 (caves) never changes.
+#[allow(
+    dead_code,
+    reason = "CPU reference for the shader's light_mult(); used by tests"
+)]
+#[allow(clippy::too_many_arguments, reason = "mirrors the shader's inputs")]
+pub fn light_mult_sun(
+    sky: f32,
+    blk: f32,
+    sky_light: Vec3,
+    block_tint: Vec3,
+    gamma: f32,
+    ambient: f32,
+    k: f32,
+    vis: f32,
+) -> Vec3 {
+    let p = (bright(sky) * sky_light * (1.0 - k + k * vis) + warm(bright(blk)) * block_tint)
+        .clamp(Vec3::ZERO, Vec3::ONE);
     let lifted = Vec3::ONE - (Vec3::ONE - p).powf(4.0);
     let p = p.lerp(lifted, gamma);
     // A grey lift of the luminance up to the floor, which the slider scales.
@@ -693,5 +716,45 @@ mod tests {
         }
         let src = include_str!("shader.wgsl");
         assert!(src.contains(&format!("const HAZE_MAX: f32 = {HAZE_MAX:?};")));
+    }
+
+    /// The Phase 6a light function, kept as the oracle: the sun term with
+    /// k = 0 (shadows off, night) must equal it bit for bit.
+    fn light_mult_6a(sky: f32, blk: f32, sky_light: Vec3, gamma: f32, ambient: f32) -> Vec3 {
+        let p = (bright(sky) * sky_light + warm(bright(blk))).clamp(Vec3::ZERO, Vec3::ONE);
+        let lifted = Vec3::ONE - (Vec3::ONE - p).powf(4.0);
+        let p = p.lerp(lifted, gamma);
+        let floor = ambient * (0.75 + 0.5 * gamma);
+        let luma = p.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let p = (p + Vec3::splat((floor - luma).max(0.0))).min(Vec3::ONE);
+        p.powf(2.2)
+    }
+
+    #[test]
+    fn sun_term_keeps_6a_and_caves() {
+        let noon = SkyState::at(6000.0);
+        for s in 0..=15 {
+            for b in [0.0, 7.0, 15.0] {
+                for vis in [0.0, 0.5, 1.0] {
+                    let s = s as f32;
+                    let old = light_mult_6a(s, b, noon.sky_light, 0.5, 0.25);
+                    let off = light_mult_sun(s, b, noon.sky_light, Vec3::ONE, 0.5, 0.25, 0.0, vis);
+                    assert_eq!(off, old, "k = 0 is Phase 6a exactly");
+                    let lit = light_mult_sun(s, b, noon.sky_light, Vec3::ONE, 0.5, 0.25, 0.4, 1.0);
+                    assert_eq!(lit, old, "a fully lit face is unchanged");
+                }
+            }
+        }
+        // Sky light 0 (caves): the shadow term changes nothing.
+        for vis in [0.0, 0.3, 1.0] {
+            let a = light_mult_sun(0.0, 9.0, noon.sky_light, Vec3::ONE, 0.5, 0.25, 0.4, vis);
+            let b = light_mult_sun(0.0, 9.0, noon.sky_light, Vec3::ONE, 0.5, 0.25, 0.0, 1.0);
+            assert_eq!(a, b);
+        }
+        // Shadowed / lit in the perceptual sky term at noon: 1 − k.
+        let k = crate::shadow::sun_share(noon.sun_dir.y);
+        assert!((k - crate::shadow::SUN_SHARE).abs() < 1e-6);
+        let term = |vis: f32| bright(15.0) * noon.sky_light.x * (1.0 - k + k * vis);
+        assert!((term(0.0) / term(1.0) - 0.6).abs() < 1e-6);
     }
 }

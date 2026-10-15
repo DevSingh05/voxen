@@ -152,6 +152,96 @@ fn water_pixel(x: u32, y: u32, f: u32) -> [u8; 4] {
     p
 }
 
+/// PCG integer hash (the shaders' `pcg`, wrapping u32 arithmetic).
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "CPU mirror of the shader; used by tests")
+)]
+pub fn pcg(v: u32) -> u32 {
+    let s = v.wrapping_mul(747796405).wrapping_add(2891336453);
+    let w = ((s >> ((s >> 28) + 4)) ^ s).wrapping_mul(277803737);
+    (w >> 22) ^ w
+}
+
+/// The shader's `hash2i`: an integer pixel to [0, 1).
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "CPU mirror of the shader; used by tests")
+)]
+fn hash2i(x: i32, y: i32) -> f32 {
+    let h = pcg((x as u32).wrapping_mul(0x8DA6B343) ^ (y as u32).wrapping_mul(0xD8163841));
+    (h as f64 / 4_294_967_296.0) as f32
+}
+
+/// The shader's `vnoise`: value noise on a lattice of `cell` pixels with a
+/// smoothstep blend, constant inside each pixel (the fraction comes from
+/// the integer pixel), negative-safe.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "CPU mirror of the shader; used by tests")
+)]
+pub fn vnoise(x: i32, y: i32, cell: i32) -> f32 {
+    let (cx, cy) = (x.div_euclid(cell), y.div_euclid(cell));
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let fx = s((x - cx * cell) as f32 / cell as f32);
+    let fy = s((y - cy * cell) as f32 / cell as f32);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    lerp(
+        lerp(hash2i(cx, cy), hash2i(cx + 1, cy), fx),
+        lerp(hash2i(cx, cy + 1), hash2i(cx + 1, cy + 1), fx),
+        fy,
+    )
+}
+
+/// Ripple crest lattice cells (texture pixels) and the crest band: thin
+/// lines along the 0.5 contour of two drifting value-noise octaves, like
+/// caustic lines seen from below.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "CPU mirror of the shader; used by tests")
+)]
+pub const RIPPLE_CELLS: (i32, i32) = (7, 13);
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "CPU mirror of the shader; used by tests")
+)]
+pub const RIPPLE_BAND: f32 = 0.04;
+/// Brightness of a crest over the mean.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "CPU mirror of the shader; used by tests")
+)]
+pub const RIPPLE_CREST: f32 = 0.35;
+/// The share of pixels on a crest (measured by `ripple_mean_is_one`), so the
+/// pattern's mean brightness is 1 like the tile luma it replaced.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "CPU mirror of the shader; used by tests")
+)]
+pub const RIPPLE_CREST_MEAN: f32 = 0.19;
+
+/// CPU mirror of `ripple()` in shader.wgsl (Phase 6b §7): the brightness of
+/// the underwater surface at world texture pixel `(x, z)` (block × 16 +
+/// pixel) and drift `t` (pixels, `floor(sim tick / 4)`). World-space, so
+/// it has no period; the old per-block tile stamp repeated every 16 px.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "CPU mirror of the shader; used by tests")
+)]
+pub fn ripple_noise(x: i32, z: i32, t: i32) -> f32 {
+    let (a, b) = RIPPLE_CELLS;
+    let n1 = vnoise(x + t, z, a);
+    let n2 = vnoise(x - t / 2, z + t, b);
+    let m = 0.6 * n1 + 0.4 * n2;
+    let crest = if (m - 0.5).abs() < RIPPLE_BAND {
+        1.0
+    } else {
+        0.0
+    };
+    let broad = vnoise(x, z, 96);
+    (1.0 - RIPPLE_CREST * RIPPLE_CREST_MEAN + RIPPLE_CREST * crest) * (0.85 + 0.30 * broad)
+}
+
 /// RGBA8 sRGB pixels of water frame `f` (0..32; 32 equals 0).
 pub fn water_frame_tile(f: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity((TILE * TILE * 4) as usize);
@@ -709,5 +799,85 @@ mod tests {
         for (i, tex) in Tex::ALL.iter().enumerate() {
             assert_eq!(*tex as usize, i);
         }
+    }
+
+    /// The ripple's mean brightness is 1 (the constant is the measured
+    /// crest share), over a big world area and several drift steps.
+    #[test]
+    fn ripple_mean_is_one() {
+        let (mut sum, mut crest, mut n) = (0.0f64, 0u64, 0u64);
+        for t in [0, 37, 1000] {
+            for z in (-2048..2048).step_by(3) {
+                for x in (-2048..2048).step_by(3) {
+                    let v = ripple_noise(x, z, t);
+                    sum += v as f64;
+                    crest += (v > ripple_noise_base(x, z) + 0.1) as u64;
+                    n += 1;
+                }
+            }
+        }
+        let share = crest as f64 / n as f64;
+        assert!(
+            (share - RIPPLE_CREST_MEAN as f64).abs() < 0.01,
+            "crest share {share:.4}: update RIPPLE_CREST_MEAN"
+        );
+        assert!(
+            (sum / n as f64 - 1.0).abs() < 0.02,
+            "mean {}",
+            sum / n as f64
+        );
+    }
+
+    /// The ripple without a crest at this pixel (test helper).
+    fn ripple_noise_base(x: i32, z: i32) -> f32 {
+        (1.0 - RIPPLE_CREST * RIPPLE_CREST_MEAN) * (0.85 + 0.30 * vnoise(x, z, 96))
+    }
+
+    /// No per-block period: shifting by one block (16 px) decorrelates the
+    /// pattern (the old tile stamp correlated perfectly), and it is
+    /// continuous across 0 and deterministic.
+    #[test]
+    fn ripple_has_no_block_period() {
+        let corr = |dx: i32| {
+            let (mut sxy, mut sx, mut sy, mut sxx, mut syy, mut n) =
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0f64);
+            for z in 0..1024 {
+                for x in 0..1024 {
+                    let a = ripple_noise(x, z, 5) as f64;
+                    let b = ripple_noise(x + dx, z, 5) as f64;
+                    sxy += a * b;
+                    sx += a;
+                    sy += b;
+                    sxx += a * a;
+                    syy += b * b;
+                    n += 1.0;
+                }
+            }
+            let cov = sxy / n - sx / n * sy / n;
+            cov / ((sxx / n - (sx / n).powi(2)) * (syy / n - (sy / n).powi(2))).sqrt()
+        };
+        let c16 = corr(16);
+        assert!(c16 < 0.5, "correlation at one block: {c16}");
+        assert!(corr(0) > 0.999);
+        // Continuous across 0: neighbouring pixels of the smooth octaves
+        // differ by a fraction of their range.
+        for z in -8..8 {
+            assert!((vnoise(-1, z, 7) - vnoise(0, z, 7)).abs() < 0.35);
+        }
+        assert_eq!(ripple_noise(-17, 33, 9), ripple_noise(-17, 33, 9));
+    }
+
+    #[test]
+    fn ripple_constants_match_wgsl() {
+        let src = include_str!("shader.wgsl");
+        let (a, b) = RIPPLE_CELLS;
+        assert!(src.contains(&format!("const RIPPLE_CELL_A: i32 = {a};")));
+        assert!(src.contains(&format!("const RIPPLE_CELL_B: i32 = {b};")));
+        assert!(src.contains(&format!("const RIPPLE_BAND: f32 = {RIPPLE_BAND:?};")));
+        assert!(src.contains(&format!("const RIPPLE_CREST: f32 = {RIPPLE_CREST:?};")));
+        assert!(src.contains(&format!(
+            "const RIPPLE_CREST_MEAN: f32 = {RIPPLE_CREST_MEAN:?};"
+        )));
+        assert_eq!(pcg(0), 129708002);
     }
 }

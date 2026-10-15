@@ -1,0 +1,13 @@
+# Underwater surface ripples (Phase 6b): looking up at the surface from
+# below at the coast, two shots 8 ticks apart (the pattern drifts with the
+# sim tick). The pattern is world-space, so no block repeats it (Phase 5b
+# showed the same stamp on every block).
+spawn
+mode fly
+time 12:00
+tp -159.5 58 160.5 0 60
+ui off
+shot shots/water_ripples_a.png
+expect matches shots/water_ripples_a.png
+tick 8
+shot shots/water_ripples_b.png

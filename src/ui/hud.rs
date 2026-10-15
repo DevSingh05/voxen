@@ -84,6 +84,11 @@ pub struct DebugInfo {
     pub draw_path: &'static str,
     pub draws: u32,
     pub meshlets: u32,
+    /// Phase 6b: shadow cascades in use and re-rendered this frame (the
+    /// rest cached), bloom mip levels (0 = off).
+    pub shadow_cascades: u8,
+    pub shadow_rendered: u8,
+    pub bloom_levels: u8,
 }
 
 /// `1234567` → "1.2M", `61234` → "61k".
@@ -107,6 +112,9 @@ pub struct HudInput<'a> {
     pub underwater: bool,
     /// Whether inverting quads work (a gamma view exists).
     pub can_invert: bool,
+    /// A menu is open: no crosshair, hotbar or held-item name (the menu
+    /// draws on top; F3 stays).
+    pub menu_open: bool,
     pub debug: Option<(&'a DebugInfo, &'a FrameRing)>,
 }
 
@@ -183,7 +191,7 @@ impl Hud {
         if h.underwater {
             b.rect_px(0, 0, b.width as i32, b.height as i32, UNDERWATER_TINT);
         }
-        if h.show_hud {
+        if h.show_hud && !h.menu_open {
             self.crosshair(b, h.can_invert);
             hotbar(b, h.hotbar, h.held_name_alpha, w, hgt);
         }
@@ -340,7 +348,7 @@ impl Hud {
         }
 
         let r = &mut self.right;
-        r.resize(7, String::new());
+        r.resize(8, String::new());
         for s in r.iter_mut() {
             s.clear();
         }
@@ -388,6 +396,23 @@ impl Hud {
         } else {
             let _ = write!(r[6], "Draw: {}, {} draws", d.draw_path, d.draws);
         }
+        let g = d.gfx;
+        let shadows = if d.shadow_cascades == 0 {
+            format!("{} (no sun)", g.shadows.name())
+        } else {
+            format!(
+                "{} {}/{} drawn",
+                g.shadows.name(),
+                d.shadow_rendered,
+                d.shadow_cascades
+            )
+        };
+        let bloom = if d.bloom_levels == 0 {
+            "off".to_string()
+        } else {
+            format!("{} mips {:.0}%", d.bloom_levels, g.bloom_strength * 100.0)
+        };
+        let _ = write!(r[7], "Shadow: {shadows}  Bloom: {bloom}");
         self.left_w.clear();
         self.left_w
             .extend(self.left[..n].iter().map(|s| panel_width(s)));
@@ -603,6 +628,7 @@ mod tests {
             show_hud: true,
             underwater: true,
             can_invert: true,
+            menu_open: false,
             debug: Some((&info, &ring)),
         };
         hud.build(&mut b, &input);

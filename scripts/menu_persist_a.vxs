@@ -1,0 +1,21 @@
+# Settings persistence, part A (Phase 6b). Run with a fresh settings file:
+#   voxen --script scripts/menu_persist_a.vxs --settings <scratch>/settings.txt
+# Changes shadows (Low) and brightness (60%) through the menu and closes
+# it, which saves the file. Part B (a second process) reads it back.
+spawn
+menu open
+menu key down
+menu key enter
+menu key down
+menu key down
+menu key right
+menu key right
+menu key down
+menu key down
+menu key down
+menu key right
+menu key right
+expect setting shadows low
+expect setting brightness 0.60
+menu close
+expect menu closed

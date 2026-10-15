@@ -1,0 +1,25 @@
+# HDR bloom at midnight (Phase 6b): glowstone and a lamp on a stone pad
+# glow (emissive faces above 1 in HDR); bloom off is crisp; strength 100%
+# is the strongest glow. Then the noon sun (looking up): its disc blooms,
+# the sky doesn't wash out.
+spawn
+fill 6 67 6 22 90 22 Air
+fill 6 60 6 22 66 22 Stone
+set 12 67 12 Glowstone
+set 17 67 15 Lamp
+fill 14 67 9 14 69 9 Glowstone
+mode fly
+ui off
+time 00:00
+tp 4.5 71 4.5 45 -20
+expect setting bloom on
+shot shots/bloom_night_on.png
+setting bloom off
+shot shots/bloom_night_off.png
+setting bloom on
+setting bloom_strength 1
+shot shots/bloom_night_full.png
+setting bloom_strength 0.5
+time 12:00
+look 90 65
+shot shots/bloom_noon_sun.png

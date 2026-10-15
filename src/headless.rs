@@ -15,13 +15,27 @@ use crate::mesh::{MeshStats, build_meshes};
 use crate::renderer::{
     Environment, FrameInfo, Renderer, RendererSink, WorldOverlay, device_descriptor,
 };
-use crate::script::{Actions, Expect, Line, SourceKind, Step, TimeCmd, parse_script};
+use crate::script::{Actions, Expect, Line, MenuCmd, SourceKind, Step, TimeCmd, parse_script};
 use crate::session::{FrameReport, SAVE_FLUSH_TIMEOUT, SaveState, Session, Spawn};
 use crate::sim::Command;
 use crate::sim::time::{DAY_TICKS, DayClock, HEADLESS_START};
 use crate::stream::{StreamConfig, StreamView, Streamer, reserve_quads_with_lod};
 use crate::ui::UiBatch;
 use crate::ui::hud::{Hud, HudInput};
+use crate::ui::menu::{Menu, MenuEffect, MenuEvent, MenuLimits};
+use crate::user_settings::{Changes, SettingsStore, UserSettings};
+
+/// Saves a script's settings file (if it has one).
+fn save_settings(us: &SettingsStore) -> anyhow::Result<()> {
+    if us.save().context("saving the settings file")? {
+        log::info!(
+            "settings saved to {}",
+            us.path()
+                .map_or_else(String::new, |p| p.display().to_string())
+        );
+    }
+    Ok(())
+}
 use crate::ui_pass::UiRenderer;
 use crate::workers::WorkerPool;
 use crate::world::World;
@@ -42,7 +56,9 @@ impl Gpu {
     /// `timestamps` requests `TIMESTAMP_QUERY` if the adapter has it; check
     /// `device.features()` for whether it was granted.
     pub fn new(timestamps: bool) -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.flags = crate::renderer::instance_flags();
+        let instance = wgpu::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
@@ -622,16 +638,29 @@ fn prepare_shot(renderer: &mut Renderer, session: &Session) -> WorldOverlay {
 
 pub fn run_script(
     path: &str,
-    opts: WorldOpts,
+    mut opts: WorldOpts,
     ui_scale: Option<u32>,
     save: &SaveOpts,
+    settings_file: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let src = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
     let steps = parse_script(&src)?;
     let (mut width, mut height) = (1280u32, 720u32);
     let gpu = Gpu::new(false)?;
     let info = gpu.adapter.get_info();
+    // A script's user settings (Phase 6b): the flags' view, or with
+    // `--settings` the file under the flags, saved at `menu close` like
+    // play.
+    let mut us = crate::user_settings::SettingsStore::open(
+        opts.user_settings(ui_scale, true),
+        opts.overrides,
+        settings_file,
+    );
+    opts.apply_user(&us.current);
     let mut session = script_session(&opts, save)?;
+    session.apply_settings(&us.current);
+    let gpu_supported = crate::gpu_cull::gpu_path_supported(&gpu.adapter);
+    let mut menu = Menu::default();
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
     renderer.set_atmosphere(fog_range(opts.radius));
     renderer.reserve_quads(
@@ -640,12 +669,25 @@ pub fn run_script(
         reserve_quads_with_lod(opts.radius, opts.gfx.lod_levels),
     );
     renderer.set_draw_path(headless_draw_path(&gpu, &opts));
+    // Scripts use the shadow cache like play (deterministic: a cascade's
+    // map is a function of its key and the store's contents), so
+    // `shadow_edit.vxs` checks that an edit invalidates it.
+    renderer.set_shadow_cache(true);
     let mut ui = UiRenderer::new(&gpu.device, &gpu.queue, GAMMA_FORMAT, &renderer);
     let (mut show_hud, mut show_f3) = (true, false);
     let mut batch = UiBatch::default();
     let mut hud = Hud::default();
     let ring = synthetic_frame_ring();
     let mut target: Option<OffscreenTarget> = None;
+    let limits = |w: u32, h: u32| MenuLimits {
+        max_ui_scale: crate::ui::ui_scale(w, h),
+        gpu_path: gpu_supported,
+        quit_label: if save.world.is_some() {
+            "Save and Quit"
+        } else {
+            "Quit"
+        },
+    };
 
     // Settles the area and recomputes the view; one script tick.
     macro_rules! sink {
@@ -660,6 +702,126 @@ pub fn run_script(
     let aspect = |w: u32, h: u32| w as f32 / h as f32;
     // Stand on the ground before the first command.
     script_start(&mut session, aspect(width, height), sink!());
+
+    // World plus UI (HUD, then the menu) of the current tick, repeated
+    // until the output holds still (`until_stable`).
+    macro_rules! frame_pixels {
+        ($t:expr) => {{
+            let t: &OffscreenTarget = $t;
+            let overlay = prepare_shot(&mut renderer, &session);
+            until_stable(|| {
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                let frame = renderer.render(
+                    &gpu.queue,
+                    &mut encoder,
+                    &t.view,
+                    &session.camera,
+                    &overlay,
+                    None,
+                );
+                let scale = crate::ui::effective_ui_scale(us.current.ui_scale, width, height);
+                batch.begin(width, height, scale);
+                let mut dbg = session.debug_info(frame.visible_chunks);
+                let (fps, avg, max) = ring.last_second();
+                dbg.fps = fps;
+                dbg.avg_ms = avg;
+                dbg.max_ms = max;
+                dbg.period_ms = 1000.0 / 60.0;
+                dbg.gpu = info.name.clone();
+                dbg.backend = format!("{:?}", info.backend);
+                dbg.present = "offscreen";
+                dbg.latency = 1;
+                dbg.display = (width, height);
+                dbg.hz = 60.0;
+                dbg.ui_scale = scale;
+                frame.fill_debug(&mut dbg);
+                dbg.fog_end = crate::lod::lod_fog_end(
+                    session.streamer.config().radius,
+                    session.streamer.lod_levels(),
+                );
+                hud.build(
+                    &mut batch,
+                    &HudInput {
+                        hotbar: &session.sim.hotbar,
+                        held_name_alpha: session.held_name_alpha(),
+                        show_hud,
+                        underwater: session.eye_in_water,
+                        can_invert: ui.can_invert(),
+                        menu_open: menu.is_open(),
+                        debug: show_f3.then_some((&dbg, &ring)),
+                    },
+                );
+                menu.draw(&us.current, &limits(width, height), &mut batch);
+                let (quads, runs) = batch.finish();
+                ui.prepare(&gpu.device, &gpu.queue, quads, runs, width, height);
+                ui.draw(&mut encoder, &t.gamma_view, None);
+                gpu.queue.submit([encoder.finish()]);
+                t.read_pixels(&gpu.device, &gpu.queue)
+            })
+            .map(|(p, _)| p)
+        }};
+    }
+    // Applies new user settings like play: the session's part, then the
+    // renderer's (quad reserve, draw path), settled.
+    macro_rules! apply_settings {
+        ($new:expr) => {{
+            let new: UserSettings = $new;
+            let c = crate::user_settings::changes(&us.current, &new);
+            us.current = new;
+            if c.contains(Changes::RADIUS) || c.contains(Changes::LOD) {
+                renderer.reserve_quads(
+                    &gpu.device,
+                    &gpu.queue,
+                    reserve_quads_with_lod(new.render_distance, new.gfx.lod_levels),
+                );
+            }
+            if c.contains(Changes::DRAW_PATH) {
+                renderer.set_draw_path(crate::gpu_cull::resolve(
+                    new.gfx.draw_path,
+                    gpu_supported,
+                    false,
+                ));
+            }
+            session.apply_settings(&new);
+            session.update_view(
+                1.0,
+                aspect(width, height),
+                sink!(),
+                &mut FrameReport::default(),
+            );
+        }};
+    }
+    // Feeds menu events and applies their effects.
+    macro_rules! menu_events {
+        ($evs:expr) => {{
+            let (vw, vh) = {
+                let s = crate::ui::effective_ui_scale(us.current.ui_scale, width, height);
+                ((width / s) as i32, (height / s) as i32)
+            };
+            for ev in $evs {
+                let mut next = us.current;
+                let fx = menu.handle(ev, &mut next, &limits(width, height), vw, vh);
+                for e in fx {
+                    match e {
+                        MenuEffect::Changed(k) | MenuEffect::Commit(k) => {
+                            us.touched.insert(k);
+                            apply_settings!(next);
+                        }
+                        MenuEffect::Resume | MenuEffect::Quit => {
+                            menu.close();
+                            session.paused = false;
+                            save_settings(&us)?;
+                        }
+                    }
+                }
+                // Values a costly drag moved show in the labels before
+                // they are applied.
+                if us.current != next && menu.is_open() {
+                    us.current = next;
+                }
+            }
+        }};
+    }
 
     for Line { line, step } in steps {
         let a = aspect(width, height);
@@ -750,7 +912,83 @@ pub fn run_script(
                     }
                 }
             },
-            Step::Brightness(b) => session.gfx.brightness = b,
+            Step::Brightness(b) => {
+                let mut s = us.current;
+                s.gfx.brightness = b;
+                apply_settings!(s);
+            }
+            Step::Menu(cmd) => match cmd {
+                MenuCmd::Open => {
+                    menu.open();
+                    session.paused = true;
+                }
+                MenuCmd::Close => {
+                    menu.close();
+                    session.paused = false;
+                    save_settings(&us)
+                        .with_context(|| format!("script line {line}: menu close"))?;
+                }
+                MenuCmd::Key(nav, shift) => menu_events!([MenuEvent::Nav(nav, shift)]),
+                MenuCmd::Click(x, y) => menu_events!([
+                    MenuEvent::Pointer(x, y),
+                    MenuEvent::Press,
+                    MenuEvent::Release
+                ]),
+                MenuCmd::Drag(x1, y1, x2, y2) => menu_events!([
+                    MenuEvent::Pointer(x1, y1),
+                    MenuEvent::Press,
+                    MenuEvent::Pointer(x2, y2),
+                    MenuEvent::Release
+                ]),
+            },
+            Step::Setting(k, v) => {
+                let mut s = us.current;
+                s.set(k, &v).map_err(anyhow::Error::msg)?;
+                us.touched.insert(k);
+                apply_settings!(s);
+            }
+            Step::Expect(Expect::Menu(want)) => {
+                if menu.screen() != want {
+                    bail!(
+                        "script line {line}: expect failed: menu is {:?}, expected {want:?}",
+                        menu.screen()
+                    );
+                }
+            }
+            Step::Expect(Expect::Setting(k, v)) => {
+                let got = us.current.value(k);
+                if got != v {
+                    bail!(
+                        "script line {line}: expect failed: {} is {got}, expected {v}",
+                        k.file_key()
+                    );
+                }
+            }
+            Step::Expect(Expect::Matches {
+                path,
+                levels,
+                pixels,
+            }) => {
+                if target.as_ref().is_none_or(|t| t.size() != (width, height)) {
+                    target = Some(OffscreenTarget::new(&gpu.device, width, height));
+                }
+                let now = frame_pixels!(target.as_ref().expect("created above"))?;
+                let then = image::open(&path)
+                    .with_context(|| format!("script line {line}: reading {path}"))?
+                    .to_rgba8();
+                if then.dimensions() != (width, height) {
+                    bail!("script line {line}: {path} is not {width}x{height}");
+                }
+                let (off, total) = pixels_off(&now, then.as_raw(), levels);
+                log::info!(
+                    "script line {line}: {off} of {total} pixels differ from {path} by more than {levels} levels"
+                );
+                if off as u64 > pixels {
+                    bail!(
+                        "script line {line}: expect failed: {off} pixels differ from {path} by more than {levels} levels (allowed {pixels})"
+                    );
+                }
+            }
             // Baked into meshes (or the LOD rings): remesh, settled like
             // any step.
             Step::Ao(_) | Step::Leaves(_) | Step::Greedy(_) | Step::Lod(_) => {
@@ -762,6 +1000,10 @@ pub fn run_script(
                     Step::Lod(n) => gfx.lod_levels = n,
                     _ => unreachable!(),
                 }
+                // Stored settings follow (greedy is debug-only).
+                us.current.gfx.ao = gfx.ao;
+                us.current.gfx.fancy_leaves = gfx.fancy_leaves;
+                us.current.gfx.lod_levels = gfx.lod_levels;
                 renderer.reserve_quads(
                     &gpu.device,
                     &gpu.queue,
@@ -774,57 +1016,7 @@ pub fn run_script(
                 if target.as_ref().is_none_or(|t| t.size() != (width, height)) {
                     target = Some(OffscreenTarget::new(&gpu.device, width, height));
                 }
-                let t = target.as_ref().expect("created above");
-                let overlay = prepare_shot(&mut renderer, &session);
-                // World and UI together, repeated until the output holds
-                // still (`until_stable`).
-                let (pixels, _) = until_stable(|| {
-                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                    let frame = renderer.render(
-                        &gpu.queue,
-                        &mut encoder,
-                        &t.view,
-                        &session.camera,
-                        &overlay,
-                        None,
-                    );
-                    let scale = crate::ui::effective_ui_scale(ui_scale, width, height);
-                    batch.begin(width, height, scale);
-                    let mut dbg = session.debug_info(frame.visible_chunks);
-                    let (fps, avg, max) = ring.last_second();
-                    dbg.fps = fps;
-                    dbg.avg_ms = avg;
-                    dbg.max_ms = max;
-                    dbg.period_ms = 1000.0 / 60.0;
-                    dbg.gpu = info.name.clone();
-                    dbg.backend = format!("{:?}", info.backend);
-                    dbg.present = "offscreen";
-                    dbg.latency = 1;
-                    dbg.display = (width, height);
-                    dbg.hz = 60.0;
-                    dbg.ui_scale = scale;
-                    frame.fill_debug(&mut dbg);
-                    dbg.fog_end = crate::lod::lod_fog_end(
-                        session.streamer.config().radius,
-                        session.streamer.lod_levels(),
-                    );
-                    hud.build(
-                        &mut batch,
-                        &HudInput {
-                            hotbar: &session.sim.hotbar,
-                            held_name_alpha: session.held_name_alpha(),
-                            show_hud,
-                            underwater: session.eye_in_water,
-                            can_invert: ui.can_invert(),
-                            debug: show_f3.then_some((&dbg, &ring)),
-                        },
-                    );
-                    let (quads, runs) = batch.finish();
-                    ui.prepare(&gpu.device, &gpu.queue, quads, runs, width, height);
-                    ui.draw(&mut encoder, &t.gamma_view, None);
-                    gpu.queue.submit([encoder.finish()]);
-                    t.read_pixels(&gpu.device, &gpu.queue)
-                })?;
+                let pixels = frame_pixels!(target.as_ref().expect("created above"))?;
                 if let Some(dir) = std::path::Path::new(&path).parent()
                     && !dir.as_os_str().is_empty()
                 {
@@ -915,6 +1107,7 @@ pub fn run_script(
                 drop(session);
                 session = script_session(&opts, save)
                     .with_context(|| format!("script line {line}: reopening the world"))?;
+                session.apply_settings(&us.current);
                 script_start(&mut session, a, sink!());
                 log::info!(
                     "script line {line}: reloaded {}",
@@ -1014,7 +1207,11 @@ fn check(s: &Session, e: &Expect) -> anyhow::Result<()> {
                 bail!("uncovered ground {d:.0} blocks away, inside the fog end {end:.0}");
             }
         }
-        Expect::QuadsBelow(_) | Expect::PathsMatch => unreachable!("checked with the renderer"),
+        Expect::QuadsBelow(_)
+        | Expect::PathsMatch
+        | Expect::Menu(_)
+        | Expect::Setting(..)
+        | Expect::Matches { .. } => unreachable!("checked by run_script"),
         Expect::Time(t) => {
             let now = s.sim.day.time_of_day();
             let d = (now - t).rem_euclid(DAY_TICKS);

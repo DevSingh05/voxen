@@ -426,4 +426,45 @@ mod tests {
             "past the draw distance"
         );
     }
+
+    /// A shadow cascade's fixed light mask (Phase 6b, face mode 2):
+    /// exhaustive over face × mask × class; mixed-face meshlets (cutout,
+    /// water) always pass it, like the shader.
+    #[test]
+    fn light_face_mask_lists() {
+        use MeshletClass::*;
+        let slot = SlotView {
+            origin: IVec3::new(0, 0, 0),
+            owner: 0xF,
+            fades: 0,
+        };
+        for mask in 0u8..64 {
+            let view = ViewCull {
+                frustum: Frustum::from_planes([glam::Vec4::new(0.0, 0.0, 0.0, 1.0); 6]),
+                cam_block: IVec3::ZERO,
+                cam_frac: Vec3::splat(0.5),
+                max_dist: f32::INFINITY,
+                faces: crate::frustum::FaceCull::Light(mask),
+            };
+            for face in 0..=FACE_ANY {
+                for class in [Opaque, Cutout, LodWater] {
+                    let ml = MeshletLocal {
+                        first: 0,
+                        count: 1,
+                        face,
+                        quadrant: 0,
+                        class,
+                        lo: [0; 3],
+                        hi: [1; 3],
+                    };
+                    let got = meshlet_list(&pack(0, 0, &ml), &slot, &view);
+                    let drawn = face == FACE_ANY || mask >> face & 1 == 1;
+                    assert_eq!(got.is_some(), drawn, "mask {mask:#b} face {face} {class:?}");
+                }
+            }
+        }
+        // The GPU parameters encode the mask for the shader.
+        let src = include_str!("cull.wgsl");
+        assert!(src.contains("mode == 2u && ((params.counts.z >> (8u + face)) & 1u) == 0u"));
+    }
 }

@@ -1,0 +1,25 @@
+# An edit's shadow shows in the next frame (Phase 6b): scripts use the
+# cascade cache like play, so placing a floating block must invalidate it.
+# The view without the block, with it (its shadow on the ground), without
+# it again (= the first shot) and with it again (= the second).
+spawn
+fill 0 67 0 30 95 30 Air
+fill 0 60 0 30 66 30 Stone
+mode fly
+ui off
+time 12:00
+tp 12.5 76 2.5 90 -50
+shot shots/shadow_edit_before.png
+set 12 71 12 Stone
+shot shots/shadow_edit_after.png
+set 12 71 12 Air
+expect matches shots/shadow_edit_before.png
+set 12 71 12 Stone
+expect matches shots/shadow_edit_after.png
+# A small move re-renders only the fine cascades (the cached coarse ones
+# stay, their atlas tiles untouched); back at the pose, the view must equal
+# the full render.
+tp 12.53 76 2.5 90 -50
+shot shots/shadow_edit_moved.png
+tp 12.5 76 2.5 90 -50
+expect matches shots/shadow_edit_after.png

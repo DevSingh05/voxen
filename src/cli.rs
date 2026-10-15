@@ -4,8 +4,11 @@ use anyhow::{Context, bail};
 use glam::DVec3;
 
 use crate::camera::CamPose;
-use crate::settings::{AMBIENT_RANGE, BRIGHTNESS_RANGE, DrawPathChoice, GraphicsSettings};
+use crate::settings::{
+    AMBIENT_RANGE, BRIGHTNESS_RANGE, DrawPathChoice, GraphicsSettings, ShadowQuality,
+};
 use crate::sim::time::{DAY_MINUTES_RANGE, DEFAULT_DAY_MINUTES, parse_time};
+use crate::user_settings::{FOV_RANGE, Overrides, SettingKey, UserSettings};
 
 pub const USAGE: &str = "\
 usage:
@@ -24,7 +27,13 @@ every mode but --poses also takes:
   --no-ao  --fast-leaves  --brightness 0..1  --ambient 0..0.5   graphics settings
   --lod 0..4              far-terrain LOD levels (default 3; 0 = off)
   --no-greedy             no face merging (debug/comparison)
-  --draw-path auto|direct|gpu   opaque culling: CPU draws or the GPU meshlet path";
+  --draw-path auto|direct|gpu   opaque culling: CPU draws or the GPU meshlet path
+  --shadows off|low|high  --bloom on|off  --bloom-strength 0..1  --fov 30..110
+playing also takes:
+  --vsync on|off          --settings <file> (also --script)   --no-settings
+settings: play loads and saves the per-user settings file (see README); flags
+override it for the session and are not saved; headless tools never touch it
+unless given --settings";
 
 /// Default `--log-seconds`: the length of the autopilot flight.
 pub const DEFAULT_LOG_SECONDS: f64 = crate::autopilot::SECONDS;
@@ -64,6 +73,11 @@ pub struct WorldOpts {
     /// `--day-minutes` was given (a saved world's day length wins
     /// otherwise).
     pub day_minutes_given: bool,
+    /// Vertical field of view (`--fov`, degrees).
+    pub fov_deg: u32,
+    /// The settings a flag set (they override the settings file and are
+    /// not saved).
+    pub overrides: Overrides,
 }
 
 impl Default for WorldOpts {
@@ -76,8 +90,22 @@ impl Default for WorldOpts {
             gfx: GraphicsSettings::default(),
             seed_given: false,
             day_minutes_given: false,
+            fov_deg: crate::user_settings::DEFAULT_FOV,
+            overrides: Overrides::default(),
         }
     }
+}
+
+/// Where play reads and writes the settings file.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub enum SettingsFile {
+    /// The per-user default path (`user_settings::default_path`).
+    #[default]
+    Default,
+    /// `--settings PATH`.
+    Path(std::path::PathBuf),
+    /// `--no-settings`: neither read nor written.
+    Off,
 }
 
 /// Default `--autosave`: seconds of game time between autosaves.
@@ -104,12 +132,40 @@ impl WorldOpts {
     /// Seed and radius with every other option at its default.
     #[cfg(test)]
     pub fn with(seed: u64, radius: u32) -> Self {
+        let mut overrides = Overrides::default();
+        if radius != DEFAULT_RENDER_DISTANCE {
+            overrides.insert(SettingKey::RenderDistance);
+        }
         Self {
             seed,
             radius,
             seed_given: seed != crate::worldgen::DEFAULT_SEED,
+            overrides,
             ..Self::default()
         }
+    }
+
+    /// The user settings these options (and the play-only `ui_scale` and
+    /// `vsync`) describe: what the flags set, on the defaults.
+    pub fn user_settings(&self, ui_scale: Option<u32>, vsync: bool) -> UserSettings {
+        UserSettings {
+            gfx: self.gfx,
+            render_distance: self.radius,
+            fov_deg: self.fov_deg,
+            ui_scale,
+            vsync,
+        }
+    }
+
+    /// Takes the stored settings `s` (render distance, graphics, fov) for
+    /// this run; `greedy` and `ambient` stay as the flags set them.
+    pub fn apply_user(&mut self, s: &UserSettings) {
+        let (greedy, ambient) = (self.gfx.greedy, self.gfx.ambient);
+        self.gfx = s.gfx;
+        self.gfx.greedy = greedy;
+        self.gfx.ambient = ambient;
+        self.radius = s.render_distance;
+        self.fov_deg = s.fov_deg;
     }
 }
 
@@ -143,6 +199,10 @@ pub struct PlayOpts {
     /// autopilot and the log start (keeps window-open effects out of short
     /// runs).
     pub log_warmup: f64,
+    /// `--vsync` (`VOXEN_VSYNC=0` still forces it off).
+    pub vsync: bool,
+    /// Where the settings file is.
+    pub settings: SettingsFile,
 }
 
 impl Default for PlayOpts {
@@ -154,6 +214,8 @@ impl Default for PlayOpts {
             log_frame_times: None,
             log_seconds: DEFAULT_LOG_SECONDS,
             log_warmup: 0.0,
+            vsync: true,
+            settings: SettingsFile::Default,
         }
     }
 }
@@ -171,6 +233,9 @@ pub enum Command {
         world: WorldOpts,
         ui_scale: Option<u32>,
         save: SaveOpts,
+        /// `--settings`: load it (under the flags) and save it at `menu
+        /// close`, like play (the persistence gates).
+        settings: Option<std::path::PathBuf>,
     },
     Screenshot {
         path: String,
@@ -232,6 +297,10 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
     let mut world_flags = Vec::new();
     let mut save = SaveOpts::default();
     let mut autosave = None;
+    let mut ov = Overrides::default();
+    let mut fov = None;
+    let mut settings_path: Option<std::path::PathBuf> = None;
+    let mut no_settings = false;
 
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -278,11 +347,67 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
             }
             "--no-ao" => {
                 gfx.ao = false;
+                ov.insert(SettingKey::Ao);
                 world_flags.push("--no-ao");
             }
             "--fast-leaves" => {
                 gfx.fancy_leaves = false;
+                ov.insert(SettingKey::Leaves);
                 world_flags.push("--fast-leaves");
+            }
+            "--shadows" => {
+                let v = value("--shadows")?;
+                gfx.shadows = ShadowQuality::parse(&v)
+                    .with_context(|| format!("bad --shadows {v:?} (off, low or high)"))?;
+                ov.insert(SettingKey::Shadows);
+                world_flags.push("--shadows");
+            }
+            "--bloom" => {
+                let v = value("--bloom")?;
+                gfx.bloom = match v.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => bail!("bad --bloom {v:?} (on or off)"),
+                };
+                ov.insert(SettingKey::Bloom);
+                world_flags.push("--bloom");
+            }
+            "--bloom-strength" => {
+                gfx.bloom_strength =
+                    ranged("--bloom-strength", &value("--bloom-strength")?, 0.0..=1.0)? as f32;
+                ov.insert(SettingKey::BloomStrength);
+                world_flags.push("--bloom-strength");
+            }
+            "--fov" => {
+                let r = *FOV_RANGE.start() as f64..=*FOV_RANGE.end() as f64;
+                let v = ranged("--fov", &value("--fov")?, r)?;
+                if v.fract() != 0.0 {
+                    bail!("--fov takes whole degrees (30..=110)");
+                }
+                fov = Some(v as u32);
+                ov.insert(SettingKey::Fov);
+                world_flags.push("--fov");
+            }
+            "--vsync" => {
+                let v = value("--vsync")?;
+                play.vsync = match v.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => bail!("bad --vsync {v:?} (on or off)"),
+                };
+                ov.insert(SettingKey::Vsync);
+                play_flags.push("--vsync");
+            }
+            "--settings" => {
+                let v = value("--settings")?;
+                if v.is_empty() {
+                    bail!("--settings needs a file");
+                }
+                settings_path = Some(v.into());
+            }
+            "--no-settings" => {
+                no_settings = true;
+                play_flags.push("--no-settings");
             }
             "--no-greedy" => {
                 gfx.greedy = false;
@@ -295,17 +420,20 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
                     bail!("--lod takes a whole number of levels (0..=4)");
                 }
                 gfx.lod_levels = v as u8;
+                ov.insert(SettingKey::Lod);
                 world_flags.push("--lod");
             }
             "--draw-path" => {
                 let v = value("--draw-path")?;
                 gfx.draw_path = DrawPathChoice::parse(&v)
                     .with_context(|| format!("bad --draw-path {v:?} (auto, direct or gpu)"))?;
+                ov.insert(SettingKey::DrawPath);
                 world_flags.push("--draw-path");
             }
             "--brightness" => {
                 let r = *BRIGHTNESS_RANGE.start() as f64..=*BRIGHTNESS_RANGE.end() as f64;
                 gfx.brightness = ranged("--brightness", &value("--brightness")?, r)? as f32;
+                ov.insert(SettingKey::Brightness);
                 world_flags.push("--brightness");
             }
             "--ambient" => {
@@ -337,6 +465,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
                     bail!("--ui-scale must be in 1..=16, got {n}");
                 }
                 play.ui_scale = Some(n);
+                ov.insert(SettingKey::UiScale);
             }
             "--frame-latency" => {
                 let v = value("--frame-latency")?;
@@ -388,6 +517,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
                     );
                 }
                 radius = Some(n);
+                ov.insert(SettingKey::RenderDistance);
             }
             "--fly-seconds" => {
                 let v = value("--fly-seconds")?;
@@ -414,6 +544,19 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
         gfx,
         seed_given: seed.is_some(),
         day_minutes_given: day_minutes.is_some(),
+        fov_deg: fov.unwrap_or(crate::user_settings::DEFAULT_FOV),
+        overrides: ov,
+    };
+    if settings_path.is_some() && no_settings {
+        bail!("--settings and --no-settings are exclusive\n{USAGE}");
+    }
+    if settings_path.is_some() && (screenshot.is_some() || bench || poses) {
+        bail!("--settings only applies to playing and --script\n{USAGE}");
+    }
+    play.settings = match (&settings_path, no_settings) {
+        (Some(p), _) => SettingsFile::Path(p.clone()),
+        (None, true) => SettingsFile::Off,
+        (None, false) => SettingsFile::Default,
     };
     if let Some(s) = autosave {
         if save.world.is_none() {
@@ -475,6 +618,7 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
             world,
             ui_scale: play.ui_scale,
             save,
+            settings: settings_path,
         });
     }
     if bench {
@@ -598,8 +742,49 @@ mod tests {
                 log_frame_times: Some("f.csv".into()),
                 log_seconds: 4.0,
                 log_warmup: 1.5,
+                ..PlayOpts::default()
             }
         );
+        let Command::Play { play, world, .. } = p(
+            "--vsync off --settings s.txt --shadows low --bloom off --bloom-strength 0.2 --fov 90",
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert!(!play.vsync);
+        assert_eq!(play.settings, SettingsFile::Path("s.txt".into()));
+        assert_eq!(world.gfx.shadows, ShadowQuality::Low);
+        assert!(!world.gfx.bloom);
+        assert_eq!(world.gfx.bloom_strength, 0.2);
+        assert_eq!(world.fov_deg, 90);
+        for k in [
+            SettingKey::Vsync,
+            SettingKey::Shadows,
+            SettingKey::Bloom,
+            SettingKey::BloomStrength,
+            SettingKey::Fov,
+        ] {
+            assert!(world.overrides.contains(k), "{k:?}");
+        }
+        assert!(!world.overrides.contains(SettingKey::Ao));
+        let Command::Play { play, .. } = p("--no-settings").unwrap() else {
+            panic!()
+        };
+        assert_eq!(play.settings, SettingsFile::Off);
+        for bad in [
+            "--shadows ultra",
+            "--bloom maybe",
+            "--bloom-strength 2",
+            "--fov 20",
+            "--fov 70.5",
+            "--vsync sometimes",
+            "--screenshot a.png --vsync off",
+            "--screenshot a.png --settings s.txt",
+            "--bench --no-settings",
+            "--settings a --no-settings",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
         let Command::Play { play, .. } = p("--log-frame-times x.csv").unwrap() else {
             panic!()
         };
@@ -612,11 +797,24 @@ mod tests {
             p("--script s.vxs --seed 7 --ui-scale 2").unwrap(),
             Command::Script {
                 path: "s.vxs".into(),
-                world: WorldOpts::with(7, DEFAULT_RENDER_DISTANCE),
+                world: WorldOpts {
+                    overrides: {
+                        let mut o = Overrides::default();
+                        o.insert(SettingKey::UiScale);
+                        o
+                    },
+                    ..WorldOpts::with(7, DEFAULT_RENDER_DISTANCE)
+                },
                 ui_scale: Some(2),
                 save: SaveOpts::default(),
+                settings: None,
             }
         );
+        let Command::Script { settings, .. } = p("--script s.vxs --settings /tmp/x.txt").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(settings, Some("/tmp/x.txt".into()));
     }
 
     #[test]

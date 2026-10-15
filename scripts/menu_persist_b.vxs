@@ -1,0 +1,6 @@
+# Settings persistence, part B (Phase 6b): the same --settings file after
+# menu_persist_a.vxs exited. Its values are loaded at start.
+spawn
+expect setting shadows low
+expect setting brightness 0.60
+expect setting bloom on

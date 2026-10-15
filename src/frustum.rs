@@ -32,7 +32,6 @@ impl Frustum {
 
     /// A frustum from explicit (normalised) planes, e.g. an orthographic
     /// light view with a real far plane.
-    #[allow(dead_code, reason = "Phase 6b shadow views")]
     pub fn from_planes(planes: [Vec4; 6]) -> Self {
         Self { planes, tested: 6 }
     }
@@ -59,8 +58,11 @@ pub enum FaceCull {
     /// Faces that can't face the eye at `cam_frac` ([`visible_face_mask`]).
     Eye,
     /// None (e.g. a depth pass that must keep back faces).
-    #[allow(dead_code, reason = "Phase 6b shadow views")]
+    #[allow(dead_code, reason = "kept for depth views that keep every face")]
     Off,
+    /// A fixed mask (bit per `Face`): a shadow cascade draws only faces
+    /// pointing away from the sun (`shadow::light_face_mask`).
+    Light(u8),
 }
 
 /// One view's culling inputs, shared by the direct path
@@ -94,6 +96,7 @@ impl ViewCull {
         match self.faces {
             FaceCull::Eye => visible_face_mask(self.cam_frac, min, max),
             FaceCull::Off => 0x3F,
+            FaceCull::Light(mask) => mask,
         }
     }
 }

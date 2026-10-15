@@ -1,0 +1,16 @@
+# Shadows never darken caves twice (Phase 6b): a sealed room lit only by
+# glowstone (sky light 0) renders identically with shadows off and high.
+spawn
+fill 6 67 6 22 90 22 Air
+fill 6 40 6 22 66 22 Stone
+fill 10 50 10 18 54 18 Air
+set 12 52 12 Glowstone
+set 16 50 16 Lamp
+expect light 14 52 14 0 11
+tp 10.5 50 10.5 45 10
+ui off
+setting shadows off
+shot shots/shadow_cave_off.png
+setting shadows high
+expect matches shots/shadow_cave_off.png
+shot shots/shadow_cave_high.png

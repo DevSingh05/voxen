@@ -4,7 +4,7 @@ A fast, Minecraft-inspired voxel sandbox written in Rust.
 
 The goal is a refined take on the block-building genre: high frame rates, long render distances, and no garbage-collector stutter, built on a small custom engine (`wgpu` + `winit`) rather than a general-purpose game engine.
 
-> Early development. Currently: an infinite, seeded world streamed on worker threads (continents, oceans, mountains, biomes, caves, trees, translucent water, distance fog) that you walk, swim and fly through as a player with Minecraft-style physics, breaking and placing blocks, with a pixel-art HUD (crosshair, hotbar, F3 debug overlay). Lit like Minecraft with a modern touch: sky light and block light (glowstone, lamps) flood-filled on worker threads and updated instantly on edits, smooth lighting with ambient occlusion, see-through fancy leaves, and a day/night cycle with a sun, moon, stars, sunset skies and a moonlit night grade. Animated water that is clear at the shore and deep blue offshore, with a Snell's window when you look up from below. Worlds save to disk (`--world`): only the blocks you changed are stored, written crash-safely on a background thread. Built for speed: faces with identical shading are merged into larger quads, opaque terrain can be culled and drawn by the GPU in a single call, edits are remeshed in parallel, and far terrain is drawn as coarser level-of-detail rings out to 4-8 times the full-detail distance, with dithered cross-fades as detail changes.
+> Early development. Currently: an infinite, seeded world streamed on worker threads (continents, oceans, mountains, biomes, caves, trees, translucent water, distance fog) that you walk, swim and fly through as a player with Minecraft-style physics, breaking and placing blocks, with a pixel-art HUD (crosshair, hotbar, F3 debug overlay). Lit like Minecraft with a modern touch: sky light and block light (glowstone, lamps) flood-filled on worker threads and updated instantly on edits, smooth lighting with ambient occlusion, see-through fancy leaves, and a day/night cycle with a sun, moon, stars, sunset skies and a moonlit night grade. Animated water that is clear at the shore and deep blue offshore, with a Snell's window when you look up from below. Worlds save to disk (`--world`): only the blocks you changed are stored, written crash-safely on a background thread. Built for speed: faces with identical shading are merged into larger quads, opaque terrain can be culled and drawn by the GPU in a single call, edits are remeshed in parallel, and far terrain is drawn as coarser level-of-detail rings out to 4-8 times the full-detail distance, with dithered cross-fades as detail changes. Rendered in HDR with real-time sun shadows (cascaded shadow maps with crisp, pixel-locked edges), a gentle tonemap and bloom around glowstone, lamps and the sun, with an in-game settings menu whose choices are remembered.
 
 ## Running
 
@@ -18,7 +18,20 @@ cargo run --release [-- --seed N --render-distance N --ui-scale N --world DIR --
 
 `--seed` picks the world (decimal or `0x` hex). `--render-distance` is in chunks of 32 blocks (4 to 64, default 12). `--ui-scale` fixes the HUD's pixel scale (default and maximum: the largest that keeps a 320×240 virtual screen).
 
-Time and graphics (every mode): `--time <0-24000|hh:mm>` sets the time of day (play starts at 07:00), `--day-minutes N` the real length of a day (default 20), `--no-ao` turns ambient occlusion off, `--fast-leaves` draws opaque leaves, `--brightness 0..1` is Minecraft's brightness slider (default 0.5) and `--ambient 0..0.5` the darkness floor in caves (default 0.25). `--lod 0..4` sets how many far-terrain LOD levels are drawn beyond the render distance (default 3: at the default render distance the horizon is 2,688 blocks away; 0 = none), `--no-greedy` turns face merging off (it looks the same; for comparisons), and `--draw-path auto|direct|gpu` picks how opaque terrain is culled (`auto`: on the GPU where supported).
+### Settings
+
+Esc opens the game menu (the game pauses; the world keeps loading behind it): **Back to Game**, **Settings...** and **Quit** (**Save and Quit** with `--world`). The settings screen has render distance, LOD distance, shadows (off / low / high), bloom on/off and strength, brightness, field of view, UI scale, smooth lighting (AO), fancy/fast leaves, vsync and the draw path. Use the mouse (click buttons, drag sliders; the render distance, LOD and UI scale sliders apply when released) or the keyboard (arrows or W/S to move, ←/→ or A/D to change a value, Shift for bigger steps, Enter to press, Esc to go back). Losing window focus also opens the menu.
+
+Settings are saved when you leave the menu and when the game closes, to a small text file (`key = value`, versioned):
+
+- macOS: `~/Library/Application Support/voxen/settings.txt`
+- Linux: `$XDG_CONFIG_HOME/voxen/settings.txt` (or `~/.config/voxen/settings.txt`)
+- Windows: `%APPDATA%\voxen\settings.txt`
+- or the directory in `VOXEN_CONFIG_DIR`.
+
+Command-line flags override the file for that session only (they are not saved unless you change the same setting in the menu). `--settings FILE` uses another file, `--no-settings` neither reads nor writes one. The F-keys and `-`/`=` change the same settings.
+
+Time and graphics (every mode): `--time <0-24000|hh:mm>` sets the time of day (play starts at 07:00), `--day-minutes N` the real length of a day (default 20), `--no-ao` turns ambient occlusion off, `--fast-leaves` draws opaque leaves, `--brightness 0..1` is Minecraft's brightness slider (default 0.5) and `--ambient 0..0.5` the darkness floor in caves (default 0.25). `--lod 0..4` sets how many far-terrain LOD levels are drawn beyond the render distance (default 3: at the default render distance the horizon is 2,688 blocks away; 0 = none), `--no-greedy` turns face merging off (it looks the same; for comparisons), and `--draw-path auto|direct|gpu` picks how opaque terrain is culled (`auto`: on the GPU where supported). `--shadows off|low|high` sets the sun-shadow quality (default high: 4 cascades of 2048² out to 336 blocks at the default render distance; low: 2 of 1024² out to 160 blocks), `--bloom on|off` and `--bloom-strength 0..1` (default 0.5) the glow around bright light, `--fov 30..110` the vertical field of view (default 70) and, when playing, `--vsync on|off`.
 
 | Control | Action |
 |---|---|
@@ -43,7 +56,7 @@ Time and graphics (every mode): `--time <0-24000|hh:mm>` sets the time of day (p
 | F10 | Brightness: 0 → 0.5 → 1 |
 | F4 | Far-terrain LOD levels: 3 → 4 → 0 → 1 → 2 |
 | `-` / `=` | Render distance down / up |
-| Esc | Release mouse |
+| Esc | Game menu and settings (pauses; Esc again resumes) |
 
 On a Mac keyboard the F-keys may need the Fn key.
 
@@ -59,7 +72,7 @@ cargo run --release -- --script scripts/walk.vxs [--seed N] [--ui-scale N] [--wo
 cargo run --release -- --autopilot --log-frame-times frames.csv [--log-seconds S] [--frame-latency 1|2]
 ```
 
-`--script` plays a scripted session without a window (teleport, hold keys for N ticks, break/place, set the time, graphics settings, LOD levels, face merging and draw path, screenshots of world + HUD, expectations including light levels; with `--world`, `save`, `reload` and `expect source`); see `scripts/` and `src/script.rs`. `--screenshot` and `--script` accept `--world` too (a screenshot without `--cam` then shows the saved player's view); `--bench --world` needs a missing or empty directory and measures saving and loading there. Headless tools draw at noon with time paused unless `--time` (or the script's `time`) says otherwise. `--autopilot` flies a fixed 30-second path with periodic edits and exits; with `--log-frame-times` it records every real (vsynced) frame's timing to a CSV and prints a percentile summary with the worst hitches attributed to their cause.
+`--script` plays a scripted session without a window (teleport, hold keys for N ticks, break/place, set the time, graphics settings, LOD levels, face merging and draw path, the menu (`menu open`, `menu key ...`, `menu click/drag`) and any setting (`setting shadows low`), screenshots of world + HUD + menu, expectations including light levels, settings and pixel comparisons with earlier shots; with `--world`, `save`, `reload` and `expect source`); see `scripts/` and `src/script.rs`. Headless tools never touch your settings file; a script given `--settings FILE` loads it and saves it when the menu closes. `--screenshot` and `--script` accept `--world` too (a screenshot without `--cam` then shows the saved player's view); `--bench --world` needs a missing or empty directory and measures saving and loading there. Headless tools draw at noon with time paused unless `--time` (or the script's `time`) says otherwise. `--autopilot` flies a fixed 30-second path with periodic edits and exits; with `--log-frame-times` it records every real (vsynced) frame's timing to a CSV and prints a percentile summary with the worst hitches attributed to their cause.
 
 ## Roadmap
 
@@ -71,6 +84,7 @@ cargo run --release -- --autopilot --log-frame-times frames.csv [--log-seconds S
 - [x] Saving worlds; animated water with a shoreline, underwater view, moonlit nights
 - [ ] Flowing water, water reflections
 - [x] Greedy meshing, GPU-driven culling, far-terrain LOD
+- [x] Sun shadows, HDR with tonemapping and bloom, settings menu
 - [ ] Mobs, items, crafting, multiplayer
 
 *voxen is not affiliated with Mojang or Microsoft.*

@@ -1,0 +1,28 @@
+# The pause and settings menu (Phase 6b), driven like a player: Esc opens
+# the pause screen (the world freezes, the HUD hides), Settings..., the
+# shadows cycle (High → Off → Low), a render-distance slider drag (applied
+# on release), then Esc twice resumes. Coordinates are virtual pixels at
+# 1280×720 (UI scale 3: a 426×240 virtual screen).
+spawn
+time 12:00
+menu open
+expect menu pause
+shot shots/menu_pause.png
+menu key down
+menu key enter
+expect menu settings
+shot shots/menu_settings.png
+menu key down
+menu key down
+menu key right
+menu key right
+expect setting shadows low
+# Render distance slider: x 58..208, y 36..56; 4 + (x - 62) / 142 × 60.
+menu drag 100 46 71 46
+expect setting render_distance 8
+shot shots/menu_settings_changed.png
+menu key esc
+expect menu pause
+menu key esc
+expect menu closed
+shot shots/menu_closed.png

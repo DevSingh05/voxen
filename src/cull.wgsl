@@ -41,7 +41,9 @@ struct CullParams {
     // wholly farther (horizontally) are past the fog end, sky-coloured.
     cam_frac: vec4<f32>,
     // x = meshlet entries to test, y = workgroups of `cull_local`,
-    // z = face test (0 = toward the eye, 1 = off), w = list stride.
+    // z = face test (bits 0-7: 0 = toward the eye, 1 = off, 2 = the fixed
+    // mask in bits 8-13: a shadow cascade's light-away faces), w = list
+    // stride.
     counts: vec4<u32>,
 };
 
@@ -114,7 +116,11 @@ fn meshlet_list(i: u32) -> u32 {
     }
     // Face direction: +a faces only when the eye is past the box minimum on
     // that axis, -a faces when it is before the maximum.
-    if face < 6u && params.counts.z == 0u {
+    let mode = params.counts.z & 255u;
+    if face < 6u && mode == 2u && ((params.counts.z >> (8u + face)) & 1u) == 0u {
+        return NONE;
+    }
+    if face < 6u && mode == 0u {
         let axis = face >> 1u;
         let eye = params.cam_frac[axis];
         if (face & 1u) == 0u && !(eye > bmin[axis]) {

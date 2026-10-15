@@ -30,6 +30,44 @@ pub struct GraphicsSettings {
     pub lod_levels: u8,
     /// How opaque terrain is culled and drawn (`--draw-path`).
     pub draw_path: DrawPathChoice,
+    /// Sun shadows (Phase 6b): cascaded shadow maps, or off (`--shadows`).
+    /// A uniform plus the maps' allocation: no remesh.
+    pub shadows: ShadowQuality,
+    /// HDR bloom around emitters and the sun (`--bloom`).
+    pub bloom: bool,
+    /// Bloom strength 0..=1 (`--bloom-strength`), a uniform.
+    pub bloom_strength: f32,
+}
+
+/// Sun shadow quality (`docs/design/phase6b-visuals.md` §3.3): Off draws no
+/// shadow maps and leaves terrain lighting bit-identical to Phase 6a; Low is
+/// 2 cascades of 1024² out to 160 blocks with one hardware PCF tap; High 4
+/// cascades of 2048² out to 512 blocks with a 4-tap tent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum ShadowQuality {
+    Off,
+    Low,
+    #[default]
+    High,
+}
+
+impl ShadowQuality {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "off" => Self::Off,
+            "low" => Self::Low,
+            "high" => Self::High,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::High => "high",
+        }
+    }
 }
 
 /// `--draw-path`: the CPU-sorted direct draws, the GPU-culled meshlet draw,
@@ -53,6 +91,14 @@ impl DrawPathChoice {
             _ => return None,
         })
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::Gpu => "gpu",
+        }
+    }
 }
 
 impl Default for GraphicsSettings {
@@ -65,9 +111,16 @@ impl Default for GraphicsSettings {
             greedy: true,
             lod_levels: crate::lod::DEFAULT_LEVELS,
             draw_path: DrawPathChoice::Auto,
+            shadows: ShadowQuality::High,
+            bloom: true,
+            bloom_strength: DEFAULT_BLOOM_STRENGTH,
         }
     }
 }
+
+/// Default bloom strength (`docs/design/phase6b-visuals.md` §5.2, tuned on
+/// `bloom_night.vxs`).
+pub const DEFAULT_BLOOM_STRENGTH: f32 = 0.5;
 
 /// Accepted `--brightness` values.
 pub const BRIGHTNESS_RANGE: std::ops::RangeInclusive<f32> = 0.0..=1.0;
@@ -149,5 +202,10 @@ mod tests {
         );
         assert_eq!(DrawPathChoice::parse("auto"), Some(DrawPathChoice::Auto));
         assert_eq!(DrawPathChoice::parse("mdi"), None);
+        for q in [ShadowQuality::Off, ShadowQuality::Low, ShadowQuality::High] {
+            assert_eq!(ShadowQuality::parse(q.name()), Some(q));
+        }
+        let d = GraphicsSettings::default();
+        assert_eq!((d.shadows, d.bloom), (ShadowQuality::High, true));
     }
 }

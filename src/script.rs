@@ -12,6 +12,8 @@ use glam::{DVec3, IVec3};
 use crate::block::Block;
 use crate::sim::TickInput;
 use crate::sim::player::MoveMode;
+use crate::ui::menu::{Nav, Screen};
+use crate::user_settings::{SettingKey, UserSettings};
 
 /// Actions held by `hold`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +75,32 @@ pub enum Expect {
     /// direct path (within 2 levels per channel, outside a tiny share of
     /// pixels): the GPU path is what play uses (Phase 6a review).
     PathsMatch,
+    /// Which menu screen is up (Phase 6b).
+    Menu(Screen),
+    /// A setting's value, in the settings file's form.
+    Setting(SettingKey, String),
+    /// The current view renders like an earlier shot of this run: at most
+    /// `pixels` pixels differ by more than `levels` in a channel.
+    Matches {
+        path: String,
+        levels: u8,
+        pixels: u64,
+    },
+}
+
+/// The `menu` command (Phase 6b §9.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCmd {
+    /// Esc in play: the pause screen.
+    Open,
+    /// Resume (saves to `--settings` if given).
+    Close,
+    /// One key; `true` = with Shift.
+    Key(Nav, bool),
+    /// Pointer to (x, y) (virtual px), press, release.
+    Click(i32, i32),
+    /// Press at the first point, move to the second, release.
+    Drag(i32, i32, i32, i32),
 }
 
 /// Where `expect source` wants a column to come from.
@@ -134,6 +162,11 @@ pub enum Step {
     Save,
     /// Save, drop all loaded state and reopen the world from disk.
     Reload,
+    /// Drive the pause/settings menu.
+    Menu(MenuCmd),
+    /// Set a setting directly (file key and value), applied like a menu
+    /// change.
+    Setting(SettingKey, String),
 }
 
 /// A parsed step and its 1-based line number (for error messages).
@@ -369,6 +402,42 @@ fn parse_line(words: &[&str]) -> anyhow::Result<Step> {
             argc(0)?;
             Step::Reload
         }
+        "menu" => {
+            let n = |w: &str| -> anyhow::Result<i32> { num(w, "menu coordinate") };
+            Step::Menu(match words.get(1).copied() {
+                Some("open") if words.len() == 2 => MenuCmd::Open,
+                Some("close") if words.len() == 2 => MenuCmd::Close,
+                Some("key") if words.len() == 3 || words.len() == 4 => {
+                    let shift = match words.get(3).copied() {
+                        None => false,
+                        Some("shift") => true,
+                        Some(w) => bail!("expected shift, got {w:?}"),
+                    };
+                    let nav = match words[2] {
+                        "up" => Nav::Up,
+                        "down" => Nav::Down,
+                        "left" => Nav::Left,
+                        "right" => Nav::Right,
+                        "enter" => Nav::Activate,
+                        "esc" => Nav::Back,
+                        w => bail!("unknown menu key {w:?} (up down left right enter esc)"),
+                    };
+                    MenuCmd::Key(nav, shift)
+                }
+                Some("click") if words.len() == 4 => MenuCmd::Click(n(words[2])?, n(words[3])?),
+                Some("drag") if words.len() == 6 => {
+                    MenuCmd::Drag(n(words[2])?, n(words[3])?, n(words[4])?, n(words[5])?)
+                }
+                _ => bail!(
+                    "menu takes: open | close | key up|down|left|right|enter|esc [shift] | click X Y | drag X1 Y1 X2 Y2"
+                ),
+            })
+        }
+        "setting" => {
+            argc(2)?;
+            let (k, v) = setting(words[1], words[2])?;
+            Step::Setting(k, v)
+        }
         "brightness" => {
             argc(1)?;
             let b = finite(words[1], "brightness")?;
@@ -420,14 +489,51 @@ fn parse_line(words: &[&str]) -> anyhow::Result<Step> {
                     Expect::QuadsBelow(num(rest[1], "quad count")?)
                 }
                 Some("paths_match") if rest.is_empty() => Expect::PathsMatch,
+                Some("menu") if rest.len() == 1 => Expect::Menu(match rest[0] {
+                    "closed" => Screen::Closed,
+                    "pause" => Screen::Pause,
+                    "settings" => Screen::Settings,
+                    w => bail!("expected closed, pause or settings, got {w:?}"),
+                }),
+                Some("setting") if rest.len() == 2 => {
+                    let (k, v) = setting(rest[0], rest[1])?;
+                    Expect::Setting(k, v)
+                }
+                Some("matches") if !rest.is_empty() => {
+                    let (mut levels, mut pixels) = (0u8, 0u64);
+                    for o in rest[1..].chunks(2) {
+                        match o {
+                            ["levels", v] => levels = num(v, "levels")?,
+                            ["pixels", v] => pixels = num(v, "pixels")?,
+                            _ => bail!("expect matches PATH [levels N] [pixels M]"),
+                        }
+                    }
+                    Expect::Matches {
+                        path: rest[0].to_string(),
+                        levels,
+                        pixels,
+                    }
+                }
                 _ => bail!(
-                    "expect takes: block X Y Z BLOCK | feet X Y Z TOL | target X Y Z|none | mode walk|fly | ground true|false | light X Y Z SKY BLOCK | time T | source X Z generated|stored|disk | covered | quads < N | paths_match"
+                    "expect takes: block X Y Z BLOCK | feet X Y Z TOL | target X Y Z|none | mode walk|fly | ground true|false | light X Y Z SKY BLOCK | time T | source X Z generated|stored|disk | covered | quads < N | paths_match | menu closed|pause|settings | setting KEY VALUE | matches PATH [levels N] [pixels M]"
                 ),
             };
             Step::Expect(e)
         }
         other => bail!("unknown command {other:?}"),
     })
+}
+
+/// A `setting KEY VALUE` pair, validated; the value normalised to the
+/// file's form (`0.5` → `0.50`).
+fn setting(key: &str, value: &str) -> anyhow::Result<(SettingKey, String)> {
+    let k = SettingKey::from_file_key(key).with_context(|| {
+        let keys: Vec<&str> = SettingKey::ALL.iter().map(|k| k.file_key()).collect();
+        format!("unknown setting {key:?} (one of {})", keys.join(", "))
+    })?;
+    let mut s = UserSettings::default();
+    s.set(k, value).map_err(anyhow::Error::msg)?;
+    Ok((k, s.value(k)))
 }
 
 /// Parses a script. Errors name the line.
@@ -504,9 +610,61 @@ drawpath gpu
 expect covered
 expect quads < 120000
 expect paths_match
+menu open
+menu key down
+menu key right shift
+menu click 160 100
+menu drag 10 20 30 40
+menu close
+setting shadows low
+setting bloom_strength 0.5
+expect menu settings
+expect setting fov 90
+expect matches a.png levels 2 pixels 10
+expect matches b.png
 ";
         let steps = parse_script(src).unwrap();
-        assert_eq!(steps.len(), 41);
+        assert_eq!(steps.len(), 53);
+        assert_eq!(steps[41].step, Step::Menu(MenuCmd::Open));
+        assert_eq!(steps[42].step, Step::Menu(MenuCmd::Key(Nav::Down, false)));
+        assert_eq!(steps[43].step, Step::Menu(MenuCmd::Key(Nav::Right, true)));
+        assert_eq!(steps[44].step, Step::Menu(MenuCmd::Click(160, 100)));
+        assert_eq!(steps[45].step, Step::Menu(MenuCmd::Drag(10, 20, 30, 40)));
+        assert_eq!(steps[46].step, Step::Menu(MenuCmd::Close));
+        assert_eq!(
+            steps[47].step,
+            Step::Setting(SettingKey::Shadows, "low".into())
+        );
+        assert_eq!(
+            steps[48].step,
+            Step::Setting(SettingKey::BloomStrength, "0.50".into())
+        );
+        assert_eq!(steps[49].step, Step::Expect(Expect::Menu(Screen::Settings)));
+        assert_eq!(
+            steps[50].step,
+            Step::Expect(Expect::Setting(SettingKey::Fov, "90".into()))
+        );
+        assert_eq!(
+            steps[51].step,
+            Step::Expect(Expect::Matches {
+                path: "a.png".into(),
+                levels: 2,
+                pixels: 10
+            })
+        );
+        for bad in [
+            "menu",
+            "menu key sideways",
+            "menu key up ctrl",
+            "menu click 1",
+            "setting shadows ultra",
+            "setting colour red",
+            "expect menu open",
+            "expect matches a.png levels",
+            "expect matches",
+        ] {
+            assert!(parse_script(bad).is_err(), "{bad}");
+        }
         assert_eq!(steps[35].step, Step::Greedy(false));
         assert_eq!(steps[36].step, Step::Lod(4));
         assert_eq!(
