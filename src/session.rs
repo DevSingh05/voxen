@@ -314,6 +314,7 @@ impl Session {
         self.gfx = gfx;
         self.streamer
             .set_mesh_opts(&mut self.world, gfx.mesh_opts());
+        self.streamer.request_lod_levels(gfx.lod_levels);
     }
 
     /// What the renderer needs this frame: the time of day `alpha` of the
@@ -386,6 +387,9 @@ impl Session {
             gfx: self.gfx,
             lit_columns: st.lit_columns,
             light_jobs: st.light_jobs,
+            lod_levels: self.streamer.lod_levels(),
+            lod_tiles: self.streamer.lod_stats().tiles,
+            lod_quads: self.streamer.lod_stats().quads,
             ..Default::default()
         }
     }

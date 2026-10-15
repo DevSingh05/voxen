@@ -1,40 +1,110 @@
 //! View-frustum and face-direction culling for chunk bounding boxes.
 
-use glam::{Mat4, Vec3, Vec4, Vec4Swizzles};
+use glam::{IVec3, Mat4, Vec3, Vec4, Vec4Swizzles};
 
-/// The side planes and near plane of a view frustum. There is deliberately no
-/// far plane: with the infinite reversed-Z projection the far plane is
-/// degenerate (its normal is zero), and normalising it would produce NaN.
+/// The planes of a view frustum: left, right, bottom, top, near, far. For
+/// the camera's infinite reversed-Z projection the far plane is degenerate
+/// (its normal is zero, and normalising it would produce NaN), so it is the
+/// pass-all plane `(0, 0, 0, 1)`; an orthographic view (Phase 6b shadow
+/// cascades) has a real one ([`Frustum::from_planes`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Frustum {
-    /// Left, right, bottom, top, near. A point is inside when `n·p + d >= 0`.
-    planes: [Vec4; 5],
+    /// A point is inside when `n·p + d >= 0` for every plane.
+    planes: [Vec4; 6],
+    /// Planes the CPU test needs (5 when the far one is pass-all).
+    tested: usize,
 }
+
+/// A plane every point is inside.
+const PASS_ALL: Vec4 = Vec4::new(0.0, 0.0, 0.0, 1.0);
 
 impl Frustum {
     /// Gribb/Hartmann plane extraction for a DirectX-style (0..1 depth),
-    /// reversed-Z projection, where the near plane is `w - z >= 0`.
+    /// reversed-Z infinite projection, where the near plane is `w - z >= 0`.
     pub fn from_view_proj(m: Mat4) -> Self {
         let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
-        let planes = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2].map(|p| p / p.xyz().length());
-        Self { planes }
+        let p = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2].map(|p| p / p.xyz().length());
+        Self {
+            planes: [p[0], p[1], p[2], p[3], p[4], PASS_ALL],
+            tested: 5,
+        }
+    }
+
+    /// A frustum from explicit (normalised) planes, e.g. an orthographic
+    /// light view with a real far plane.
+    #[allow(dead_code, reason = "Phase 6b shadow views")]
+    pub fn from_planes(planes: [Vec4; 6]) -> Self {
+        Self { planes, tested: 6 }
     }
 
     /// Conservative box test: false only if the box is entirely outside one
     /// plane. Checks the "positive vertex", the corner furthest along each
     /// plane normal.
     pub fn intersects_aabb(&self, min: Vec3, max: Vec3) -> bool {
-        self.planes.iter().all(|p| {
+        self.planes[..self.tested].iter().all(|p| {
             let n = p.xyz();
             let v = Vec3::select(n.cmpge(Vec3::ZERO), max, min);
             n.dot(v) + p.w >= 0.0
         })
     }
 
-    #[cfg(test)]
-    pub fn planes(&self) -> &[Vec4; 5] {
+    pub fn planes(&self) -> &[Vec4; 6] {
         &self.planes
     }
+}
+
+/// Which faces a view culls by direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceCull {
+    /// Faces that can't face the eye at `cam_frac` ([`visible_face_mask`]).
+    Eye,
+    /// None (e.g. a depth pass that must keep back faces).
+    #[allow(dead_code, reason = "Phase 6b shadow views")]
+    Off,
+}
+
+/// One view's culling inputs, shared by the direct path
+/// (`ChunkStore::collect_draws`), the GPU cull (`gpu_cull.rs`) and its CPU
+/// reference (`meshlet::meshlet_list`), so another view (a shadow cascade)
+/// is one more value of this, not a new code path.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewCull {
+    /// Relative to `cam_block`, like the shader's camera-relative positions.
+    pub frustum: Frustum,
+    /// Integer block of the eye; boxes are made relative to it with integer
+    /// math first (exact at any distance from the origin).
+    pub cam_block: IVec3,
+    /// The eye inside `cam_block`.
+    pub cam_frac: Vec3,
+    /// Boxes wholly farther than this horizontally are skipped (past the
+    /// fog end they are the sky's colour); `f32::INFINITY` = no limit.
+    pub max_dist: f32,
+    pub faces: FaceCull,
+}
+
+impl ViewCull {
+    /// Whether the box `[min, max]` (relative to `cam_block`) is drawn.
+    pub fn box_visible(&self, min: Vec3, max: Vec3) -> bool {
+        horizontal_distance(self.cam_frac, min, max) <= self.max_dist
+            && self.frustum.intersects_aabb(min, max)
+    }
+
+    /// Face directions inside the box that can be drawn (bit per `Face`).
+    pub fn face_mask(&self, min: Vec3, max: Vec3) -> u8 {
+        match self.faces {
+            FaceCull::Eye => visible_face_mask(self.cam_frac, min, max),
+            FaceCull::Off => 0x3F,
+        }
+    }
+}
+
+/// Horizontal distance from `eye` to the nearest point of the box: the fog
+/// is cylindrical, so a box farther than the fog end is entirely sky-coloured
+/// and need not be drawn.
+pub fn horizontal_distance(eye: Vec3, min: Vec3, max: Vec3) -> f32 {
+    let dx = (min.x - eye.x).max(eye.x - max.x).max(0.0);
+    let dz = (min.z - eye.z).max(eye.z - max.z).max(0.0);
+    (dx * dx + dz * dz).sqrt()
 }
 
 /// Bit `f` (in `Face` order: +X −X +Y −Y +Z −Z) is set when faces pointing in

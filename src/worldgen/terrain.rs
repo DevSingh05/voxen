@@ -23,7 +23,7 @@ pub const MAX_HEIGHT: i32 = 232;
 pub const SNOW_LINE: i32 = 150;
 
 /// Spacing of the climate grid in blocks.
-const GRID: i32 = 4;
+pub(crate) const GRID: i32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -112,7 +112,7 @@ pub fn climate_at_grid(g: &Generator, gx: i32, gz: i32) -> Climate {
 }
 
 /// Climate at any block, from the 4 surrounding grid samples via `grid`.
-fn climate_at(grid: &impl Fn(i32, i32) -> Climate, x: i32, z: i32) -> Climate {
+pub(crate) fn climate_at(grid: &impl Fn(i32, i32) -> Climate, x: i32, z: i32) -> Climate {
     let (gx, gz) = (x & !(GRID - 1), z & !(GRID - 1));
     let tx = (x & (GRID - 1)) as f32 / GRID as f32;
     let tz = (z & (GRID - 1)) as f32 / GRID as f32;
@@ -177,7 +177,7 @@ const PV_SPLINE: [(f32, f32); 5] = [
 
 /// Surface height (y of the topmost solid block) from the climate at a point
 /// plus the full-resolution hills and detail noise there.
-fn height(g: &Generator, x: i32, z: i32, cl: &Climate) -> i32 {
+pub(crate) fn height(g: &Generator, x: i32, z: i32, cl: &Climate) -> i32 {
     let p = LatticePos2::at(x, z);
     let hills = fbm2g(p, 7, 3, g.seed(Layer::Hills));
     let detail = grad2(p, 4, g.seed(Layer::Detail));
@@ -224,7 +224,7 @@ pub struct ColumnInfo {
 /// Per-block-position values that depend only on (x, z), not on neighbours:
 /// the climate (for biome) is looked up at a jittered position so biome
 /// borders dither instead of forming straight lines.
-fn local_fields(
+pub(crate) fn local_fields(
     grid: &impl Fn(i32, i32) -> Climate,
     g: &Generator,
     x: i32,
@@ -297,7 +297,7 @@ fn tree_prob(biome: Biome, h: i32, cl: &Climate) -> u8 {
 
 /// Builds the info of column (x, z) from its height, the 4 neighbour heights
 /// (order: +x, -x, +z, -z) and its jittered climate.
-fn column_info(h: i32, nb: [i32; 4], cl: &Climate, jh: u32) -> ColumnInfo {
+pub(crate) fn column_info(h: i32, nb: [i32; 4], cl: &Climate, jh: u32) -> ColumnInfo {
     let slope = nb
         .iter()
         .map(|&n| (n - h).unsigned_abs())

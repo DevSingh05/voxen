@@ -20,6 +20,8 @@ use glam::{DVec3, IVec2, IVec3, UVec3};
 use crate::block::Block;
 use crate::camera::CamPose;
 use crate::chunk::{CHUNK_SIZE, CHUNK_VOLUME, Chunk, ColumnPos, dense_filled, local_index};
+use crate::lod::LodKey;
+use crate::lod::sample::{LodGrid, Overrides};
 use crate::noise::{Layer, layer_seed};
 use crate::parallel::par_map;
 use crate::world::{COLUMN_CHUNKS, World};
@@ -74,11 +76,32 @@ pub struct GeneratedColumn {
 /// knows this trait, so tests can inject cheap fake worlds.
 pub trait ColumnSource: Send + Sync {
     fn generate_column(&self, col: ColumnPos, s: &mut GenScratch) -> GeneratedColumn;
+
+    /// Whether [`Self::lod_grid`] samples far-terrain tiles (fakes don't,
+    /// which turns LOD off for them).
+    fn has_lod(&self) -> bool {
+        false
+    }
+
+    /// Samples a far-terrain LOD tile, with summaries replacing modified
+    /// columns; `None` without an LOD sampler.
+    fn lod_grid(&self, key: LodKey, overrides: &Overrides) -> Option<LodGrid> {
+        let _ = (key, overrides);
+        None
+    }
 }
 
 impl ColumnSource for Generator {
     fn generate_column(&self, col: ColumnPos, s: &mut GenScratch) -> GeneratedColumn {
         generate_column_with(self, col, s)
+    }
+
+    fn has_lod(&self) -> bool {
+        true
+    }
+
+    fn lod_grid(&self, key: LodKey, overrides: &Overrides) -> Option<LodGrid> {
+        Some(crate::lod::sample::sample_tile(self, key, overrides))
     }
 }
 

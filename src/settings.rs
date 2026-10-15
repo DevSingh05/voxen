@@ -21,6 +21,38 @@ pub struct GraphicsSettings {
     /// Minimum light, perceptual 0..=0.5: caves are dark, never black
     /// (0.25: stone at level 0 reads about sRGB 25/255; 0.15 was black).
     pub ambient: f32,
+    /// Greedy merging of coplanar faces with identical shading (Phase 6a).
+    /// Off (`--no-greedy`, script `greedy off`) every face is its own quad,
+    /// for comparison and debugging; the image is the same either way.
+    pub greedy: bool,
+    /// Far-terrain LOD levels beyond the full-detail disc, 0..=4 (`--lod`,
+    /// F4, script `lod N`); 0 = no LOD (the Phase 5b view).
+    pub lod_levels: u8,
+    /// How opaque terrain is culled and drawn (`--draw-path`).
+    pub draw_path: DrawPathChoice,
+}
+
+/// `--draw-path`: the CPU-sorted direct draws, the GPU-culled meshlet draw,
+/// or `Auto` (GPU in play where supported, direct in the headless tools,
+/// which need the deterministic reference). See
+/// `docs/design/phase6a-performance.md` §6.4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DrawPathChoice {
+    #[default]
+    Auto,
+    Direct,
+    Gpu,
+}
+
+impl DrawPathChoice {
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "auto" => Self::Auto,
+            "direct" => Self::Direct,
+            "gpu" => Self::Gpu,
+            _ => return None,
+        })
+    }
 }
 
 impl Default for GraphicsSettings {
@@ -30,6 +62,9 @@ impl Default for GraphicsSettings {
             fancy_leaves: true,
             brightness: 0.5,
             ambient: 0.25,
+            greedy: true,
+            lod_levels: crate::lod::DEFAULT_LEVELS,
+            draw_path: DrawPathChoice::Auto,
         }
     }
 }
@@ -45,7 +80,13 @@ impl GraphicsSettings {
         MeshOpts {
             fancy_leaves: self.fancy_leaves,
             ao: self.ao,
+            greedy: self.greedy,
         }
+    }
+
+    /// F4: LOD levels 3 → 4 → 0 → 1 → 2 → 3.
+    pub fn cycle_lod(&mut self) {
+        self.lod_levels = (self.lod_levels + 1) % (crate::lod::MAX_LEVELS + 1);
     }
 
     /// F10: brightness 0 → 0.5 → 1 → 0.
@@ -65,6 +106,8 @@ impl GraphicsSettings {
 pub struct MeshOpts {
     pub fancy_leaves: bool,
     pub ao: bool,
+    /// Merge coplanar faces that shade identically (`mesh::greedy`).
+    pub greedy: bool,
 }
 
 impl Default for MeshOpts {
@@ -90,5 +133,21 @@ mod tests {
             })
             .collect();
         assert_eq!(seen, [1.0, 0.0, 0.5, 1.0]);
+        assert!(g.greedy && MeshOpts::default().greedy);
+        let lods: Vec<u8> = (0..5)
+            .map(|_| {
+                g.cycle_lod();
+                g.lod_levels
+            })
+            .collect();
+        assert_eq!(lods, [4, 0, 1, 2, 3]);
+        assert_eq!(g.lod_levels, crate::lod::DEFAULT_LEVELS);
+        assert_eq!(DrawPathChoice::parse("gpu"), Some(DrawPathChoice::Gpu));
+        assert_eq!(
+            DrawPathChoice::parse("direct"),
+            Some(DrawPathChoice::Direct)
+        );
+        assert_eq!(DrawPathChoice::parse("auto"), Some(DrawPathChoice::Auto));
+        assert_eq!(DrawPathChoice::parse("mdi"), None);
     }
 }

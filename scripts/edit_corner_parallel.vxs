@@ -1,0 +1,10 @@
+# The parallel edit remesh (Phase 6a): glowstone at a chunk corner inside a
+# carved cavern, remeshed on the SyncMesher's threads. Run it once more
+# with VOXEN_SYNC_MESH=0 (serial): the two shots must be byte-identical.
+spawn
+fill -8 40 -8 8 60 8 Air
+tp 0.5 41 0.5 45 0
+set 0 50 0 Glowstone
+set -1 49 -1 Glowstone
+shot shots/edit_corner_parallel.png
+expect light 0 49 0 0 14

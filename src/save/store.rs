@@ -100,7 +100,6 @@ impl ColumnStore {
     }
 
     /// Whether `col` has a stored copy (memory or disk index).
-    #[cfg(test)]
     pub fn contains(&self, col: ColumnPos) -> bool {
         self.mem.contains_key(&col) || self.on_disk.contains(&col)
     }

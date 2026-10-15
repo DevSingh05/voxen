@@ -30,3 +30,7 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[dev-dependencies]
+# Shader validation in unit tests (the same naga wgpu uses).
+naga = { version = "30.0.1", features = ["wgsl-in"] }

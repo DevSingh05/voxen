@@ -50,6 +50,45 @@ pub fn fog_ending_at(end: f32) -> (f32, f32) {
     ((end - (end / 4.0).max(32.0)).max(0.0), end)
 }
 
+/// The fog with `levels` far-terrain LOD levels at render distance `r`:
+/// it ends at `lod::lod_fog_end`, whose rings a test proves cover every
+/// column the fog reveals; with no LOD, [`fog_range`].
+pub fn view_fog(r: u32, levels: u8) -> (f32, f32) {
+    fog_ending_at(crate::lod::lod_fog_end(r, levels))
+}
+
+/// Strongest aerial-perspective haze (at the horizon, before the fog's own
+/// fade takes it to 1). The shader's `HAZE_MAX` (a test checks).
+#[cfg_attr(not(test), allow(dead_code, reason = "the shader's mirror, tested"))]
+pub const HAZE_MAX: f32 = 0.5;
+/// Haze e-folding distance as a share of the hazy span (full-detail fog
+/// start to the LOD fog end): ~0.25 at 1,000 blocks at R 12 with 3 levels.
+pub const HAZE_SCALE: f32 = 0.45;
+
+/// The haze scale (blocks) for the current `fog` when full detail fogs at
+/// `full`: only when LOD pushes the fog end beyond full detail's (with LOD
+/// the horizon is 8× farther, and terrain 500-2,000 blocks out drawn at
+/// full contrast read as a flat cutout); 0 = no haze.
+pub fn haze_scale(fog: (f32, f32), full: Option<(f32, f32)>) -> f32 {
+    match full {
+        Some((start, end)) if fog.1 > end + 1.0 => (fog.1 - start) * HAZE_SCALE,
+        _ => 0.0,
+    }
+}
+
+/// Aerial perspective at horizontal distance `d`: an exponential haze
+/// toward the fog colour beginning at the full-detail fog start `start`
+/// (so the full-detail view is unchanged), `scale` from [`haze_scale`].
+/// The fog is `max(fog fade, haze)`, so its end still reaches 1 exactly
+/// where `view_fog` says. Mirrored by `apply_fog` in shader.wgsl.
+#[cfg_attr(not(test), allow(dead_code, reason = "the shader's mirror, tested"))]
+pub fn haze(d: f32, start: f32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        return 0.0;
+    }
+    HAZE_MAX * (1.0 - (-(d - start).max(0.0) / scale).exp())
+}
+
 /// Where the fog should end this frame while it follows a render distance
 /// change toward `target` (the end of `fog_range(R)`).
 ///
@@ -629,5 +668,30 @@ mod tests {
         ] {
             assert!(src.contains(line), "{line}");
         }
+    }
+
+    /// The haze leaves full detail untouched, adds about a third at 1,000
+    /// blocks (R 12, 3 LOD levels), rises monotonically, and stays off
+    /// without LOD. The shader mirrors the constant.
+    #[test]
+    fn haze_shape() {
+        let full = fog_range(12);
+        let lod = view_fog(12, 3);
+        let k = haze_scale(lod, Some(full));
+        assert!(k > 0.0);
+        assert_eq!(haze_scale(full, Some(full)), 0.0, "no LOD: no haze");
+        assert_eq!(haze_scale(lod, None), 0.0);
+        assert_eq!(haze(full.0, full.0, k), 0.0);
+        assert_eq!(haze(10.0, full.0, k), 0.0);
+        let at_1000 = haze(1000.0, full.0, k);
+        assert!((0.2..=0.35).contains(&at_1000), "{at_1000}");
+        let mut prev = 0.0;
+        for d in (0..3000).step_by(50) {
+            let h = haze(d as f32, full.0, k);
+            assert!(h >= prev && h < HAZE_MAX);
+            prev = h;
+        }
+        let src = include_str!("shader.wgsl");
+        assert!(src.contains(&format!("const HAZE_MAX: f32 = {HAZE_MAX:?};")));
     }
 }

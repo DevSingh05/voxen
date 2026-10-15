@@ -63,6 +63,16 @@ pub enum Expect {
     Time(f64),
     /// The column holding block (x, z) is loaded and came from there.
     Source(i32, i32, SourceKind),
+    /// No uncovered ground (no full-detail column or LOD tile drawn over
+    /// it) within the fog end, in any direction (Phase 6a).
+    Covered,
+    /// Resident full-detail quads (opaque + cutout + water) below N: catches
+    /// merge regressions.
+    QuadsBelow(u64),
+    /// The world pass renders the same on the GPU-driven path as on the
+    /// direct path (within 2 levels per channel, outside a tiny share of
+    /// pixels): the GPU path is what play uses (Phase 6a review).
+    PathsMatch,
 }
 
 /// Where `expect source` wants a column to come from.
@@ -114,6 +124,12 @@ pub enum Step {
     Ao(bool),
     Leaves(bool),
     Brightness(f32),
+    /// Greedy merging on/off (remeshes and settles).
+    Greedy(bool),
+    /// Far-terrain LOD levels 0..=4 (settles).
+    Lod(u8),
+    /// The opaque draw path for shots.
+    DrawPath(crate::settings::DrawPathChoice),
     /// Save the world (`--world`) and wait for the writes.
     Save,
     /// Save, drop all loaded state and reopen the world from disk.
@@ -317,6 +333,26 @@ fn parse_line(words: &[&str]) -> anyhow::Result<Step> {
             argc(1)?;
             Step::Ao(on_off(words[1])?)
         }
+        "greedy" => {
+            argc(1)?;
+            Step::Greedy(on_off(words[1])?)
+        }
+        "lod" => {
+            argc(1)?;
+            let n: u8 = num(words[1], "LOD levels")?;
+            if n > crate::lod::MAX_LEVELS {
+                bail!("lod takes 0-{} levels", crate::lod::MAX_LEVELS);
+            }
+            Step::Lod(n)
+        }
+        "drawpath" => {
+            argc(1)?;
+            Step::DrawPath(match words[1] {
+                "direct" => crate::settings::DrawPathChoice::Direct,
+                "gpu" => crate::settings::DrawPathChoice::Gpu,
+                w => bail!("expected direct or gpu, got {w:?}"),
+            })
+        }
         "leaves" => {
             argc(1)?;
             Step::Leaves(match words[1] {
@@ -379,8 +415,13 @@ fn parse_line(words: &[&str]) -> anyhow::Result<Step> {
                         w => bail!("expected generated, stored or disk, got {w:?}"),
                     },
                 ),
+                Some("covered") if rest.is_empty() => Expect::Covered,
+                Some("quads") if rest.len() == 2 && rest[0] == "<" => {
+                    Expect::QuadsBelow(num(rest[1], "quad count")?)
+                }
+                Some("paths_match") if rest.is_empty() => Expect::PathsMatch,
                 _ => bail!(
-                    "expect takes: block X Y Z BLOCK | feet X Y Z TOL | target X Y Z|none | mode walk|fly | ground true|false | light X Y Z SKY BLOCK | time T | source X Z generated|stored|disk"
+                    "expect takes: block X Y Z BLOCK | feet X Y Z TOL | target X Y Z|none | mode walk|fly | ground true|false | light X Y Z SKY BLOCK | time T | source X Z generated|stored|disk | covered | quads < N | paths_match"
                 ),
             };
             Step::Expect(e)
@@ -457,9 +498,27 @@ expect time 00:00
 save
 reload
 expect source -5 70 stored
+greedy off
+lod 4
+drawpath gpu
+expect covered
+expect quads < 120000
+expect paths_match
 ";
         let steps = parse_script(src).unwrap();
-        assert_eq!(steps.len(), 35);
+        assert_eq!(steps.len(), 41);
+        assert_eq!(steps[35].step, Step::Greedy(false));
+        assert_eq!(steps[36].step, Step::Lod(4));
+        assert_eq!(
+            steps[37].step,
+            Step::DrawPath(crate::settings::DrawPathChoice::Gpu)
+        );
+        assert_eq!(steps[38].step, Step::Expect(Expect::Covered));
+        assert_eq!(steps[39].step, Step::Expect(Expect::QuadsBelow(120_000)));
+        assert_eq!(steps[40].step, Step::Expect(Expect::PathsMatch));
+        for bad in ["lod 5", "drawpath mdi", "expect quads 5", "greedy maybe"] {
+            assert!(parse_script(bad).is_err(), "{bad}");
+        }
         assert_eq!(steps[32].step, Step::Save);
         assert_eq!(steps[33].step, Step::Reload);
         assert_eq!(

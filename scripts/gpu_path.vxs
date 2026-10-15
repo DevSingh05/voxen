@@ -1,0 +1,30 @@
+# The GPU-driven path, the default in play (Phase 6a review): every view
+# the LOD and edit gates check renders the same as the direct path (within
+# 2 levels per channel), and its shots are kept for inspection. Covers
+# opaque, cutout (fancy leaves), LOD water (opaque, merged) and a glowing
+# build drawn by a LOD tile.
+spawn
+mode fly
+fill -4 67 -4 4 160 4 Glowstone
+tp 0.5 150 0.5 0 -20
+expect covered
+expect paths_match
+drawpath gpu
+shot shots/gpu_path_land.png
+look 135 -12
+expect paths_match
+shot shots/gpu_path_sea.png
+tp 0.5 110 0.5 45 -30
+expect paths_match
+shot shots/gpu_path_spawn.png
+tp 960.5 170 0.5 180 -2
+expect covered
+expect paths_match
+shot shots/gpu_path_build_far.png
+time 00:00
+expect paths_match
+shot shots/gpu_path_build_far_night.png
+tp 0.5 250 0.5 0 -12
+time 12:00
+expect paths_match
+shot shots/gpu_path_horizon.png

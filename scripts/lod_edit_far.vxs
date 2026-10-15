@@ -1,0 +1,9 @@
+# Player builds survive at LOD distance (Phase 6a): a 9×9 stone tower to
+# y 200 at spawn, then the camera 30 columns away (beyond the full-detail
+# disc, so the tower's column is drawn by a LOD tile from its summary).
+spawn
+mode fly
+fill -4 67 -4 4 200 4 Stone
+tp 960.5 170 0.5 180 -2
+expect covered
+shot shots/lod_edit_far.png

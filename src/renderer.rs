@@ -3,9 +3,14 @@
 //! Pass order and depth states (see `docs/design/phase3-streaming.md` §9.3
 //! and `docs/design/phase5a-lighting.md` §10.3):
 //! - opaque: depth `Greater`, write on, back-face culling, front to back;
+//! - fading opaque ranges (LOD cross-fades): the same state with a dither
+//!   `discard`, in their own pipeline so the opaque one keeps HSR;
 //! - cutout (fancy leaves): the same depth state, alpha-tested (`discard`
 //!   only in this pipeline), front to back; before the sky because it
 //!   writes depth, like opaque;
+//! - LOD water: the water shading drawn opaque (depth write on, no
+//!   culling, front to back); it lies beyond the full-detail fog start,
+//!   where water is opaque anyway;
 //! - sky: a fullscreen triangle at depth 0 with `GreaterEqual` and no depth
 //!   write, so it fills only pixels no terrain covered (depth still at the
 //!   0.0 clear value; `Greater` would reject it everywhere);
@@ -20,11 +25,15 @@ use glam::{IVec3, Vec3};
 use crate::atmosphere::{self, SkyState};
 use crate::camera::Camera;
 use crate::chunk::ChunkPos;
-use crate::chunk_store::{ChunkStore, SortedDraw};
-use crate::frustum::Frustum;
+use crate::chunk_store::{ChunkStore, DrawLists, SortedDraw, ViewStats};
+use crate::frustum::{FaceCull, Frustum, ViewCull};
+use crate::gpu_cull::{CullView, DrawPath, GpuCull};
+use crate::lod::LodKey;
+use crate::lod::mesh::LodMesh;
 use crate::mesh::ChunkMesh;
+use crate::meshlet::DrawList;
 use crate::settings::GraphicsSettings;
-use crate::stream::{MeshSink, Upsert};
+use crate::stream::{ColumnDraw, DrawState, MeshSink, Upsert};
 use crate::texture;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -55,6 +64,30 @@ struct CameraUniform {
     /// rgb = the sky in Snell's window (linear), w = this frame's water
     /// texture layer.
     water: [f32; 4],
+    /// x = distance where distant water turns opaque (the full-detail fog
+    /// start; where the haze starts), y = T-junction epsilon (pixels),
+    /// z = haze scale (blocks, 0 = off), w = T-junction epsilon (blocks).
+    lod: [f32; 4],
+}
+
+/// How far (pixels at the vertex's distance) opaque and cutout quad corners
+/// are pushed out along the quad to close T-junction cracks between merged
+/// quads (`docs/design/phase6a-performance.md` §3.8). `VOXEN_TJ_EPS`
+/// overrides it (0 = off, for the sparkle comparison).
+pub const TJ_EPS_PX: f32 = 1.0 / 64.0;
+
+/// `VOXEN_HAZE=0` turns the LOD aerial-perspective haze off (A/B
+/// comparisons of far terrain colours).
+fn haze_on() -> bool {
+    std::env::var("VOXEN_HAZE").map_or(true, |v| v != "0")
+}
+
+fn tj_eps() -> f32 {
+    std::env::var("VOXEN_TJ_EPS")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(TJ_EPS_PX)
 }
 
 /// The time of day and graphics settings a frame is drawn with. All of it
@@ -126,11 +159,35 @@ pub struct FrameInfo {
     /// Cutout (fancy leaves) draws and their quads.
     pub cutout_draws: u32,
     pub cutout_quads: u64,
-    /// Water draws (one per chunk with water in view) and their quads.
+    /// Water draws (one per chunk with water in view, plus the direct
+    /// path's LOD water runs) and their quads.
     pub translucent_draws: u32,
     pub translucent_quads: u64,
     /// CPU time spent frustum/face culling and building the draw lists.
     pub cull_time: Duration,
+    /// Which path drew opaque terrain. On the GPU path `draw_calls` and
+    /// `quads` count only the CPU lists (one indirect draw does the rest).
+    pub path: Option<DrawPath>,
+    /// Chunks in the frustum and their counters (merge ratio, unlit quads,
+    /// meshlets), whole chunks.
+    pub view: ViewStats,
+    /// Meshlets in the table (the GPU path tests every entry).
+    pub meshlets: u32,
+    /// CPU draws through the cross-fade pipeline.
+    pub fade_draws: u32,
+    /// Indirect draws (GPU path: one per meshlet list).
+    pub indirect_draws: u32,
+}
+
+impl FrameInfo {
+    /// The F3 overlay's draw and merge lines from this frame.
+    pub fn fill_debug(&self, d: &mut crate::ui::hud::DebugInfo) {
+        d.view_faces = self.view.unit_faces;
+        d.view_quads = self.view.quads;
+        d.draw_path = self.path.map_or("direct", DrawPath::name);
+        d.draws = self.draw_calls + self.indirect_draws;
+        d.meshlets = self.meshlets;
+    }
 }
 
 /// Device request for the renderer: raises the storage-buffer limits to what
@@ -161,27 +218,42 @@ pub fn device_descriptor(
 /// Owns all GPU resources for drawing the world. Independent of any window,
 /// so the same code renders on screen, in headless screenshots and benches.
 pub struct Renderer {
+    device: wgpu::Device,
     pipeline: wgpu::RenderPipeline,
+    /// The GPU path's pipelines per meshlet list (`DrawList` order):
+    /// `vs_meshlet*` with the matching fragment stage and state.
+    meshlet_pipelines: [wgpu::RenderPipeline; crate::meshlet::DRAW_LISTS],
+    cull: GpuCull,
+    /// The camera's view: its uniform, cull scratch and visible lists.
+    view: CullView,
+    draw_path: DrawPath,
     outline_pipeline: wgpu::RenderPipeline,
     outline_buffer: wgpu::Buffer,
     outline_bind_group: wgpu::BindGroup,
     block_view: wgpu::TextureView,
     block_sampler: wgpu::Sampler,
     sky_pipeline: wgpu::RenderPipeline,
+    fade_pipeline: wgpu::RenderPipeline,
     cutout_pipeline: wgpu::RenderPipeline,
+    /// LOD water: `vs_water` + `fs_water`, opaque state (depth write).
+    lod_water_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     camera_buffer: wgpu::Buffer,
     environment: Environment,
     /// Fog start and end in blocks; follows the render distance.
     fog: (f32, f32),
+    /// The full-detail fog `(start, end)` when LOD pushes the fog out
+    /// (`set_full_detail_fog`): distant water turns opaque from its start,
+    /// and the haze begins there.
+    full_fog: Option<(f32, f32)>,
+    tj_eps: f32,
+    haze: bool,
     texture_bind_group: wgpu::BindGroup,
     depth_view: wgpu::TextureView,
     size: (u32, u32),
     chunks: ChunkStore,
     /// Reused every frame to avoid a per-frame allocation.
-    draws: Vec<SortedDraw>,
-    cutout: Vec<SortedDraw>,
-    translucent: Vec<SortedDraw>,
+    lists: DrawLists,
 }
 
 impl Renderer {
@@ -208,25 +280,15 @@ impl Renderer {
             },
             count: None,
         };
+        // Geometry shared by every view: quads, slots, slot info (the LOD
+        // owner masks and fade codes), meshlets.
         let chunk_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("chunks"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    // The fragment stages read the sky and fog fields.
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                storage(1),
-                storage(2),
-            ],
+            entries: &[storage(0), storage(1), storage(2), storage(3)],
         });
-        let chunks = ChunkStore::new(device, &chunk_layout, &camera_buffer);
+        let chunks = ChunkStore::new(device, &chunk_layout);
+        let cull = GpuCull::new(device);
+        let view = CullView::new(device, &cull, &camera_buffer);
 
         let (texture_view, sampler) = texture::create_block_textures(device, queue);
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -297,7 +359,7 @@ impl Renderer {
         let outline_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("outline"),
-                bind_group_layouts: &[Some(&chunk_layout), Some(&outline_layout)],
+                bind_group_layouts: &[Some(cull.view_layout()), Some(&outline_layout)],
                 immediate_size: 0,
             });
         let outline_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -339,9 +401,15 @@ impl Renderer {
         });
 
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+        // Group 0: the view (camera + visible lists), 1: geometry, 2:
+        // textures. One layout for every pipeline, direct and GPU path.
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("blocks"),
-            bind_group_layouts: &[Some(&chunk_layout), Some(&texture_layout)],
+            bind_group_layouts: &[
+                Some(cull.view_layout()),
+                Some(&chunk_layout),
+                Some(&texture_layout),
+            ],
             immediate_size: 0,
         });
         let make = |label: &str,
@@ -391,6 +459,45 @@ impl Renderer {
         };
         // Reversed-Z: nearer fragments have *greater* depth.
         use wgpu::CompareFunction::{Greater, GreaterEqual};
+        let back = Some(wgpu::Face::Back);
+        let meshlet_pipelines = [
+            make(
+                "meshlet blocks",
+                "vs_meshlet",
+                "fs_main",
+                back,
+                true,
+                Greater,
+                None,
+            ),
+            make(
+                "meshlet fade",
+                "vs_meshlet_fade",
+                "fs_fade",
+                back,
+                true,
+                Greater,
+                None,
+            ),
+            make(
+                "meshlet cutout",
+                "vs_meshlet_cutout",
+                "fs_cutout",
+                back,
+                true,
+                Greater,
+                None,
+            ),
+            make(
+                "meshlet LOD water",
+                "vs_meshlet_water",
+                "fs_water",
+                None,
+                true,
+                Greater,
+                None,
+            ),
+        ];
         let pipeline = make(
             "blocks",
             "vs_main",
@@ -402,6 +509,15 @@ impl Renderer {
         );
         // Same depth state as opaque; back faces culled (fancy leaves emit
         // both faces between two leaves).
+        let fade_pipeline = make(
+            "fade",
+            "vs_main",
+            "fs_fade",
+            Some(wgpu::Face::Back),
+            true,
+            Greater,
+            None,
+        );
         let cutout_pipeline = make(
             "cutout",
             "vs_main",
@@ -412,6 +528,17 @@ impl Renderer {
             None,
         );
         let sky_pipeline = make("sky", "vs_sky", "fs_sky", None, false, GreaterEqual, None);
+        // LOD water: opaque state (its alpha output is ignored); no culling
+        // like chunk water.
+        let lod_water_pipeline = make(
+            "LOD water",
+            "vs_water",
+            "fs_water",
+            None,
+            true,
+            Greater,
+            None,
+        );
         // ALPHA_BLENDING's alpha is One/OneMinusSrcAlpha, so the target's
         // alpha stays 1 and screenshots read back opaque. `vs_water` adds the
         // animated layer and the shore depth.
@@ -426,25 +553,75 @@ impl Renderer {
         );
 
         Self {
+            device: device.clone(),
             pipeline,
+            meshlet_pipelines,
+            cull,
+            view,
+            draw_path: DrawPath::Direct,
             outline_pipeline,
             outline_buffer,
             outline_bind_group,
             block_view: texture_view,
             block_sampler: sampler,
             sky_pipeline,
+            fade_pipeline,
             cutout_pipeline,
+            lod_water_pipeline,
             water_pipeline,
             camera_buffer,
             environment: Environment::default(),
             fog: atmosphere::fog_range(crate::stream::DEFAULT_RADIUS),
+            full_fog: None,
+            tj_eps: tj_eps(),
+            haze: haze_on(),
             texture_bind_group,
             depth_view: create_depth_view(device, width, height),
             size: (width, height),
             chunks,
-            draws: Vec::new(),
-            cutout: Vec::new(),
-            translucent: Vec::new(),
+            lists: DrawLists::default(),
+        }
+    }
+
+    /// Selects how opaque terrain is culled and drawn (check
+    /// `gpu_cull::gpu_path_supported` before choosing `Gpu`).
+    pub fn set_draw_path(&mut self, path: DrawPath) {
+        self.draw_path = path;
+    }
+
+    /// How far (horizontally) geometry is drawn: the fog end (3× the short
+    /// fog under water).
+    pub fn draw_distance(&self, underwater: bool) -> f32 {
+        if underwater {
+            3.0 * WATER_FOG_END
+        } else {
+            self.fog.1
+        }
+    }
+
+    pub fn draw_path(&self) -> DrawPath {
+        self.draw_path
+    }
+
+    /// The indirect draws' argument buffer (bench: reads back the GPU's
+    /// visible meshlet counts, list k at `CullView::args_offset(k)`).
+    pub fn cull_args(&self) -> &wgpu::Buffer {
+        self.view.args()
+    }
+
+    /// The camera view's culling inputs for this frame (also the bench's
+    /// CPU reference of the GPU cull).
+    pub fn view_cull(&self, camera: &Camera, underwater: bool) -> ViewCull {
+        let (view_proj, cam_block, cam_frac) = camera.relative_view_proj(self.aspect());
+        ViewCull {
+            frustum: Frustum::from_view_proj(view_proj),
+            cam_block,
+            cam_frac,
+            // Geometry wholly past the fog end is the sky's colour: not
+            // drawn. Underwater the fog is exponential (0.98 at its end):
+            // 3× is 1 − e⁻¹².
+            max_dist: self.draw_distance(underwater),
+            faces: FaceCull::Eye,
         }
     }
 
@@ -459,10 +636,17 @@ impl Renderer {
         self.fog = fog;
     }
 
+    /// Sets the full-detail fog (`atmosphere::fog_range(R)`): distant water
+    /// turns opaque from its start, and when the fog ends beyond it (LOD)
+    /// the aerial-perspective haze starts there. `None` follows the fog.
+    pub fn set_full_detail_fog(&mut self, fog: Option<(f32, f32)>) {
+        self.full_fog = fog;
+    }
+
     /// Submits pending chunk uploads without drawing (e.g. after edits in a
     /// benchmark); `render` does this itself.
     pub fn flush_uploads(&mut self, queue: &wgpu::Queue) {
-        self.chunks.flush(queue);
+        self.chunks.flush(&self.device, queue);
     }
 
     /// Pre-sizes the quad pool; see [`ChunkStore::reserve_quads`].
@@ -519,46 +703,25 @@ impl Renderer {
         overlay: &WorldOverlay,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> FrameInfo {
-        // This frame's quad uploads and slot-table entries.
-        self.chunks.flush(queue);
+        self.render_with(queue, encoder, target, camera, overlay, timestamps, None)
+    }
 
-        let cull_start = Instant::now();
+    /// [`Self::render`] with optional timestamps around the GPU path's cull
+    /// pass too (bench).
+    #[allow(clippy::too_many_arguments, reason = "render plus the cull timestamps")]
+    pub fn render_with(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        camera: &Camera,
+        overlay: &WorldOverlay,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        cull_timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> FrameInfo {
+        let view = self.view_cull(camera, overlay.underwater);
         let (view_proj, cam_block, cam_frac) = camera.relative_view_proj(self.aspect());
-        let frustum = Frustum::from_view_proj(view_proj);
-        self.draws.clear();
-        self.cutout.clear();
-        self.translucent.clear();
-        self.chunks.collect_draws(
-            &frustum,
-            cam_block,
-            cam_frac,
-            &mut self.draws,
-            &mut self.cutout,
-            &mut self.translucent,
-        );
-        // Opaque and cutout front to back (stable: a chunk's face draws stay
-        // adjacent and in order), water back to front; ties by position, so
-        // the output doesn't depend on the order meshes arrived.
-        self.draws
-            .sort_by(|a, b| a.key.total_cmp(&b.key).then(a.pos.cmp(&b.pos)));
-        self.cutout
-            .sort_unstable_by(|a, b| a.key.total_cmp(&b.key).then(a.pos.cmp(&b.pos)));
-        self.translucent
-            .sort_unstable_by(|a, b| b.key.total_cmp(&a.key).then(a.pos.cmp(&b.pos)));
-        let quads_of = |d: &SortedDraw| (d.draw.indices.len() / 6) as u64;
-        let translucent_quads: u64 = self.translucent.iter().map(quads_of).sum();
-        let cutout_quads: u64 = self.cutout.iter().map(quads_of).sum();
-        let info = FrameInfo {
-            draw_calls: (self.draws.len() + self.cutout.len() + self.translucent.len()) as u32,
-            quads: self.draws.iter().map(quads_of).sum::<u64>() + cutout_quads + translucent_quads,
-            visible_chunks: count_slots(&self.draws),
-            cutout_draws: self.cutout.len() as u32,
-            cutout_quads,
-            translucent_draws: self.translucent.len() as u32,
-            translucent_quads,
-            cull_time: cull_start.elapsed(),
-        };
-
+        let gpu = self.draw_path == DrawPath::Gpu;
         // Underwater: both sky colours become the water colour and the fog
         // is short and spherical (`fog.w = 1`), so the sky pass paints it too.
         let (fog_start, fog_end, fog_mode) = if overlay.underwater {
@@ -600,8 +763,25 @@ impl Renderer {
             water: atmosphere::window_sky(&sky)
                 .extend((texture::WATER_FRAME_BASE + texture::water_frame(env.water_tick)) as f32)
                 .to_array(),
+            lod: [
+                self.full_fog.map_or(fog_start, |f| f.0),
+                self.tj_eps,
+                if overlay.underwater || !self.haze {
+                    0.0
+                } else {
+                    atmosphere::haze_scale(self.fog, self.full_fog)
+                },
+                0.0,
+            ],
         };
-        queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        // Uniforms go with this frame's uploads (one belt copy each, not a
+        // `queue.write_buffer`: each of those allocates a staging buffer).
+        self.chunks.stage(
+            &self.device,
+            &self.camera_buffer,
+            0,
+            bytemuck::bytes_of(&uniform),
+        );
         if let Some(block) = overlay.outline {
             let o = OutlineUniform {
                 block: (block - cam_block).extend(1).to_array(),
@@ -612,8 +792,63 @@ impl Renderer {
                     self.size.1 as f32,
                 ],
             };
-            queue.write_buffer(&self.outline_buffer, 0, bytemuck::bytes_of(&o));
+            self.chunks.stage(
+                &self.device,
+                &self.outline_buffer,
+                0,
+                bytemuck::bytes_of(&o),
+            );
         }
+
+        if gpu {
+            let p = self
+                .view
+                .prepare(&self.device, &self.cull, &self.chunks, &view);
+            self.chunks.stage(
+                &self.device,
+                self.view.params_buffer(),
+                0,
+                bytemuck::bytes_of(&p),
+            );
+        }
+        // This frame's quad uploads, slot-table and meshlet entries, and the
+        // uniforms above: one submission before the frame's commands.
+        self.chunks.flush(&self.device, queue);
+        if gpu {
+            self.view.record(encoder, &self.cull, cull_timestamps);
+        }
+
+        let cull_start = Instant::now();
+        self.lists.clear();
+        let mut stats = ViewStats::default();
+        self.chunks
+            .collect_draws(&view, !gpu, &mut self.lists, &mut stats);
+        self.lists.sort();
+        let quads_of = |d: &SortedDraw| (d.draw.indices.len() / 6) as u64;
+        let sum = |v: &[SortedDraw]| v.iter().map(quads_of).sum::<u64>();
+        let l = &self.lists;
+        let water = l.translucent.len() + l.lod_water.len();
+        let (water_quads, cutout_quads) = (sum(&l.translucent) + sum(&l.lod_water), sum(&l.cutout));
+        let info = FrameInfo {
+            fade_draws: l.fading.len() as u32,
+            draw_calls: l.len() as u32,
+            quads: sum(&l.opaque) + sum(&l.fading) + cutout_quads + water_quads,
+            // Chunks in view (LOD tiles are counted apart: `view.lod_tiles`).
+            visible_chunks: stats.chunks,
+            cutout_draws: l.cutout.len() as u32,
+            cutout_quads,
+            translucent_draws: water as u32,
+            translucent_quads: water_quads,
+            cull_time: cull_start.elapsed(),
+            path: Some(self.draw_path),
+            view: stats,
+            meshlets: self.chunks.meshlet_count(),
+            indirect_draws: if gpu {
+                crate::meshlet::DRAW_LISTS as u32
+            } else {
+                0
+            },
+        };
 
         // The sky covers every empty pixel; the clear colour is a fallback.
         let Vec3 { x: r, y: g, z: b } = horizon;
@@ -642,33 +877,48 @@ impl Renderer {
             multiview_mask: None,
         });
 
-        pass.set_bind_group(0, self.chunks.bind_group(), &[]);
-        pass.set_bind_group(1, &self.texture_bind_group, &[]);
+        pass.set_bind_group(0, self.view.view_bind_group(), &[]);
+        pass.set_bind_group(1, self.chunks.bind_group(), &[]);
+        pass.set_bind_group(2, &self.texture_bind_group, &[]);
         pass.set_index_buffer(
             self.chunks.index_buffer().slice(..),
             wgpu::IndexFormat::Uint32,
         );
-        pass.set_pipeline(&self.pipeline);
-        for SortedDraw { draw: d, .. } in &self.draws {
-            // base_vertex stays 0: the shader adds the chunk's pool offset
-            // itself, so this maps 1:1 onto indirect draws later.
-            pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
-        }
-        if !self.cutout.is_empty() {
-            pass.set_pipeline(&self.cutout_pipeline);
-            for SortedDraw { draw: d, .. } in &self.cutout {
-                pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
+        // base_vertex stays 0: the shader adds the chunk's pool offset.
+        let draw_all = |pass: &mut wgpu::RenderPass, pipeline, draws: &[SortedDraw]| {
+            if !draws.is_empty() {
+                pass.set_pipeline(pipeline);
+                for SortedDraw { draw: d, .. } in draws {
+                    pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
+                }
             }
+        };
+        if gpu {
+            // Each meshlet list, in table order: one indirect draw each
+            // (opaque, fading, cutout, LOD water), all before the sky.
+            for (k, list) in [
+                DrawList::Opaque,
+                DrawList::Fade,
+                DrawList::Cutout,
+                DrawList::LodWater,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                pass.set_pipeline(&self.meshlet_pipelines[k]);
+                pass.draw_indexed_indirect(self.view.args(), CullView::args_offset(list));
+            }
+        } else {
+            draw_all(&mut pass, &self.pipeline, &self.lists.opaque);
+            // Cross-fades: opaque state with a dither `discard`, kept out of
+            // the main opaque pipeline (hidden-surface removal).
+            draw_all(&mut pass, &self.fade_pipeline, &self.lists.fading);
+            draw_all(&mut pass, &self.cutout_pipeline, &self.lists.cutout);
+            draw_all(&mut pass, &self.lod_water_pipeline, &self.lists.lod_water);
         }
         pass.set_pipeline(&self.sky_pipeline);
         pass.draw(0..3, 0..1);
-        if !self.translucent.is_empty() {
-            pass.set_pipeline(&self.water_pipeline);
-            for t in &self.translucent {
-                let d = &t.draw;
-                pass.draw_indexed(d.indices.clone(), 0, d.slot..d.slot + 1);
-            }
-        }
+        draw_all(&mut pass, &self.water_pipeline, &self.lists.translucent);
         if overlay.outline.is_some() {
             pass.set_pipeline(&self.outline_pipeline);
             pass.set_bind_group(1, &self.outline_bind_group, &[]);
@@ -676,19 +926,6 @@ impl Renderer {
         }
         info
     }
-}
-
-/// Distinct chunks in a draw list (draws of one chunk are adjacent).
-fn count_slots(draws: &[SortedDraw]) -> u32 {
-    let mut n = 0;
-    let mut last = None;
-    for d in draws {
-        if last != Some(d.draw.slot) {
-            n += 1;
-            last = Some(d.draw.slot);
-        }
-    }
-    n
 }
 
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -726,6 +963,24 @@ impl MeshSink for RendererSink<'_> {
     fn remove(&mut self, pos: ChunkPos) {
         self.renderer.remove_chunk(pos);
     }
+
+    fn upsert_lod(&mut self, mesh: &LodMesh) -> Upsert {
+        self.renderer
+            .chunk_store_mut()
+            .upsert_lod(self.device, self.queue, mesh)
+    }
+
+    fn remove_lod(&mut self, key: LodKey) {
+        self.renderer.chunk_store_mut().remove_lod(key);
+    }
+
+    fn set_lod_draw(&mut self, key: LodKey, state: DrawState) {
+        self.renderer.chunk_store_mut().set_lod_draw(key, state);
+    }
+
+    fn set_column_draw(&mut self, col: crate::chunk::ColumnPos, state: ColumnDraw) {
+        self.renderer.chunk_store_mut().set_column_draw(col, state);
+    }
 }
 
 #[cfg(test)]
@@ -759,6 +1014,27 @@ mod tests {
         );
     }
 
+    /// Every WGSL module parses and validates (naga, no GPU needed): a
+    /// shader error otherwise only shows when a pipeline is created.
+    #[test]
+    fn shaders_validate() {
+        for (name, src) in [
+            ("shader.wgsl", include_str!("shader.wgsl")),
+            ("cull.wgsl", include_str!("cull.wgsl")),
+            ("outline.wgsl", include_str!("outline.wgsl")),
+            ("ui.wgsl", include_str!("ui.wgsl")),
+        ] {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::default(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+    }
+
     #[test]
     fn outline_width() {
         assert_eq!(outline_width_px(720), 2.0);
@@ -769,7 +1045,7 @@ mod tests {
 
     #[test]
     fn camera_uniform_matches_wgsl() {
-        assert_eq!(size_of::<CameraUniform>(), 304);
+        assert_eq!(size_of::<CameraUniform>(), 320);
         let src = include_str!("shader.wgsl");
         let start = src.find("struct Camera {").unwrap();
         let body = &src[start..start + src[start..].find("};").unwrap()];
@@ -794,7 +1070,8 @@ mod tests {
                 "block_light",
                 "glow",
                 "misc",
-                "water"
+                "water",
+                "lod"
             ]
         );
     }

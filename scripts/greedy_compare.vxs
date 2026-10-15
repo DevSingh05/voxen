@@ -1,0 +1,21 @@
+# Greedy merging (Phase 6a): a lab with an AO wall base, a stair and a
+# shore, shot with merging on and off. The two shots must look the same
+# (compare them: only sub-texel edge pixels may differ), and merging must
+# cut the quads (`expect quads`: 1.21 M quads merged (water never merges) vs 1.63 M unmerged at R 12, seed default).
+lod 0
+spawn
+fill -12 67 -12 12 80 12 Air
+fill -12 66 -12 12 66 12 Grass
+fill 6 67 -6 6 70 6 Stone
+fill 0 67 8 0 67 11 Dirt
+fill 1 67 8 1 68 11 Dirt
+fill 2 67 8 2 69 11 Dirt
+fill -10 65 -10 -4 66 -4 Water
+fill -10 64 -10 -7 64 -7 Water
+tp -2.5 69 0.5 20 -25
+shot shots/greedy_on.png
+expect quads < 1300000
+greedy off
+shot shots/greedy_off.png
+expect quads < 1750000
+greedy on

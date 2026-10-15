@@ -4,7 +4,7 @@ use anyhow::{Context, bail};
 use glam::DVec3;
 
 use crate::camera::CamPose;
-use crate::settings::{AMBIENT_RANGE, BRIGHTNESS_RANGE, GraphicsSettings};
+use crate::settings::{AMBIENT_RANGE, BRIGHTNESS_RANGE, DrawPathChoice, GraphicsSettings};
 use crate::sim::time::{DAY_MINUTES_RANGE, DEFAULT_DAY_MINUTES, parse_time};
 
 pub const USAGE: &str = "\
@@ -21,7 +21,10 @@ every mode but --poses also takes:
                           needs a missing or empty one)
   --time <0-24000|hh:mm>  time of day (play starts at 07:00; headless at noon, paused)
   --day-minutes N         real minutes per day (default 20)
-  --no-ao  --fast-leaves  --brightness 0..1  --ambient 0..0.5   graphics settings";
+  --no-ao  --fast-leaves  --brightness 0..1  --ambient 0..0.5   graphics settings
+  --lod 0..4              far-terrain LOD levels (default 3; 0 = off)
+  --no-greedy             no face merging (debug/comparison)
+  --draw-path auto|direct|gpu   opaque culling: CPU draws or the GPU meshlet path";
 
 /// Default `--log-seconds`: the length of the autopilot flight.
 pub const DEFAULT_LOG_SECONDS: f64 = crate::autopilot::SECONDS;
@@ -280,6 +283,25 @@ pub fn parse(args: &[String]) -> anyhow::Result<Command> {
             "--fast-leaves" => {
                 gfx.fancy_leaves = false;
                 world_flags.push("--fast-leaves");
+            }
+            "--no-greedy" => {
+                gfx.greedy = false;
+                world_flags.push("--no-greedy");
+            }
+            "--lod" => {
+                let r = 0.0..=crate::lod::MAX_LEVELS as f64;
+                let v = ranged("--lod", &value("--lod")?, r)?;
+                if v.fract() != 0.0 {
+                    bail!("--lod takes a whole number of levels (0..=4)");
+                }
+                gfx.lod_levels = v as u8;
+                world_flags.push("--lod");
+            }
+            "--draw-path" => {
+                let v = value("--draw-path")?;
+                gfx.draw_path = DrawPathChoice::parse(&v)
+                    .with_context(|| format!("bad --draw-path {v:?} (auto, direct or gpu)"))?;
+                world_flags.push("--draw-path");
             }
             "--brightness" => {
                 let r = *BRIGHTNESS_RANGE.start() as f64..=*BRIGHTNESS_RANGE.end() as f64;
@@ -661,10 +683,19 @@ mod tests {
                 ao: false,
                 fancy_leaves: false,
                 brightness: 1.0,
-                ambient: 0.3
+                ambient: 0.3,
+                ..GraphicsSettings::default()
             }
         );
         assert_eq!(w.day_minutes, 5.0);
+        let w = world("--no-greedy --lod 4 --draw-path gpu");
+        assert!(!w.gfx.greedy);
+        assert_eq!(w.gfx.lod_levels, 4);
+        assert_eq!(w.gfx.draw_path, DrawPathChoice::Gpu);
+        assert_eq!(world("--lod 0").gfx.lod_levels, 0);
+        for bad in ["--lod 5", "--lod 1.5", "--lod", "--draw-path mdi"] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
         for bad in [
             "--time 25:00",
             "--time -1",

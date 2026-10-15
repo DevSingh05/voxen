@@ -225,7 +225,7 @@ pub const fn padded_index(x: usize, y: usize, z: usize) -> usize; // x + z*34 + 
 | w0 | 20–24 | h − 1: extent along the face's **v axis** | 0 |
 | w0 | 25–27 | face 0..5 (`Face` enum order: +X −X +Y −Y +Z −Z) | |
 | w0 | 28 | flip: rotates the triangulation diagonal (AO anisotropy fix; used since Phase 5a) | 0 |
-| w0 | 29–31 | reserved (Phase 6 LOD level: scale = 1 << lod) | 0 |
+| w0 | 29–31 | y bits 5–7 for LOD tiles (y 0..255); 0 in chunk quads. Phase 6a: the LOD level lives in the slot (`origin.y = −level`), see `phase6a-performance.md` §3.1 | 0 |
 | w1 | 0–15 | texture array layer | `Tex as u32` |
 | w1 | 16 | `FLAG_LOWERED_TOP` (Phase 3: water surface) | 0 |
 | w1 | 17 | `FLAG_EMISSIVE` (Phase 5a: face of a light-emitting block, for Phase 6 bloom) | 0 |
@@ -621,7 +621,7 @@ Record the actual numbers in `notes.md`. The targets are sanity bounds; if one i
   - The w/h fields and u/v-axis convention support merged quads, and the padded 34³ input maps directly to u64 masks.
   - Draws are already `(index range, slot)` with `base_vertex = 0` and a single pool and bind group, so `multi_draw_indexed_indirect` with `first_instance = slot` drops in.
   - **Caveat (found in review):** a non-zero `first_instance` in indirect args requires the optional `Features::INDIRECT_FIRST_INSTANCE` (wgpu-types 30 `features.rs`; on Metal it's set from `indirect_draw_dispatch`, `wgpu-hal` `metal/adapter.rs`). `device_descriptor` doesn't request it yet. Phase 6 must request it when available and keep today's direct `draw_indexed` loop as the fallback (or move the slot id into the quad stream) for adapters without it.
-  - w0 bits 29–31 are reserved for the LOD scale.
+  - w0 bits 29–31 are reserved for the LOD scale. (Phase 6a used them for y bits 5–7 of LOD tile quads instead; the level is in the slot.)
   - Measure with `InstanceFlags::VALIDATION_INDIRECT_CALL` both on and off.
 
 ---

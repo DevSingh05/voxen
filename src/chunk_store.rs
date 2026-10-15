@@ -9,10 +9,17 @@
 //!
 //! Streaming (Phase 3) applies dozens of meshes per frame, so quad uploads
 //! go through a reused [`StagingBelt`] into one upload encoder per frame,
-//! slot writes go to a CPU mirror flushed as one `write_buffer`, and the pool
-//! is pre-sized from the render distance ([`ChunkStore::reserve_quads`]) so
-//! the doubling-plus-copy growth stays out of flight. [`ChunkStore::flush`]
-//! submits both before the frame is drawn.
+//! and the pool is pre-sized from the render distance
+//! ([`ChunkStore::reserve_quads`]) so the doubling-plus-copy growth stays
+//! out of flight. The slot table, slot info and meshlet table are CPU
+//! mirrors whose dirty ranges [`ChunkStore::flush`] copies through the same
+//! belt (a `queue.write_buffer` allocates a new staging buffer per call:
+//! measured as more than half of the render CPU while LOD streams) and
+//! submits with the quads before the frame is drawn.
+//!
+//! The store's bind group holds only geometry (quads, slots, slot info,
+//! meshlets), shared by every view; each view binds its own camera and
+//! visible lists (`gpu_cull::CullView`).
 
 use std::ops::Range;
 
@@ -21,16 +28,25 @@ use rustc_hash::FxHashMap;
 use wgpu::util::{DeviceExt, StagingBelt};
 
 use crate::alloc::RangeAllocator;
-use crate::chunk::{CHUNK_SIZE, ChunkPos};
-use crate::frustum::{Frustum, visible_face_mask};
+use crate::chunk::{CHUNK_SIZE, ChunkPos, ColumnPos};
+use crate::frustum::ViewCull;
+use crate::lod::LodKey;
+use crate::lod::mesh::{self as lod_mesh, LodMesh};
 use crate::mesh::{CUTOUT, ChunkMesh, MAX_QUADS_PER_CHUNK, QUAD_INDEX_PATTERN, Quad, TRANSLUCENT};
-use crate::stream::Upsert;
+use crate::meshlet::{self, GpuMeshlet, MeshletLocal};
+use crate::stream::{ColumnDraw, DrawState, Upsert};
 
 const QUAD_BYTES: u64 = size_of::<Quad>() as u64;
 const SLOT_BYTES: u64 = 16;
 /// 16 MiB of quads to start with; grows by doubling.
 const INITIAL_QUADS: u32 = 1 << 20;
 const INITIAL_SLOTS: u32 = 4096;
+const SLOT_INFO_BYTES: u64 = 8;
+const MESHLET_BYTES: u64 = size_of::<GpuMeshlet>() as u64;
+/// Meshlets to start with (512 KiB); grows by doubling.
+const INITIAL_MESHLETS: u32 = 1 << 14;
+/// `slot_info.x` of a chunk slot: every "quadrant" owned.
+const CHUNK_OWNER: u32 = 0xF;
 /// Staging chunk size: one frame's upload budget fits in one chunk.
 const BELT_CHUNK: u64 = 4 << 20;
 
@@ -46,7 +62,8 @@ pub struct Draw {
 /// chunk centre. The renderer draws opaque chunks front to back (early-z,
 /// and a fixed order: draw order otherwise follows mesh arrival from the
 /// workers, which decides depth ties at shared edges) and water back to
-/// front, ties broken by position.
+/// front, ties broken by position, then by the index range (one chunk or
+/// tile can add several draws to a list).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SortedDraw {
     pub key: f32,
@@ -54,11 +71,175 @@ pub struct SortedDraw {
     pub draw: Draw,
 }
 
+impl SortedDraw {
+    /// The total draw order: nearest first (or farthest with `back_to_front`),
+    /// then position, then index range. Never depends on the input order
+    /// (which follows mesh arrival and swap-removal), so the direct path is
+    /// byte-deterministic even where draws overlap (merged LOD water).
+    fn order(a: &Self, b: &Self, back_to_front: bool) -> std::cmp::Ordering {
+        let by_key = if back_to_front {
+            b.key.total_cmp(&a.key)
+        } else {
+            a.key.total_cmp(&b.key)
+        };
+        by_key
+            .then(a.pos.cmp(&b.pos))
+            .then(a.draw.indices.start.cmp(&b.draw.indices.start))
+    }
+}
+
+/// The CPU draw lists of one view, in pass order.
+#[derive(Default)]
+pub struct DrawLists {
+    /// Opaque ranges (direct path only).
+    pub opaque: Vec<SortedDraw>,
+    /// Opaque ranges cross-fading between representations (direct path).
+    pub fading: Vec<SortedDraw>,
+    /// Fancy leaves (direct path).
+    pub cutout: Vec<SortedDraw>,
+    /// LOD water, drawn opaque front to back (direct path).
+    pub lod_water: Vec<SortedDraw>,
+    /// Chunk water, blended back to front (both paths).
+    pub translucent: Vec<SortedDraw>,
+}
+
+impl DrawLists {
+    pub fn clear(&mut self) {
+        self.opaque.clear();
+        self.fading.clear();
+        self.cutout.clear();
+        self.lod_water.clear();
+        self.translucent.clear();
+    }
+
+    /// Opaque, fading, cutout and LOD water front to back, chunk water back
+    /// to front; see [`SortedDraw::order`].
+    pub fn sort(&mut self) {
+        for v in [
+            &mut self.opaque,
+            &mut self.fading,
+            &mut self.cutout,
+            &mut self.lod_water,
+        ] {
+            v.sort_unstable_by(|a, b| SortedDraw::order(a, b, false));
+        }
+        self.translucent
+            .sort_unstable_by(|a, b| SortedDraw::order(a, b, true));
+    }
+
+    /// Draws in all lists.
+    pub fn len(&self) -> usize {
+        self.opaque.len()
+            + self.fading.len()
+            + self.cutout.len()
+            + self.lod_water.len()
+            + self.translucent.len()
+    }
+}
+
+/// Counters over the chunks in the frustum (whole chunks, before the
+/// face-direction split): merge ratio, unlit share, meshlets.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewStats {
+    pub chunks: u32,
+    pub quads: u64,
+    pub opaque_quads: u64,
+    pub dark_quads: u64,
+    pub unit_faces: u64,
+    pub meshlets: u64,
+    /// LOD tiles with an owned quadrant in view.
+    pub lod_tiles: u32,
+}
+
+/// What a resident mesh is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ResKey {
+    Chunk(ChunkPos),
+    Lod(LodKey),
+}
+
+/// A resident LOD tile's draw data.
+#[derive(Clone, Copy, Debug)]
+struct LodRes {
+    ranges: [u32; lod_mesh::BUCKETS + 1],
+    boxes: [Option<([u16; 3], [u16; 3])>; 4],
+    /// Drawn quadrants (bit q: owned or fading out) and their fade codes,
+    /// from `set_lod_draw`.
+    owned: u8,
+    fades: [u8; 4],
+}
+
 struct Resident {
+    key: ResKey,
+    /// Sort tie-break: the chunk position, or (x, −level, z) for a tile.
     pos: ChunkPos,
     slot: u32,
+    lod: Option<LodRes>,
     quads: Range<u32>,
     face_ranges: [u32; 9],
+    /// Its entries in the meshlet table.
+    meshlets: Range<u32>,
+    /// Opaque quads with no light at any corner (bench `dark_share`).
+    dark_quads: u32,
+    /// Visible faces before merging, per output (bench merge ratio).
+    unit_faces: [u32; 3],
+}
+
+/// Ranges written since the last flush, coalesced into at most
+/// [`DirtyRanges::MAX_WRITES`] uploads: gaps under `merge_gap` entries are
+/// bridged, then the smallest remaining gaps until the cap holds (merging
+/// everything into one span re-uploaded most of a 2 MB table per frame
+/// while LOD streamed).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct DirtyRanges(Vec<Range<u32>>);
+
+impl DirtyRanges {
+    /// Copies are cheap belt commands; the cap only bounds their count.
+    pub const MAX_WRITES: usize = 64;
+
+    pub fn add(&mut self, r: Range<u32>) {
+        if !r.is_empty() {
+            self.0.push(r);
+        }
+    }
+
+    /// The coalesced ranges, sorted; resets.
+    pub fn take(&mut self, merge_gap: u32) -> Vec<Range<u32>> {
+        let mut v = std::mem::take(&mut self.0);
+        v.sort_unstable_by_key(|r| r.start);
+        let mut out: Vec<Range<u32>> = Vec::with_capacity(v.len());
+        for r in v {
+            match out.last_mut() {
+                Some(last) if r.start <= last.end.saturating_add(merge_gap) => {
+                    last.end = last.end.max(r.end)
+                }
+                _ => out.push(r),
+            }
+        }
+        let excess = out.len().saturating_sub(Self::MAX_WRITES);
+        if excess > 0 {
+            // Bridge the `excess` smallest gaps (ties: the lower one).
+            let mut gaps: Vec<(u32, usize)> = out
+                .windows(2)
+                .enumerate()
+                .map(|(i, w)| (w[1].start - w[0].end, i))
+                .collect();
+            gaps.select_nth_unstable(excess - 1);
+            let mut bridge = vec![false; out.len()];
+            for &(_, i) in &gaps[..excess] {
+                bridge[i] = true;
+            }
+            let mut merged: Vec<Range<u32>> = Vec::with_capacity(Self::MAX_WRITES);
+            for (i, r) in out.into_iter().enumerate() {
+                match merged.last_mut() {
+                    Some(last) if i > 0 && bridge[i - 1] => last.end = r.end,
+                    _ => merged.push(r),
+                }
+            }
+            out = merged;
+        }
+        out
+    }
 }
 
 /// The smallest index range covering every slot written since the last
@@ -88,7 +269,6 @@ impl DirtySpan {
 }
 
 pub struct ChunkStore {
-    camera_buf: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     quad_buf: wgpu::Buffer,
     quad_alloc: RangeAllocator,
@@ -103,7 +283,12 @@ pub struct ChunkStore {
     bind_group: wgpu::BindGroup,
     /// Dense list for cache-friendly culling; `by_pos` maps into it.
     resident: Vec<Resident>,
-    by_pos: FxHashMap<ChunkPos, usize>,
+    by_pos: FxHashMap<ResKey, usize>,
+    /// Newest LOD ticket applied per tile (stale results are dropped).
+    lod_tickets: FxHashMap<LodKey, u64>,
+    lod_quads: u64,
+    /// Columns whose chunk meshes are hidden or fading (LOD covers them).
+    column_draw: FxHashMap<ColumnPos, ColumnDraw>,
     epochs: MeshEpochs,
     quad_count: u64,
     /// Reused mapped staging memory for quad uploads (a `queue.write_buffer`
@@ -116,15 +301,25 @@ pub struct ChunkStore {
     max_binding: u64,
     /// See [`ChunkStore::take_upload_bytes`].
     upload_bytes: u64,
+    /// Per slot: x = quadrant owner mask, y = 4 fade bytes (LOD, Phase 6a
+    /// §4.1); CPU mirror and dirty span like the slots.
+    slot_info: Vec<[u32; 2]>,
+    slot_info_buf: wgpu::Buffer,
+    dirty_info: DirtySpan,
+    /// The meshlet table (GPU-driven path): CPU mirror, buffer, allocator.
+    meshlets: Vec<GpuMeshlet>,
+    meshlet_buf: wgpu::Buffer,
+    meshlet_alloc: RangeAllocator,
+    dirty_meshlets: DirtyRanges,
+    /// Bumped whenever a buffer bound by a bind group is replaced, so
+    /// dependents (the cull pass) rebuild theirs.
+    generation: u64,
 }
 
 impl ChunkStore {
-    /// `layout` is the group 0 layout: camera uniform (0), quads (1), slots (2).
-    pub fn new(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        camera_buf: &wgpu::Buffer,
-    ) -> Self {
+    /// `layout` is the geometry group's layout: quads (0), slots (1), slot
+    /// info (2), meshlets (3).
+    pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
         let limits = device.limits();
         let max_binding = limits
             .max_storage_buffer_binding_size
@@ -143,9 +338,19 @@ impl ChunkStore {
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        let bind_group = make_bind_group(device, layout, camera_buf, &quad_buf, &slot_buf);
+        let slot_info_buf = storage_buffer(
+            device,
+            "chunk slot info",
+            INITIAL_SLOTS as u64 * SLOT_INFO_BYTES,
+        );
+        let meshlet_buf =
+            storage_buffer(device, "meshlets", INITIAL_MESHLETS as u64 * MESHLET_BYTES);
+        let bind_group = make_bind_group(
+            device,
+            layout,
+            [&quad_buf, &slot_buf, &slot_info_buf, &meshlet_buf],
+        );
         Self {
-            camera_buf: camera_buf.clone(),
             layout: layout.clone(),
             quad_buf,
             quad_alloc: RangeAllocator::new(quad_cap),
@@ -159,12 +364,27 @@ impl ChunkStore {
             bind_group,
             resident: Vec::new(),
             by_pos: FxHashMap::default(),
+            lod_tickets: FxHashMap::default(),
+            lod_quads: 0,
+            column_draw: FxHashMap::default(),
             epochs: MeshEpochs::default(),
             quad_count: 0,
             belt: StagingBelt::new(device.clone(), BELT_CHUNK),
             uploads: None,
             max_binding,
             upload_bytes: 0,
+            slot_info: vec![[0; 2]; INITIAL_SLOTS as usize],
+            slot_info_buf,
+            dirty_info: DirtySpan::default(),
+            meshlets: vec![meshlet::FREE; INITIAL_MESHLETS as usize],
+            meshlet_buf,
+            meshlet_alloc: RangeAllocator::new(INITIAL_MESHLETS),
+            dirty_meshlets: {
+                let mut d = DirtyRanges::default();
+                d.add(0..INITIAL_MESHLETS);
+                d
+            },
+            generation: 0,
         }
     }
 
@@ -183,23 +403,160 @@ impl ChunkStore {
         if self.epochs.is_stale(mesh.pos, mesh.epoch) {
             return Upsert::Stale;
         }
+        let key = ResKey::Chunk(mesh.pos);
         if mesh.quads.is_empty() {
-            self.remove_resident(mesh.pos);
+            self.remove_resident(key);
             self.epochs.record(mesh.pos, mesh.epoch);
             return Upsert::Applied;
         }
-        let len = mesh.quads.len() as u32;
-        if mesh.quads.len() > MAX_QUADS_PER_CHUNK as usize {
+        let o = mesh.pos.origin();
+        let col = self
+            .column_draw
+            .get(&ColumnPos::of_chunk(mesh.pos))
+            .copied()
+            .unwrap_or(ColumnDraw::SHOWN);
+        let r = self.place(
+            device,
+            queue,
+            Resident {
+                key,
+                pos: mesh.pos,
+                slot: 0,
+                lod: None,
+                quads: 0..0,
+                face_ranges: mesh.face_ranges,
+                meshlets: 0..0,
+                dark_quads: mesh.dark_quads,
+                unit_faces: mesh.unit_faces,
+            },
+            [o.x, o.y, o.z],
+            &mesh.quads,
+            &mesh.meshlets,
+            column_info(col),
+        );
+        if r == Upsert::Applied {
+            self.epochs.record(mesh.pos, mesh.epoch);
+        }
+        r
+    }
+
+    /// Inserts or replaces a LOD tile's mesh (owning no quadrant until
+    /// [`Self::set_lod_draw`]); stale if an equal or newer ticket was
+    /// applied.
+    pub fn upsert_lod(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &LodMesh,
+    ) -> Upsert {
+        let k = mesh.key;
+        if self.lod_tickets.get(&k).is_some_and(|&t| mesh.ticket < t) {
+            return Upsert::Stale;
+        }
+        let key = ResKey::Lod(k);
+        if mesh.quads.is_empty() {
+            self.remove_resident(key);
+            self.lod_tickets.insert(k, mesh.ticket);
+            return Upsert::Applied;
+        }
+        let o = k.origin();
+        let r = self.place(
+            device,
+            queue,
+            Resident {
+                key,
+                pos: ChunkPos::new(k.x, -(k.level as i32), k.z),
+                slot: 0,
+                lod: Some(LodRes {
+                    ranges: mesh.ranges,
+                    boxes: mesh.boxes,
+                    owned: 0,
+                    fades: [0; 4],
+                }),
+                quads: 0..0,
+                face_ranges: [0; 9],
+                meshlets: 0..0,
+                dark_quads: 0,
+                unit_faces: [mesh.unit_faces, 0, 0],
+            },
+            [o.x, -(k.level as i32), o.y],
+            &mesh.quads,
+            &mesh.meshlets,
+            [0, 0],
+        );
+        if r == Upsert::Applied {
+            self.lod_tickets.insert(k, mesh.ticket);
+        }
+        r
+    }
+
+    /// Unloads a LOD tile and forgets its ticket.
+    pub fn remove_lod(&mut self, key: LodKey) -> bool {
+        self.lod_tickets.remove(&key);
+        self.remove_resident(ResKey::Lod(key))
+    }
+
+    /// Which quadrants of a resident LOD tile are drawn (bit q), and their
+    /// fade codes.
+    pub fn set_lod_draw(&mut self, key: LodKey, st: DrawState) {
+        if let Some(&i) = self.by_pos.get(&ResKey::Lod(key)) {
+            let r = &mut self.resident[i];
+            if let Some(l) = &mut r.lod {
+                l.owned = st.owned;
+                l.fades = st.fades;
+                self.slot_info[r.slot as usize] = [st.owned as u32, st.packed_fades()];
+                self.dirty_info.add(r.slot);
+            }
+        }
+    }
+
+    /// Whether a column's chunk meshes are drawn, and their fade; applies
+    /// to its resident chunks and to chunks uploaded later.
+    pub fn set_column_draw(&mut self, col: ColumnPos, st: ColumnDraw) {
+        if st == ColumnDraw::SHOWN {
+            self.column_draw.remove(&col);
+        } else {
+            self.column_draw.insert(col, st);
+        }
+        for cy in 0..crate::world::COLUMN_CHUNKS as i32 {
+            if let Some(&i) = self.by_pos.get(&ResKey::Chunk(col.chunk(cy))) {
+                let slot = self.resident[i].slot;
+                self.slot_info[slot as usize] = column_info(st);
+                self.dirty_info.add(slot);
+            }
+        }
+    }
+
+    /// Quads of resident LOD tiles.
+    pub fn lod_quad_count(&self) -> u64 {
+        self.lod_quads
+    }
+
+    /// Uploads `quads` into the pool and installs `entry` (its slot, quad
+    /// and meshlet ranges filled in here), replacing any resident with the
+    /// same key. `origin` is the slot's xyz, `owner` its initial mask.
+    #[allow(clippy::too_many_arguments, reason = "one resident's parts")]
+    fn place(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut entry: Resident,
+        origin: [i32; 3],
+        quads: &[Quad],
+        meshlets: &[MeshletLocal],
+        info: [u32; 2],
+    ) -> Upsert {
+        let len = quads.len() as u32;
+        if quads.len() > MAX_QUADS_PER_CHUNK as usize {
             // Drawing it would read past the shared index buffer.
             log::error!(
-                "chunk {:?} has {} quads, over MAX_QUADS_PER_CHUNK; not drawn",
-                mesh.pos,
-                mesh.quads.len()
+                "{:?} has {} quads, over MAX_QUADS_PER_CHUNK; not drawn",
+                entry.key,
+                quads.len()
             );
             return Upsert::Refused;
         }
-        let existing = self.by_pos.get(&mesh.pos).copied();
-
+        let existing = self.by_pos.get(&entry.key).copied();
         let range = match self.quad_alloc.alloc(len) {
             Some(r) => r,
             None => {
@@ -207,10 +564,9 @@ impl ChunkStore {
                 match self.quad_alloc.alloc(len) {
                     Some(r) => r,
                     None => {
-                        // Phase 6 adds multi-page pools; until then, skip.
                         log::error!(
                             "chunk quad pool is at the device limit; dropping {:?}",
-                            mesh.pos
+                            entry.key
                         );
                         return Upsert::Refused;
                     }
@@ -220,48 +576,51 @@ impl ChunkStore {
         // Reusing a just-freed range is safe: the copy is submitted with the
         // next flush, after every earlier submission that might still read
         // the old data, and copies within a frame apply in order.
-        let bytes: &[u8] = bytemuck::cast_slice(&mesh.quads);
+        let bytes: &[u8] = bytemuck::cast_slice(quads);
         let encoder = self.uploads.get_or_insert_with(|| {
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("chunk uploads"),
             })
         });
-        self.belt
-            .write_buffer(
-                encoder,
-                &self.quad_buf,
-                range.start as u64 * QUAD_BYTES,
-                wgpu::BufferSize::new(bytes.len() as u64).expect("non-empty mesh"),
-            )
-            .copy_from_slice(bytes);
+        stage(
+            &mut self.belt,
+            encoder,
+            &self.quad_buf,
+            range.start as u64 * QUAD_BYTES,
+            bytes,
+        );
 
         let slot = match existing {
             Some(i) => self.resident[i].slot,
             None => self.alloc_slot(device),
         };
-        let o = mesh.pos.origin();
-        self.slots[slot as usize] = [o.x, o.y, o.z, range.start as i32];
+        self.slots[slot as usize] = [origin[0], origin[1], origin[2], range.start as i32];
         self.dirty_slots.add(slot);
-
-        let entry = Resident {
-            pos: mesh.pos,
-            slot,
-            quads: range,
-            face_ranges: mesh.face_ranges,
-        };
+        self.slot_info[slot as usize] = info;
+        self.dirty_info.add(slot);
+        entry.meshlets = self.alloc_meshlets(device, slot, range.start, meshlets);
+        entry.slot = slot;
+        entry.quads = range;
+        let is_lod = entry.lod.is_some();
         self.quad_count += len as u64;
+        if is_lod {
+            self.lod_quads += len as u64;
+        }
         match existing {
             Some(i) => {
                 let old = std::mem::replace(&mut self.resident[i], entry);
                 self.quad_count -= old.quads.len() as u64;
+                if old.lod.is_some() {
+                    self.lod_quads -= old.quads.len() as u64;
+                }
                 self.quad_alloc.free(old.quads);
+                self.free_meshlets(old.meshlets);
             }
             None => {
-                self.by_pos.insert(mesh.pos, self.resident.len());
+                self.by_pos.insert(entry.key, self.resident.len());
                 self.resident.push(entry);
             }
         }
-        self.epochs.record(mesh.pos, mesh.epoch);
         debug_assert_eq!(self.quad_alloc.used() as u64, self.quad_count);
         self.upload_bytes += bytes.len() as u64;
         Upsert::Applied
@@ -284,21 +643,154 @@ impl ChunkStore {
     #[allow(dead_code, reason = "Phase 3 unloads chunks")]
     pub fn remove(&mut self, pos: ChunkPos) -> bool {
         self.epochs.forget(pos);
-        self.remove_resident(pos)
+        self.remove_resident(ResKey::Chunk(pos))
     }
 
-    /// Submits this frame's quad uploads and the slot-table entries written
-    /// since the last flush (one `write_buffer`). Called once per frame
+    /// Copies the slot-table, slot-info and meshlet entries written since
+    /// the last flush through the staging belt, then submits them with this
+    /// frame's quad uploads (one command buffer). Called once per frame
     /// before drawing.
-    pub fn flush(&mut self, queue: &wgpu::Queue) {
-        self.submit_uploads(queue);
-        if let Some(r) = self.dirty_slots.take() {
-            queue.write_buffer(
-                &self.slot_buf,
-                r.start as u64 * SLOT_BYTES,
-                bytemuck::cast_slice(&self.slots[r.start as usize..r.end as usize]),
-            );
+    pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let slots = self.dirty_slots.take();
+        let info = self.dirty_info.take();
+        // Gaps under 4 KiB are uploaded rather than split into more copies.
+        let meshlets = self.dirty_meshlets.take((4096 / MESHLET_BYTES) as u32);
+        if slots.is_some() || info.is_some() || !meshlets.is_empty() {
+            let encoder = self.uploads.get_or_insert_with(|| {
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("chunk uploads"),
+                })
+            });
+            if let Some(r) = slots {
+                stage(
+                    &mut self.belt,
+                    encoder,
+                    &self.slot_buf,
+                    r.start as u64 * SLOT_BYTES,
+                    bytemuck::cast_slice(&self.slots[r.start as usize..r.end as usize]),
+                );
+            }
+            if let Some(r) = info {
+                stage(
+                    &mut self.belt,
+                    encoder,
+                    &self.slot_info_buf,
+                    r.start as u64 * SLOT_INFO_BYTES,
+                    bytemuck::cast_slice(&self.slot_info[r.start as usize..r.end as usize]),
+                );
+            }
+            for r in meshlets {
+                stage(
+                    &mut self.belt,
+                    encoder,
+                    &self.meshlet_buf,
+                    r.start as u64 * MESHLET_BYTES,
+                    bytemuck::cast_slice(&self.meshlets[r.start as usize..r.end as usize]),
+                );
+            }
         }
+        self.submit_uploads(queue);
+    }
+
+    /// Copies `bytes` into `target` at `offset` with this frame's uploads
+    /// (submitted by the next [`Self::flush`], before the frame's commands):
+    /// per-frame uniforms without a `queue.write_buffer` each.
+    pub fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        target: &wgpu::Buffer,
+        offset: u64,
+        bytes: &[u8],
+    ) {
+        let encoder = self.uploads.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("chunk uploads"),
+            })
+        });
+        stage(&mut self.belt, encoder, target, offset, bytes);
+    }
+
+    /// Allocates and fills meshlet entries for a mesh in `slot` whose quads
+    /// start at pool quad `base`; grows the table if needed.
+    fn alloc_meshlets(
+        &mut self,
+        device: &wgpu::Device,
+        slot: u32,
+        base: u32,
+        ms: &[MeshletLocal],
+    ) -> Range<u32> {
+        let n = ms.len() as u32;
+        if n == 0 {
+            return 0..0;
+        }
+        let r = match self.meshlet_alloc.alloc(n) {
+            Some(r) => r,
+            None => {
+                let cap = self.meshlet_alloc.capacity();
+                let new_cap = (cap * 2).max(cap + n);
+                self.meshlet_buf =
+                    storage_buffer(device, "meshlets", new_cap as u64 * MESHLET_BYTES);
+                self.meshlets.resize(new_cap as usize, meshlet::FREE);
+                self.meshlet_alloc.grow(new_cap);
+                // The mirror holds everything: re-upload it to the new buffer.
+                self.dirty_meshlets.add(0..new_cap);
+                self.rebuild_bind_group(device);
+                self.meshlet_alloc.alloc(n).expect("grown to fit")
+            }
+        };
+        for (e, m) in self.meshlets[r.start as usize..r.end as usize]
+            .iter_mut()
+            .zip(ms)
+        {
+            *e = meshlet::pack(slot, base, m);
+        }
+        self.dirty_meshlets.add(r.clone());
+        r
+    }
+
+    fn free_meshlets(&mut self, r: Range<u32>) {
+        if r.is_empty() {
+            return;
+        }
+        for e in &mut self.meshlets[r.start as usize..r.end as usize] {
+            *e = meshlet::FREE;
+        }
+        self.dirty_meshlets.add(r.clone());
+        self.meshlet_alloc.free(r);
+    }
+
+    /// Meshlet table entries the cull pass must test (its capacity: free
+    /// entries are skipped).
+    pub fn meshlet_capacity(&self) -> u32 {
+        self.meshlet_alloc.capacity()
+    }
+
+    /// Meshlets in use.
+    pub fn meshlet_count(&self) -> u32 {
+        self.meshlet_alloc.used()
+    }
+
+    /// See the `generation` field.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn meshlet_buffer(&self) -> &wgpu::Buffer {
+        &self.meshlet_buf
+    }
+
+    pub fn slot_buffer(&self) -> &wgpu::Buffer {
+        &self.slot_buf
+    }
+
+    pub fn slot_info_buffer(&self) -> &wgpu::Buffer {
+        &self.slot_info_buf
+    }
+
+    /// CPU mirrors for the cull reference (tests and the bench's mismatch
+    /// check): the meshlet table, slot origins and slot info.
+    pub fn cull_mirror(&self) -> (&[GpuMeshlet], &[[i32; 4]], &[[u32; 2]]) {
+        (&self.meshlets, &self.slots, &self.slot_info)
     }
 
     /// Submits the recorded belt copies. The belt's chunks are re-mapped for
@@ -321,16 +813,22 @@ impl ChunkStore {
         }
     }
 
-    fn remove_resident(&mut self, pos: ChunkPos) -> bool {
-        let Some(i) = self.by_pos.remove(&pos) else {
+    fn remove_resident(&mut self, key: ResKey) -> bool {
+        let Some(i) = self.by_pos.remove(&key) else {
             return false;
         };
         let old = self.resident.swap_remove(i);
         if let Some(moved) = self.resident.get(i) {
-            self.by_pos.insert(moved.pos, i);
+            self.by_pos.insert(moved.key, i);
         }
         self.quad_count -= old.quads.len() as u64;
+        if old.lod.is_some() {
+            self.lod_quads -= old.quads.len() as u64;
+        }
         self.quad_alloc.free(old.quads);
+        self.free_meshlets(old.meshlets);
+        self.slot_info[old.slot as usize] = [0, 0];
+        self.dirty_info.add(old.slot);
         self.free_slots.push(old.slot);
         debug_assert_eq!(self.quad_alloc.used() as u64, self.quad_count);
         true
@@ -347,7 +845,11 @@ impl ChunkStore {
     /// Bytes of GPU memory held: quad pool, slot table and index buffer
     /// (allocated capacity, not just the used part).
     pub fn gpu_bytes(&self) -> u64 {
-        self.quad_buf.size() + self.slot_buf.size() + self.index_buf.size()
+        self.quad_buf.size()
+            + self.slot_buf.size()
+            + self.index_buf.size()
+            + self.slot_info_buf.size()
+            + self.meshlet_buf.size()
     }
 
     pub fn bind_group(&self) -> &wgpu::BindGroup {
@@ -358,56 +860,50 @@ impl ChunkStore {
         &self.index_buf
     }
 
-    /// Appends draws for chunks inside the frustum. Within a chunk only face
-    /// directions that can face the camera are drawn, and adjacent visible
-    /// face ranges merge into one draw. `frustum` and `cam_frac` are relative
-    /// to `cam_block`, matching the shader's camera-relative positions.
+    /// Appends the draws of chunks and LOD tiles inside `view` to `lists`
+    /// (unsorted; [`DrawLists::sort`] orders them). Within a chunk only
+    /// face directions that can face the camera are drawn, and adjacent
+    /// visible face ranges merge into one draw.
     ///
     /// Chunks with fancy leaves add one cutout draw (no per-direction
     /// split: leaves are a minority), and chunks with water one translucent
     /// draw. Water is drawn without back-face culling, so it gets no
-    /// face-direction mask. The lists are unsorted; the renderer sorts them.
+    /// face-direction mask.
+    ///
+    /// With `cpu_lists` false (the GPU path draws every meshletised range:
+    /// opaque, fading, cutout and LOD water) only chunk water is listed.
+    /// `stats` sums the merge and darkness counters of the chunks in view.
     pub fn collect_draws(
         &self,
-        frustum: &Frustum,
-        cam_block: IVec3,
-        cam_frac: Vec3,
-        out: &mut Vec<SortedDraw>,
-        cutout: &mut Vec<SortedDraw>,
-        translucent: &mut Vec<SortedDraw>,
+        view: &ViewCull,
+        cpu_lists: bool,
+        lists: &mut DrawLists,
+        stats: &mut ViewStats,
     ) {
         let size = Vec3::splat(CHUNK_SIZE as f32);
         for r in &self.resident {
-            // Integer subtraction first: exact at any distance from the origin.
-            let min = (r.pos.origin() - cam_block).as_vec3();
-            let max = min + size;
-            if !frustum.intersects_aabb(min, max) {
+            if let Some(l) = &r.lod {
+                Self::collect_lod(r, l, view, cpu_lists, lists, stats);
                 continue;
             }
-            let key = (min + size * 0.5 - cam_frac).length_squared();
-            let (ca, cb) = (r.face_ranges[CUTOUT], r.face_ranges[CUTOUT + 1]);
-            if ca < cb {
-                cutout.push(SortedDraw {
-                    key,
-                    pos: r.pos,
-                    draw: Draw {
-                        indices: ca * 6..cb * 6,
-                        slot: r.slot,
-                    },
-                });
+            let [owner, fade] = self.slot_info[r.slot as usize];
+            if owner == 0 {
+                continue; // hidden: a LOD tile covers the column
             }
-            let (ta, tb) = (r.face_ranges[TRANSLUCENT], r.face_ranges[TRANSLUCENT + 1]);
-            if ta < tb {
-                translucent.push(SortedDraw {
-                    key,
-                    pos: r.pos,
-                    draw: Draw {
-                        indices: ta * 6..tb * 6,
-                        slot: r.slot,
-                    },
-                });
+            // Integer subtraction first: exact at any distance from the origin.
+            let min = (r.pos.origin() - view.cam_block).as_vec3();
+            let max = min + size;
+            // Wholly past the fog end: sky-coloured, not drawn.
+            if !view.box_visible(min, max) {
+                continue;
             }
-            let mask = visible_face_mask(cam_frac, min, max);
+            stats.chunks += 1;
+            stats.opaque_quads += r.face_ranges[CUTOUT] as u64;
+            stats.dark_quads += r.dark_quads as u64;
+            stats.unit_faces += r.unit_faces.iter().map(|&n| n as u64).sum::<u64>();
+            stats.quads += r.quads.len() as u64;
+            stats.meshlets += r.meshlets.len() as u64;
+            let key = (min + size * 0.5 - view.cam_frac).length_squared();
             let draw = |q: Range<u32>| SortedDraw {
                 key,
                 pos: r.pos,
@@ -415,6 +911,24 @@ impl ChunkStore {
                     indices: q.start * 6..q.end * 6,
                     slot: r.slot,
                 },
+            };
+            let (ta, tb) = (r.face_ranges[TRANSLUCENT], r.face_ranges[TRANSLUCENT + 1]);
+            if ta < tb {
+                lists.translucent.push(draw(ta..tb));
+            }
+            if !cpu_lists {
+                continue;
+            }
+            let (ca, cb) = (r.face_ranges[CUTOUT], r.face_ranges[CUTOUT + 1]);
+            if ca < cb {
+                lists.cutout.push(draw(ca..cb));
+            }
+            // A fading chunk's opaque faces dither in the fade pipeline.
+            let mask = view.face_mask(min, max);
+            let dest = if fade != 0 {
+                &mut lists.fading
+            } else {
+                &mut lists.opaque
             };
             let mut run: Option<Range<u32>> = None;
             for f in 0..6 {
@@ -424,11 +938,100 @@ impl ChunkStore {
                 }
                 match &mut run {
                     Some(c) if c.end == a => c.end = b,
-                    _ => out.extend(run.replace(a..b).map(draw)),
+                    _ => dest.extend(run.replace(a..b).map(draw)),
                 }
             }
-            out.extend(run.map(draw));
+            dest.extend(run.map(draw));
         }
+    }
+
+    /// A LOD tile's draws: per owned quadrant in view, its face ranges
+    /// that can face the eye (adjacent ranges merge into one draw), and its
+    /// water (adjacent quadrants' ranges merge). Keyed by the tile centre's
+    /// distance; the GPU path lists none of it.
+    fn collect_lod(
+        r: &Resident,
+        l: &LodRes,
+        view: &ViewCull,
+        cpu_lists: bool,
+        lists: &mut DrawLists,
+        stats: &mut ViewStats,
+    ) {
+        if l.owned == 0 {
+            return;
+        }
+        let ResKey::Lod(key) = r.key else {
+            return;
+        };
+        let s = key.cell() as f32;
+        let scale = Vec3::new(s, 1.0, s);
+        let o = key.origin();
+        let origin = (IVec3::new(o.x, 0, o.y) - view.cam_block).as_vec3();
+        let half = key.size() as f32 * 0.5;
+        let key_d = (origin + Vec3::new(half, 64.0, half) - view.cam_frac).length_squared();
+        let draw = |q: Range<u32>| SortedDraw {
+            key: key_d,
+            pos: r.pos,
+            draw: Draw {
+                indices: q.start * 6..q.end * 6,
+                slot: r.slot,
+            },
+        };
+        let mut masks = [0u8; 4];
+        let mut any = false;
+        let mut water: Option<Range<u32>> = None;
+        for (q, b) in l.boxes.iter().enumerate() {
+            let Some((lo, hi)) = *b else { continue };
+            if l.owned >> q & 1 == 0 {
+                continue;
+            }
+            let min = origin + Vec3::from(lo.map(|v| v as f32)) * scale;
+            let max = origin + Vec3::from(hi.map(|v| v as f32)) * scale;
+            if !view.box_visible(min, max) {
+                continue;
+            }
+            any = true;
+            masks[q] = view.face_mask(min, max);
+            // Water of consecutive quadrants is one range: one draw (each
+            // vertex reads its own quadrant's fade code).
+            let w = 4 * lod_mesh::WATER_CLASS + q;
+            let (wa, wb) = (l.ranges[w], l.ranges[w + 1]);
+            if cpu_lists && wa < wb {
+                match &mut water {
+                    Some(c) if c.end == wa => c.end = wb,
+                    _ => lists.lod_water.extend(water.replace(wa..wb).map(draw)),
+                }
+            }
+        }
+        lists.lod_water.extend(water.map(draw));
+        if !any {
+            return;
+        }
+        stats.lod_tiles += 1;
+        if !cpu_lists {
+            return;
+        }
+        // Two runs of adjacent ranges: plain and fading (each vertex reads
+        // its own quadrant's fade code, so one draw may span quadrants).
+        let (mut run, mut fade_run): (Option<Range<u32>>, Option<Range<u32>>) = (None, None);
+        for b in 0..24 {
+            let (f, q) = (b / 4, b % 4);
+            let (a, e) = (l.ranges[b], l.ranges[b + 1]);
+            if masks[q] & (1 << f) == 0 || a == e {
+                continue;
+            }
+            let (r, dest) = if l.fades[q] != 0 {
+                (&mut fade_run, &mut lists.fading)
+            } else {
+                (&mut run, &mut lists.opaque)
+            };
+            match r {
+                Some(c) if c.end == a => c.end = e,
+                _ => dest.extend(r.replace(a..e).map(draw)),
+            }
+        }
+        lists.opaque.extend(run.map(draw));
+        lists.fading.extend(fade_run.map(draw));
     }
 
     fn alloc_slot(&mut self, device: &wgpu::Device) -> u32 {
@@ -442,6 +1045,10 @@ impl ChunkStore {
             self.slot_buf = storage_buffer(device, "chunk slots", new_cap as u64 * SLOT_BYTES);
             self.slots.resize(new_cap as usize, [0; 4]);
             self.dirty_slots.add_range(0..self.next_slot);
+            self.slot_info_buf =
+                storage_buffer(device, "chunk slot info", new_cap as u64 * SLOT_INFO_BYTES);
+            self.slot_info.resize(new_cap as usize, [0; 2]);
+            self.dirty_info.add_range(0..self.next_slot);
             self.slot_capacity = new_cap;
             self.rebuild_bind_group(device);
         }
@@ -489,10 +1096,14 @@ impl ChunkStore {
         self.bind_group = make_bind_group(
             device,
             &self.layout,
-            &self.camera_buf,
-            &self.quad_buf,
-            &self.slot_buf,
+            [
+                &self.quad_buf,
+                &self.slot_buf,
+                &self.slot_info_buf,
+                &self.meshlet_buf,
+            ],
         );
+        self.generation += 1;
     }
 }
 
@@ -521,6 +1132,11 @@ impl MeshEpochs {
     }
 }
 
+/// A chunk slot's `slot_info` for its column's draw state.
+fn column_info(st: ColumnDraw) -> [u32; 2] {
+    [if st.shown { CHUNK_OWNER } else { 0 }, st.fade as u32]
+}
+
 fn storage_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -542,31 +1158,43 @@ fn copy_into(device: &wgpu::Device, queue: &wgpu::Queue, old: &wgpu::Buffer, new
     queue.submit([encoder.finish()]);
 }
 
+/// The geometry group: quads, slots, slot info, meshlets (bindings 0-3).
 fn make_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    camera: &wgpu::Buffer,
-    quads: &wgpu::Buffer,
-    slots: &wgpu::Buffer,
+    buffers: [&wgpu::Buffer; 4],
 ) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: b.as_entire_binding(),
+        })
+        .collect();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("chunks"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: quads.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: slots.as_entire_binding(),
-            },
-        ],
+        entries: &entries,
     })
+}
+
+/// Records a copy of `bytes` (non-empty, 4-byte aligned) into `target` at
+/// `offset` through the belt.
+fn stage(
+    belt: &mut StagingBelt,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Buffer,
+    offset: u64,
+    bytes: &[u8],
+) {
+    belt.write_buffer(
+        encoder,
+        target,
+        offset,
+        wgpu::BufferSize::new(bytes.len() as u64).expect("non-empty upload"),
+    )
+    .copy_from_slice(bytes);
 }
 
 #[cfg(test)]
@@ -660,6 +1288,42 @@ mod tests {
     }
 
     #[test]
+    fn dirty_ranges_coalesce_and_cap() {
+        let mut d = DirtyRanges::default();
+        d.add(10..12);
+        d.add(0..2);
+        d.add(13..20);
+        d.add(5..5);
+        d.add(100..101);
+        assert_eq!(d.take(4), vec![0..2, 10..20, 100..101]);
+        assert_eq!(d.take(4), vec![], "take resets");
+        // Over the cap: the smallest gaps are bridged first.
+        for i in 0..DirtyRanges::MAX_WRITES as u32 - 1 {
+            d.add(i * 100..i * 100 + 1);
+        }
+        d.add(10_000..10_001);
+        d.add(10_050..10_051);
+        let got = d.take(0);
+        assert_eq!(got.len(), DirtyRanges::MAX_WRITES);
+        assert_eq!(got.last(), Some(&(10_000..10_051)), "gap 49 bridged");
+        assert_eq!(got[0], 0..1, "gaps of 99 kept");
+        let mut d = DirtyRanges::default();
+        for i in 0..200u32 {
+            d.add(i * 10..i * 10 + 1 + (i % 3));
+        }
+        let got = d.take(0);
+        assert_eq!(got.len(), DirtyRanges::MAX_WRITES);
+        assert_eq!(
+            (got[0].start, got.last().unwrap().end),
+            (0, 1990 + 1 + 199 % 3)
+        );
+        assert!(
+            got.windows(2).all(|w| w[0].end < w[1].start),
+            "sorted, disjoint"
+        );
+    }
+
+    #[test]
     fn equal_epochs_are_accepted() {
         let mut e = MeshEpochs::default();
         let pos = ChunkPos::new(2, 0, -3);
@@ -667,5 +1331,55 @@ mod tests {
         assert!(!e.is_stale(pos, 7));
         assert!(e.is_stale(pos, 6));
         assert!(!e.is_stale(ChunkPos::new(0, 0, 0), 0), "unknown position");
+    }
+
+    /// Draws with equal keys and positions (a LOD tile's water runs, a
+    /// tile's fade runs) sort by their index range: the order never depends
+    /// on the input order (mesh arrival, swap-removal), so overlapping draws
+    /// blend the same way every run.
+    #[test]
+    fn draw_order_is_total() {
+        let d = |key: f32, x: i32, start: u32| SortedDraw {
+            key,
+            pos: ChunkPos::new(x, -1, 0),
+            draw: Draw {
+                indices: start..start + 6,
+                slot: 0,
+            },
+        };
+        let items = [
+            d(5.0, 0, 60),
+            d(5.0, 0, 0),
+            d(5.0, 0, 30),
+            d(1.0, 2, 12),
+            d(5.0, -1, 6),
+            d(9.0, 0, 0),
+        ];
+        let mut want: Option<(Vec<SortedDraw>, Vec<SortedDraw>)> = None;
+        // Every rotation and its reverse of the input.
+        for r in 0..items.len() {
+            for rev in [false, true] {
+                let mut v = items.to_vec();
+                v.rotate_left(r);
+                if rev {
+                    v.reverse();
+                }
+                let mut lists = DrawLists {
+                    lod_water: v.clone(),
+                    translucent: v,
+                    ..Default::default()
+                };
+                lists.sort();
+                let got = (lists.lod_water, lists.translucent);
+                match &want {
+                    None => want = Some(got),
+                    Some(w) => assert_eq!(&got, w),
+                }
+            }
+        }
+        let (front, back) = want.unwrap();
+        let starts = |v: &[SortedDraw]| v.iter().map(|d| d.draw.indices.start).collect::<Vec<_>>();
+        assert_eq!(starts(&front), [12, 6, 0, 30, 60, 0]);
+        assert_eq!(starts(&back), [0, 6, 0, 30, 60, 12]);
     }
 }

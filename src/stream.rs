@@ -33,11 +33,16 @@ use crate::chunk::{CHUNK_SIZE, CHUNK_VOLUME, Chunk, ChunkPos, ColumnPos};
 use crate::frustum::Frustum;
 use crate::light::column::{ColumnLight, LightJob};
 use crate::light::edit::{EditRecord, EditScratch, relight_edits, view_columns};
-use crate::mesh::{ChunkMesh, MeshScratch, mesh_chunk};
+use crate::lod::LodKey;
+use crate::lod::mesh::LodMesh;
+use crate::lod::rings::{LodRings, LodStats, RingsHost, camera_tiles};
+use crate::lod::sample::{ColumnSummary, Overrides, sampled_columns};
+use crate::mesh::ChunkMesh;
 use crate::save::io::IoDone;
 use crate::save::store::{ColumnStore, Lookup};
 use crate::settings::MeshOpts;
-use crate::workers::{Done, Job, JobTarget, Lane, Output, WorkerPool};
+use crate::sync_mesh::SyncMesher;
+use crate::workers::{Done, Job, JobTarget, Lane, LodJob, Output, WorkerPool};
 use crate::world::{COLUMN_CHUNKS, MeshPlan, World};
 use crate::worldgen::{ColumnSource, GeneratedColumn};
 
@@ -60,6 +65,10 @@ pub const INCREMENTAL_MAX: usize = 512;
 /// Main-thread time an edit may spend meshing chunks whose light changed
 /// (relight included); the rest go to the urgent lane, a frame later.
 pub const EDIT_SYNC_BUDGET: Duration = Duration::from_millis(2);
+/// Most chunks an edit meshes on the frame's critical path (Phase 6a): the
+/// block-dirty ones (≤ 8 per edit) plus the nearest light-dirty ones, two
+/// rounds of the [`SyncMesher`]'s 8 threads.
+pub const SYNC_BATCH_MAX: usize = 16;
 /// Main-thread time an edit's incremental relight may take before it gives
 /// up and hands the light to urgent jobs (counted from the start of
 /// `apply_edit`). The number of edits doesn't bound the flood fill: one
@@ -88,6 +97,41 @@ pub fn columns_within(r: u32) -> usize {
 /// meshes in flight and those not yet swept.
 pub fn reserve_quads_for(r: u32) -> u64 {
     columns_within(r + 2) as u64 * QUADS_PER_COLUMN_EST
+}
+
+/// Quads per LOD tile by level, the largest measured over the spawn, coast,
+/// mountain and desert rings (seed default, R 12: 1,813 / 2,314 / 2,902 /
+/// 3,149) plus ~20% for rougher terrain. Over-estimates cost GPU memory
+/// for the whole session (the pool never shrinks); under-estimates a
+/// mid-stream pool growth (logged).
+pub const LOD_QUADS_PER_TILE_EST: [u64; 4] = [2_200, 2_800, 3_500, 3_800];
+
+/// Quads to reserve for radius `r` plus `levels` LOD rings.
+///
+/// Per level: the wanted tiles plus half of the hysteresis band out to
+/// [`crate::lod::keep`]. While flying, tiles leaving the wanted ring stay
+/// resident on the trailing side (only that half of the band fills); the
+/// wanted set alone left a 200 b/s fly-through 14% over (3.94 M LOD quads,
+/// 1,565 tiles vs 1,233 wanted) and growing the pool mid-flight, and the
+/// half-band also leaves headroom for first-fit fragmentation (that grow
+/// found no 8,616-quad gap with 586 k free).
+pub fn reserve_quads_with_lod(r: u32, levels: u8) -> u64 {
+    let ring = crate::lod::ring_tiles(r);
+    let tiles = |level: u8| {
+        let offsets = crate::lod::ring_offsets(ring);
+        let count = |f: fn(u8, i32, i32) -> bool| {
+            offsets
+                .iter()
+                .filter(|d| f(level, d.length_squared(), ring))
+                .count() as u64
+        };
+        let (wanted, kept) = (count(crate::lod::wanted), count(crate::lod::keep));
+        wanted + (kept - wanted) / 2
+    };
+    reserve_quads_for(r)
+        + (1..=levels.min(crate::lod::MAX_LEVELS))
+            .map(|l| tiles(l) * LOD_QUADS_PER_TILE_EST[l as usize - 1])
+            .sum::<u64>()
 }
 
 /// How much finished work one frame may apply.
@@ -206,6 +250,103 @@ pub trait MeshSink {
     fn upsert(&mut self, mesh: &ChunkMesh) -> Upsert;
     /// Unloads a chunk's mesh and forgets its epoch.
     fn remove(&mut self, pos: ChunkPos);
+    /// Uploads or replaces a far-terrain LOD tile's mesh (drawn with no
+    /// quadrant owned until [`Self::set_lod_draw`]).
+    fn upsert_lod(&mut self, mesh: &LodMesh) -> Upsert {
+        let _ = mesh;
+        Upsert::Refused
+    }
+    /// Unloads a LOD tile.
+    fn remove_lod(&mut self, key: LodKey) {
+        let _ = key;
+    }
+    /// Which quadrants of a resident LOD tile are drawn (bit q), and their
+    /// cross-fade codes.
+    fn set_lod_draw(&mut self, key: LodKey, state: DrawState) {
+        let _ = (key, state);
+    }
+    /// Whether a column's chunk meshes are drawn (hidden while a LOD tile
+    /// covers a column that isn't complete yet), and its fade code.
+    fn set_column_draw(&mut self, col: ColumnPos, state: ColumnDraw) {
+        let _ = (col, state);
+    }
+}
+
+/// How long an ownership change between representations (full detail, LOD
+/// levels) cross-fades, `docs/design/phase6a-performance.md` §7.6.
+pub const FADE_SECONDS: f32 = 0.5;
+
+/// The dither code of a fade `age` seconds in. Fade-in codes 1..=127 keep
+/// a pixel when its interleaved gradient noise is below code/128, fade-out
+/// codes 129..=255 when it is at least (code − 128)/128: at the same age the
+/// two keep complementary pixels, so each pixel shows exactly one
+/// representation (no blend, no z-fight). 0 = no fade.
+pub fn fade_code(fade_in: bool, age: f32) -> u8 {
+    let k = 1 + ((age / FADE_SECONDS).clamp(0.0, 1.0) * 126.0) as u8;
+    if fade_in { k } else { 128 + k }
+}
+
+/// A LOD tile's draw state: quadrants drawn (owned or fading out) and one
+/// fade code per quadrant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct DrawState {
+    pub owned: u8,
+    pub fades: [u8; 4],
+}
+
+impl DrawState {
+    /// The fade codes as the shader reads them (quadrant q in bits 8q..).
+    pub fn packed_fades(&self) -> u32 {
+        u32::from_le_bytes(self.fades)
+    }
+}
+
+/// A column's chunk meshes: drawn or not, and a fade code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ColumnDraw {
+    pub shown: bool,
+    pub fade: u8,
+}
+
+impl ColumnDraw {
+    pub const SHOWN: Self = Self {
+        shown: true,
+        fade: 0,
+    };
+}
+
+/// A column's visibility as last sent to the sink.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Show {
+    Shown,
+    Hidden,
+    /// Fading in or out, age in seconds.
+    In(f32),
+    Out(f32),
+}
+
+impl Show {
+    fn visible(self) -> bool {
+        matches!(self, Show::Shown | Show::In(_))
+    }
+
+    fn draw(self) -> ColumnDraw {
+        match self {
+            Show::Shown => ColumnDraw::SHOWN,
+            Show::Hidden => ColumnDraw {
+                shown: false,
+                fade: 0,
+            },
+            Show::In(a) => ColumnDraw {
+                shown: true,
+                fade: fade_code(true, a),
+            },
+            Show::Out(a) => ColumnDraw {
+                shown: true,
+                fade: fade_code(false, a),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -310,6 +451,12 @@ struct Column {
     /// Dense (non-uniform) chunks, for memory stats.
     dense: u8,
     mesh: [MeshState; COLUMN_CHUNKS],
+    /// LOD ownership (Phase 6a): within R, every chunk has had a mesh
+    /// applied since load. Sticky across remeshes (an edit never hands the
+    /// column to LOD); cleared when it retires or unloads.
+    drawn: bool,
+    /// Its chunk meshes' visibility as the sink has it (LOD on only).
+    show: Show,
 }
 
 impl Column {
@@ -328,6 +475,8 @@ impl Column {
             load_epoch: 0,
             dense: 0,
             mesh: [MeshState::Needed; COLUMN_CHUNKS],
+            drawn: false,
+            show: Show::Shown,
         }
     }
 
@@ -499,6 +648,8 @@ pub struct Streamer {
     urgent_light: Vec<ColumnPos>,
     /// Applied light jobs' (worker time, visits), for the bench.
     light_samples: Vec<(Duration, u32)>,
+    /// Finished LOD jobs' (sampling, meshing) worker time, for the bench.
+    lod_samples: Vec<(Duration, Duration)>,
     next_ticket: u64,
     /// The last scan found nothing to do; cleared by any state change.
     idle: bool,
@@ -523,12 +674,50 @@ pub struct Streamer {
     /// writes (encode µs, write µs, bytes).
     load_samples: Vec<u32>,
     region_samples: Vec<(u32, u32, u32)>,
-    /// Mesher buffers for synchronous edit remeshes.
-    edit_scratch: MeshScratch,
+    /// Meshes an edit's batch in parallel on interactive helper threads
+    /// (Phase 6a): the worst edit lands in about one chunk's mesh time.
+    sync_mesher: SyncMesher,
     /// Queues for incremental relights.
     relight_scratch: EditScratch,
     /// [`RELIGHT_BUDGET`] (tests shrink it).
     relight_budget: Duration,
+    /// Far-terrain LOD tiles (Phase 6a); 0 levels = off.
+    lod: LodRings,
+    /// LOD levels to switch to at the next tick (it has the sink).
+    want_lod: u8,
+    /// Surface summaries of modified columns (LOD overrides) with the world
+    /// epoch they were captured at.
+    summaries: FxHashMap<ColumnPos, (u64, Arc<ColumnSummary>)>,
+    /// Summary requests outstanding (a job, or a disk read first).
+    summary_pending: FxHashSet<ColumnPos>,
+    /// Stored columns whose summary couldn't be read: LOD shows generation.
+    summary_failed: FxHashSet<ColumnPos>,
+    /// Summary jobs on the pool (outside the full-detail cap).
+    summary_jobs: usize,
+    /// Drawn columns beyond R keeping their meshes until LOD covers them.
+    retiring: FxHashSet<ColumnPos>,
+    /// Jobs to submit with the next batch (summaries of unloaded columns).
+    extra_jobs: Vec<(Job, Lane)>,
+    /// Columns with a fade in progress, and when fades were last advanced.
+    col_fading: FxHashSet<ColumnPos>,
+    fade_clock: Option<Instant>,
+    /// Cross-fades on (`VOXEN_LOD_FADES=0` switches every handover to an
+    /// instant one, for A/B runs).
+    fades: bool,
+}
+
+/// Ticket bit of a disk read made for a summary (not a load).
+const SUMMARY_TICKET: u64 = 1 << 63;
+
+/// The streamer's columns as the LOD rings see them.
+struct DrawnHost<'a> {
+    columns: &'a FxHashMap<ColumnPos, Column>,
+}
+
+impl RingsHost for DrawnHost<'_> {
+    fn drawn(&self, col: ColumnPos) -> bool {
+        self.columns.get(&col).is_some_and(|c| c.drawn)
+    }
 }
 
 /// A column ready to insert: (ticket, column, chunks, generation time,
@@ -552,6 +741,7 @@ impl Streamer {
             urgent_inflight: FxHashSet::default(),
             urgent_light: Vec::new(),
             light_samples: Vec::new(),
+            lod_samples: Vec::new(),
             next_ticket: 1,
             idle: false,
             candidates: Vec::new(),
@@ -563,9 +753,20 @@ impl Streamer {
             io_done: Vec::new(),
             load_samples: Vec::new(),
             region_samples: Vec::new(),
-            edit_scratch: MeshScratch::default(),
+            sync_mesher: SyncMesher::new(SyncMesher::default_helpers()),
             relight_scratch: EditScratch::default(),
             relight_budget: RELIGHT_BUDGET,
+            lod: LodRings::new(0, cfg.radius, workers),
+            want_lod: 0,
+            summaries: FxHashMap::default(),
+            summary_pending: FxHashSet::default(),
+            summary_failed: FxHashSet::default(),
+            summary_jobs: 0,
+            retiring: FxHashSet::default(),
+            extra_jobs: Vec::new(),
+            col_fading: FxHashSet::default(),
+            fade_clock: None,
+            fades: std::env::var("VOXEN_LOD_FADES").map_or(true, |v| v != "0"),
         };
         s.set_radius(cfg.radius);
         s
@@ -636,6 +837,73 @@ impl Streamer {
         self.rings = rings;
         self.center = None; // force a sweep
         self.idle = false;
+        self.lod.set_radius(self.cfg.radius);
+    }
+
+    /// Far-terrain LOD levels (0 = off; the source must sample LOD).
+    /// Lowering drops the coarser tiles at once; with LOD off, retiring
+    /// columns drop their meshes as before Phase 6a.
+    pub fn set_lod_levels(&mut self, levels: u8, sink: &mut impl MeshSink) {
+        let levels = if self.source.has_lod() { levels } else { 0 };
+        self.want_lod = levels;
+        self.lod.set_levels(levels, sink);
+        if levels == 0 {
+            for col in std::mem::take(&mut self.retiring) {
+                self.drop_meshes(col, sink);
+            }
+            // Without LOD every column's meshes show, as before Phase 6a.
+            self.col_fading.clear();
+            for (col, c) in &mut self.columns {
+                if c.show != Show::Shown {
+                    c.show = Show::Shown;
+                    sink.set_column_draw(*col, ColumnDraw::SHOWN);
+                }
+            }
+        }
+        self.center = None;
+        self.idle = false;
+    }
+
+    pub fn lod_levels(&self) -> u8 {
+        self.lod.levels()
+    }
+
+    /// Switches LOD levels at the next tick (callers without a sink).
+    pub fn request_lod_levels(&mut self, levels: u8) {
+        self.want_lod = if self.source.has_lod() { levels } else { 0 };
+    }
+
+    /// The levels in effect after the next tick.
+    pub fn wanted_lod_levels(&self) -> u8 {
+        self.want_lod
+    }
+
+    pub fn lod_stats(&self) -> LodStats {
+        let mut s = self.lod.stats();
+        s.retiring = self.retiring.len();
+        s
+    }
+
+    /// Modified-column summaries held (bench `lod.summaries`).
+    pub fn summary_count(&self) -> usize {
+        self.summaries.len()
+    }
+
+    /// Removes a column's chunk meshes (it is beyond R, out of the fog or
+    /// handed to LOD) and clears `drawn`.
+    fn drop_meshes(&mut self, col: ColumnPos, sink: &mut impl MeshSink) {
+        let Some(c) = self.columns.get_mut(&col) else {
+            return;
+        };
+        for (cy, m) in c.mesh.iter_mut().enumerate() {
+            if *m == MeshState::Done {
+                sink.remove(col.chunk(cy as i32));
+                *m = MeshState::Needed;
+            }
+        }
+        if std::mem::take(&mut c.drawn) {
+            self.lod.column_changed(col);
+        }
     }
 
     pub fn stats(&self) -> StreamStats {
@@ -648,6 +916,12 @@ impl Streamer {
         std::mem::take(&mut self.light_samples)
     }
 
+    /// Takes the (sampling, meshing) times of LOD jobs finished since the
+    /// last call (bench).
+    pub fn take_lod_samples(&mut self) -> Vec<(Duration, Duration)> {
+        std::mem::take(&mut self.lod_samples)
+    }
+
     /// Changes the settings baked into meshes (fancy/fast leaves): every
     /// shown chunk is remeshed in the background, nearest first, while the
     /// old meshes stay on screen.
@@ -656,6 +930,7 @@ impl Streamer {
             return;
         }
         world.set_mesh_opts(opts);
+        self.lod.refresh_all();
         for c in self.columns.values_mut() {
             for m in &mut c.mesh {
                 *m = match *m {
@@ -671,6 +946,9 @@ impl Streamer {
     /// One frame of streaming; see the module docs for the steps.
     pub fn tick(&mut self, world: &mut World, view: &StreamView, sink: &mut impl MeshSink) {
         debug_assert!(world.light_required(), "stream into a World::streamed()");
+        if self.want_lod != self.lod.levels() {
+            self.set_lod_levels(self.want_lod, sink);
+        }
         let cam = (view.column(), view.chunk_y());
         self.stats.sweep_time = Duration::ZERO;
         if self.center != Some(cam) {
@@ -692,6 +970,7 @@ impl Streamer {
         self.apply_columns(world);
         self.apply_lights(world);
         self.apply_meshes(view, sink, start);
+        self.lod_apply(world, view, sink);
         self.stats.apply_time = start.elapsed();
         let t = Instant::now();
         self.schedule(world, view, sink);
@@ -744,6 +1023,17 @@ impl Streamer {
         let Some((center, cy)) = self.center else {
             return false;
         };
+        if self.lod.levels() > 0 {
+            let o = center.origin();
+            if !self.retiring.is_empty()
+                || !self.col_fading.is_empty()
+                || !self.summary_pending.is_empty()
+                || !self.extra_jobs.is_empty()
+                || !self.lod.is_settled(&camera_tiles(o.x, o.y))
+            {
+                return false;
+            }
+        }
         if !self.urgent.is_empty()
             || !self.urgent_inflight.is_empty()
             || !self.urgent_light.is_empty()
@@ -827,33 +1117,78 @@ impl Streamer {
         }
     }
 
-    /// Meshes chunk `pos` now on this thread if its column is mesh-ready.
-    fn remesh_now(&mut self, world: &World, pos: ChunkPos, sink: &mut impl MeshSink) -> bool {
-        let col = ColumnPos::of_chunk(pos);
-        if !self.columns.get(&col).is_some_and(Column::mesh_ready) {
-            return false;
+    /// Replaces the edit mesher (bench A/B: `SyncMesher::new(0)` is serial).
+    pub fn set_sync_mesher(&mut self, m: SyncMesher) {
+        self.sync_mesher = m;
+    }
+
+    /// Whether chunk `pos`'s column is mesh-ready (an edit may mesh it now).
+    fn sync_ready(&self, pos: ChunkPos) -> bool {
+        self.columns
+            .get(&ColumnPos::of_chunk(pos))
+            .is_some_and(Column::mesh_ready)
+            && (0..COLUMN_CHUNKS as i32).contains(&pos.0.y)
+    }
+
+    /// Meshes `batch` (mesh-ready chunks) now: neighbourhoods are captured
+    /// here, meshed in parallel by the [`SyncMesher`], and upserted in batch
+    /// order. Chunks that turn out absent fall back to [`Self::mark_dirty`].
+    /// Returns the chunks meshed.
+    fn remesh_batch(&mut self, world: &World, batch: &[ChunkPos], sink: &mut impl MeshSink) -> u32 {
+        enum Plan {
+            Mesh(usize),
+            Empty(u64),
+            Skip,
         }
-        let result = match world.mesh_plan(pos) {
-            MeshPlan::Job(nb) => {
-                let m = mesh_chunk(&nb.to_mesh_input(), &mut self.edit_scratch);
-                sink.upsert(&m)
+        let mut jobs = Vec::new();
+        let plans: Vec<Plan> = batch
+            .iter()
+            .map(|&pos| match world.mesh_plan(pos) {
+                MeshPlan::Job(nb) => {
+                    jobs.push(nb);
+                    Plan::Mesh(jobs.len() - 1)
+                }
+                MeshPlan::Empty { epoch } => Plan::Empty(epoch),
+                MeshPlan::Absent => Plan::Skip,
+                MeshPlan::Unlit => {
+                    debug_assert!(false, "{pos:?} mesh-ready but unlit");
+                    Plan::Skip
+                }
+            })
+            .collect();
+        let mut meshes: Vec<Option<ChunkMesh>> = self
+            .sync_mesher
+            .mesh_all(jobs)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut n = 0;
+        for (&pos, plan) in batch.iter().zip(plans) {
+            let result = match plan {
+                Plan::Mesh(i) => sink.upsert(meshes[i].as_ref().expect("meshed once")),
+                Plan::Empty(epoch) => sink.upsert(&ChunkMesh::empty(pos, epoch)),
+                Plan::Skip => {
+                    self.mark_dirty(&[pos]);
+                    continue;
+                }
+            };
+            if let Plan::Mesh(i) = plan {
+                meshes[i] = None;
             }
-            MeshPlan::Empty { epoch } => sink.upsert(&ChunkMesh::empty(pos, epoch)),
-            MeshPlan::Absent => return false,
-            MeshPlan::Unlit => {
-                debug_assert!(false, "{pos:?} mesh-ready but unlit");
-                return false;
-            }
-        };
-        self.count_upsert(result);
-        let c = self.columns.get_mut(&col).expect("checked above");
-        let m = &mut c.mesh[pos.0.y as usize];
-        *m = match *m {
-            MeshState::Done | MeshState::Needed => MeshState::Done,
-            MeshState::InFlight | MeshState::InFlightDirty => MeshState::InFlight,
-        };
-        self.urgent.remove(&pos);
-        true
+            self.count_upsert(result);
+            n += 1;
+            let c = self
+                .columns
+                .get_mut(&ColumnPos::of_chunk(pos))
+                .expect("mesh-ready");
+            let m = &mut c.mesh[pos.0.y as usize];
+            *m = match *m {
+                MeshState::Done | MeshState::Needed => MeshState::Done,
+                MeshState::InFlight | MeshState::InFlightDirty => MeshState::InFlight,
+            };
+            self.urgent.remove(&pos);
+        }
+        n
     }
 
     /// Applies edits (already made with `World::set_block`) to light and
@@ -959,10 +1294,14 @@ impl Streamer {
             }
         }
 
-        let mut sync = 0;
+        // One batch, meshed in parallel: every ready block-dirty chunk (an
+        // edit lands whole, no crack), then light-dirty chunks nearest first
+        // while the batch has room and the relight left time; the rest go
+        // to the urgent lane.
+        let mut batch = Vec::with_capacity(SYNC_BATCH_MAX);
         for &pos in block_dirty {
-            if self.remesh_now(world, pos, sink) {
-                sync += 1;
+            if self.sync_ready(pos) {
+                batch.push(pos);
             } else {
                 self.mark_dirty(&[pos]);
             }
@@ -974,13 +1313,17 @@ impl Streamer {
         light_dirty.sort_unstable_by_key(|p| ((p.0 - centre).length_squared(), *p));
         let mut urgent = 0;
         for pos in light_dirty {
-            if start.elapsed() < EDIT_SYNC_BUDGET && self.remesh_now(world, pos, sink) {
-                sync += 1;
+            if batch.len() < SYNC_BATCH_MAX
+                && start.elapsed() < EDIT_SYNC_BUDGET
+                && self.sync_ready(pos)
+            {
+                batch.push(pos);
             } else {
                 self.mark_dirty_urgent(&[pos]);
                 urgent += 1;
             }
         }
+        let sync = self.remesh_batch(world, &batch, sink);
         self.idle = false;
         report.sync_chunks = sync;
         report.urgent_chunks = urgent;
@@ -1025,7 +1368,46 @@ impl Streamer {
         self.nearest_hole_where(view, false)
     }
 
+    /// [`Self::nearest_hole`] for full detail alone, ignoring LOD coverage:
+    /// how far full-detail streaming lags (bench `full_lag_blocks`, the
+    /// Phase 5b metric, against `fog_range(R)`).
+    pub fn nearest_full_detail_hole(&self, view: &StreamView) -> Option<f32> {
+        self.nearest_full_hole(view, true)
+    }
+
     fn nearest_hole_where(&self, view: &StreamView, in_view_only: bool) -> Option<f32> {
+        if self.lod.levels() > 0 {
+            // Uncovered ground: no drawn column and no ready tile of any
+            // level over it.
+            let host = DrawnHost {
+                columns: &self.columns,
+            };
+            let eye = glam::Vec2::new(
+                view.cam_block.x as f32 + view.cam_frac.x,
+                view.cam_block.z as f32 + view.cam_frac.z,
+            );
+            let skip = |min: IVec2, size: i32| {
+                in_view_only && {
+                    let lo = (IVec3::new(min.x, 0, min.y) - view.cam_block).as_vec3();
+                    let hi = lo
+                        + Vec3::new(
+                            size as f32,
+                            (COLUMN_CHUNKS as i32 * CHUNK_SIZE) as f32,
+                            size as f32,
+                        );
+                    !view.frustum.intersects_aabb(lo, hi)
+                }
+            };
+            return self
+                .lod
+                .nearest_uncovered(&host, &Self::lod_cams(view), eye, &skip);
+        }
+        self.nearest_full_hole(view, in_view_only)
+    }
+
+    /// The nearest column within R whose chunks (within V) aren't all
+    /// meshed, in view only or all around.
+    fn nearest_full_hole(&self, view: &StreamView, in_view_only: bool) -> Option<f32> {
         let center = view.column();
         let cy = view.chunk_y();
         let r2 = (self.cfg.radius * self.cfg.radius) as i32;
@@ -1083,19 +1465,25 @@ impl Streamer {
         // disc rather than the unload ring (about 2× the quads in flight).
         // They are remeshed if the camera comes back. In-flight ones are
         // left alone (dropped at a later sweep).
+        // With LOD, a drawn column keeps its meshes (retiring) until its
+        // level-1 tile can take over: no hole opens in the far view.
         let r2 = (self.cfg.radius * self.cfg.radius) as i32;
-        for (col, c) in &mut self.columns {
-            if !c.is_loaded() || (col.0 - center.0).length_squared() <= r2 {
-                continue;
-            }
-            for (cy, m) in c.mesh.iter_mut().enumerate() {
-                if *m == MeshState::Done {
-                    sink.remove(col.chunk(cy as i32));
-                    *m = MeshState::Needed;
-                }
+        let lod = self.lod.levels() > 0;
+        let beyond: Vec<ColumnPos> = self
+            .columns
+            .iter()
+            .filter(|(col, c)| c.is_loaded() && (col.0 - center.0).length_squared() > r2)
+            .map(|(col, _)| *col)
+            .collect();
+        for col in beyond {
+            if lod && self.columns[&col].drawn {
+                self.retiring.insert(col);
+            } else {
+                self.drop_meshes(col, sink);
             }
         }
         let columns = &self.columns;
+        let lod_tiles = &self.lod;
         let removed = self.pool.retain_queued(|job| match job {
             Job::Generate { ticket, col, .. } => columns
                 .get(col)
@@ -1109,10 +1497,15 @@ impl Streamer {
             Job::Mesh(nb) => columns
                 .get(&ColumnPos::of_chunk(nb.pos))
                 .is_some_and(|c| c.is_loaded() && nb.epoch >= c.load_epoch),
+            // Dropped tiles' requests: forgotten below.
+            Job::Lod(j) => lod_tiles.has_ticket(j.key, j.ticket),
+            Job::Summary { .. } => true,
         });
         for job in &removed {
-            if let Job::Mesh(nb) = job {
-                self.forget_outstanding(nb.pos, nb.epoch);
+            match job {
+                Job::Mesh(nb) => self.forget_outstanding(nb.pos, nb.epoch),
+                Job::Lod(j) => self.lod.forget(j.key, j.ticket),
+                _ => {}
             }
         }
         world.reserve(columns_within(keep as u32) * COLUMN_CHUNKS);
@@ -1128,9 +1521,17 @@ impl Streamer {
             .is_some_and(|c| c.is_loaded() && c.dirty(world, col));
         world.take_column_edited(col);
         self.unsaved_cols.remove(&col);
+        self.retiring.remove(&col);
         let Some(c) = self.columns.remove(&col) else {
             return;
         };
+        if c.drawn {
+            self.lod.column_changed(col);
+        }
+        if c.show != Show::Shown {
+            sink.set_column_draw(col, ColumnDraw::SHOWN);
+        }
+        self.col_fading.remove(&col);
         if c.is_loaded() {
             let mut chunks = Vec::with_capacity(COLUMN_CHUNKS);
             for cy in 0..COLUMN_CHUNKS as i32 {
@@ -1143,6 +1544,18 @@ impl Streamer {
             if dirty {
                 match <[Arc<Chunk>; COLUMN_CHUNKS]>::try_from(chunks) {
                     Ok(chunks) => {
+                        if self.lod.levels() > 0 && !self.summary_pending.contains(&col) {
+                            // LOD shows the stored column from here on.
+                            self.summary_pending.insert(col);
+                            self.extra_jobs.push((
+                                Job::Summary {
+                                    col,
+                                    epoch: world.epoch(),
+                                    chunks: chunks.clone(),
+                                },
+                                Lane::Bulk,
+                            ));
+                        }
                         self.store.store(col, chunks, self.sim_tick);
                         self.stats.saves_sent += self.store.has_io() as u64;
                     }
@@ -1181,6 +1594,31 @@ impl Streamer {
                 self.forget_outstanding(m.pos, m.epoch);
                 self.ready_meshes.push(m);
             }
+            Ok(Output::Lod {
+                key,
+                ticket,
+                mesh,
+                sample,
+                meshing,
+            }) => {
+                if mesh.is_some() {
+                    self.lod_samples.push((sample, meshing));
+                }
+                self.lod.accept(key, ticket, mesh)
+            }
+            Ok(Output::Summary {
+                col,
+                epoch,
+                summary,
+            }) => {
+                self.summary_jobs -= 1;
+                self.summary_pending.remove(&col);
+                if self.summaries.get(&col).is_none_or(|(e, _)| *e <= epoch) {
+                    self.summaries.insert(col, (epoch, Arc::new(summary)));
+                    self.lod.refresh_column(col);
+                }
+                self.idle = false;
+            }
             Err(p) => match p.target {
                 JobTarget::Column { ticket, col } => {
                     log::error!("generating column {col:?} panicked: {}", p.what);
@@ -1199,6 +1637,17 @@ impl Streamer {
                         // Never ready: its neighbours' meshes stay a visible hole.
                         c.light = LightState::Failed;
                     }
+                }
+                JobTarget::Lod { key, ticket } => {
+                    log::error!("LOD tile {key:?} panicked: {}", p.what);
+                    // Never retried: a visible hole in the far terrain.
+                    self.lod.accept(key, ticket, None);
+                }
+                JobTarget::Summary { col, .. } => {
+                    log::error!("summarising column {col:?} panicked: {}", p.what);
+                    self.summary_jobs -= 1;
+                    self.summary_pending.remove(&col);
+                    self.summary_failed.insert(col);
                 }
                 JobTarget::Chunk { pos, epoch } => {
                     log::error!("meshing chunk {pos:?} panicked: {}", p.what);
@@ -1529,10 +1978,39 @@ impl Streamer {
     /// streaming is busiest (and buried chunks still resolve).
     fn schedule(&mut self, world: &World, view: &StreamView, sink: &mut impl MeshSink) {
         self.schedule_urgent(world, sink);
+        let mut jobs = std::mem::take(&mut self.extra_jobs);
+        self.schedule_full(world, view, sink, &mut jobs);
+        // LOD work goes after full detail in the same batch, so full detail
+        // always gets the board first.
+        self.schedule_lod(world, view, sink, &mut jobs);
+        self.summary_jobs += jobs
+            .iter()
+            .filter(|(j, _)| matches!(j, Job::Summary { .. }))
+            .count();
+        // One lock and one round of wake-ups: per-job submits made the
+        // waking workers fight the main thread for the board lock.
+        if !jobs.is_empty() {
+            self.pool.submit_batch(jobs);
+        }
+    }
+
+    /// Full-detail generation, light and mesh jobs for this frame.
+    fn schedule_full(
+        &mut self,
+        world: &World,
+        view: &StreamView,
+        sink: &mut impl MeshSink,
+        jobs: &mut Vec<(Job, Lane)>,
+    ) {
         if self.idle {
             return;
         }
-        let free = self.cfg.max_in_flight.saturating_sub(self.pool.in_flight());
+        // LOD and summary jobs have their own cap.
+        let full_in_flight = self
+            .pool
+            .in_flight()
+            .saturating_sub(self.lod.in_flight() + self.summary_jobs);
+        let free = self.cfg.max_in_flight.saturating_sub(full_in_flight);
         self.scan(world, view, sink);
         if self.candidates.is_empty() {
             self.idle = true;
@@ -1549,13 +2027,318 @@ impl Streamer {
         }
         self.candidates[..n].sort_unstable();
         let center = view.column();
-        let mut jobs = Vec::with_capacity(n);
         for i in 0..n {
-            self.schedule_one(i, center, world, sink, &mut jobs);
+            self.schedule_one(i, center, world, sink, jobs);
         }
-        // One lock and one round of wake-ups: per-job submits made the
-        // waking workers fight the main thread for the board lock.
-        self.pool.submit_batch(jobs);
+    }
+
+    /// The camera tile of every LOD level.
+    fn lod_cams(view: &StreamView) -> [LodKey; 4] {
+        camera_tiles(view.cam_block.x, view.cam_block.z)
+    }
+
+    /// LOD per frame, after the full-detail results: `drawn` flags of the
+    /// disc, retiring columns, finished tiles and owner masks.
+    fn lod_apply(&mut self, world: &World, view: &StreamView, sink: &mut impl MeshSink) {
+        if self.lod.levels() == 0 {
+            return;
+        }
+        let center = view.column();
+        let r2 = (self.cfg.radius * self.cfg.radius) as i32;
+        let v = self.cfg.vertical as i32;
+        let cam_cy = view.chunk_y();
+        // Newly complete columns within R take over from LOD.
+        for &d in &self.offsets {
+            if d.length_squared() > r2 {
+                break;
+            }
+            let col = ColumnPos(center.0 + d);
+            if let Some(c) = self.columns.get_mut(&col)
+                && !c.drawn
+                && c.is_loaded()
+                && c.mesh
+                    .iter()
+                    .enumerate()
+                    .all(|(y, m)| *m == MeshState::Done || (y as i32 - cam_cy).abs() > v)
+            {
+                c.drawn = true;
+                self.retiring.remove(&col);
+                self.lod.column_changed(col);
+            }
+        }
+        // Retiring columns hand over once their level-1 tile is current
+        // (with the column's summary, if it was modified).
+        if !self.retiring.is_empty() {
+            let mut done = Vec::new();
+            // In set order: each column is decided on its own (no per-frame
+            // sort; hundreds retire at speed), and handovers only mark
+            // tiles dirty.
+            let cols: Vec<ColumnPos> = self.retiring.iter().copied().collect();
+            for col in cols {
+                let Some(c) = self.columns.get(&col) else {
+                    done.push((col, false));
+                    continue;
+                };
+                if (col.0 - center.0).length_squared() <= r2 {
+                    done.push((col, false)); // back in the disc
+                    continue;
+                }
+                let o = col.origin();
+                let l1 = LodKey::containing(1, o.x, o.y);
+                let modified = c.modified || world.last_edit_epoch(col) > 0;
+                let summary_ok = !modified
+                    || self.summary_failed.contains(&col)
+                    || self
+                        .summaries
+                        .get(&col)
+                        .is_some_and(|(e, _)| *e >= world.last_edit_epoch(col));
+                if !summary_ok && !self.summary_pending.contains(&col) {
+                    self.request_summary(col, world);
+                }
+                if summary_ok && self.lod.current(l1) {
+                    done.push((col, true));
+                }
+            }
+            for (col, hand_over) in done {
+                if !hand_over {
+                    self.retiring.remove(&col);
+                    continue;
+                }
+                // LOD takes over: the column fades out (and its meshes go
+                // when the fade ends) while its level-1 quadrant fades in.
+                if let Some(c) = self.columns.get_mut(&col)
+                    && std::mem::take(&mut c.drawn)
+                {
+                    self.lod.column_changed(col);
+                }
+            }
+        }
+        let unlimited = self.cfg.budget.columns == usize::MAX;
+        let host = DrawnHost {
+            columns: &self.columns,
+        };
+        self.lod
+            .apply(&host, &Self::lod_cams(view), unlimited, sink);
+        self.update_column_show(sink);
+        let now = Instant::now();
+        let dt = if unlimited || !self.fades {
+            f32::INFINITY
+        } else {
+            self.fade_clock.map_or(0.0, |t| (now - t).as_secs_f32())
+        };
+        self.fade_clock = Some(now);
+        self.advance_fades(dt, sink);
+    }
+
+    /// Hides the chunk meshes of columns a ready level-1 tile covers until
+    /// they are complete (`drawn`), and cross-fades each change against the
+    /// tile's quadrant (which changes hands in the same frame).
+    fn update_column_show(&mut self, sink: &mut impl MeshSink) {
+        let mut changed = Vec::new();
+        for (&col, c) in &self.columns {
+            // Runs every frame over every column: the common case (drawn
+            // and shown) needs no tile lookup.
+            if !c.is_loaded() || (c.drawn && c.show.visible()) {
+                continue;
+            }
+            let o = col.origin();
+            let covered = self.lod.ready(LodKey::containing(1, o.x, o.y));
+            let want = c.drawn || !covered;
+            if want != c.show.visible() {
+                changed.push((col, want, covered));
+            }
+        }
+        changed.sort_unstable_by_key(|e| e.0);
+        for (col, want, covered) in changed {
+            let c = self.columns.get_mut(&col).expect("listed");
+            // Mirror a reversed fade so coverage stays continuous.
+            let age = |s: Show| match s {
+                Show::In(a) | Show::Out(a) => FADE_SECONDS - a,
+                _ => 0.0,
+            };
+            c.show = match (want, covered) {
+                (true, true) => Show::In(age(c.show)),
+                (false, _) => Show::Out(age(c.show)),
+                // Nothing else covers it: show at once.
+                (true, false) => Show::Shown,
+            };
+            if matches!(c.show, Show::In(_) | Show::Out(_)) {
+                self.col_fading.insert(col);
+            }
+            sink.set_column_draw(col, c.show.draw());
+        }
+    }
+
+    /// Ages column and tile cross-fades by `dt` seconds. A column that has
+    /// faded out beyond R drops its meshes.
+    fn advance_fades(&mut self, dt: f32, sink: &mut impl MeshSink) {
+        if !self.col_fading.is_empty() {
+            // In set order (no per-frame sort: columns are independent);
+            // the mesh drops, which free slots, sorted.
+            let mut drop = Vec::new();
+            let (columns, retiring) = (&mut self.columns, &mut self.retiring);
+            self.col_fading.retain(|&col| {
+                let Some(c) = columns.get_mut(&col) else {
+                    return false;
+                };
+                c.show = match c.show {
+                    Show::In(a) if a + dt >= FADE_SECONDS => Show::Shown,
+                    Show::Out(a) if a + dt >= FADE_SECONDS => Show::Hidden,
+                    Show::In(a) => Show::In(a + dt),
+                    Show::Out(a) => Show::Out(a + dt),
+                    s => s,
+                };
+                sink.set_column_draw(col, c.show.draw());
+                if c.show == Show::Hidden && retiring.remove(&col) {
+                    drop.push(col);
+                }
+                matches!(c.show, Show::In(_) | Show::Out(_))
+            });
+            drop.sort_unstable();
+            for col in drop {
+                self.drop_meshes(col, sink);
+            }
+        }
+        let host = DrawnHost {
+            columns: &self.columns,
+        };
+        self.lod.advance_fades(dt, &host, sink);
+    }
+
+    /// Asks for column `col`'s surface summary: from its loaded chunks, the
+    /// store's memory, or (disk only) a read on the I/O thread first.
+    fn request_summary(&mut self, col: ColumnPos, world: &World) {
+        if self.summary_pending.contains(&col) {
+            return;
+        }
+        let loaded: Option<Vec<Arc<Chunk>>> = self
+            .columns
+            .get(&col)
+            .filter(|c| c.is_loaded())
+            .and_then(|_| {
+                (0..COLUMN_CHUNKS as i32)
+                    .map(|cy| world.chunk_arc(col.chunk(cy)).cloned())
+                    .collect()
+            });
+        let chunks = match loaded {
+            Some(v) => v.try_into().ok(),
+            None => match self.store.lookup(col) {
+                Lookup::Memory { chunks, .. } => Some(chunks),
+                Lookup::Disk => {
+                    if !self.store.can_load() {
+                        return;
+                    }
+                    self.summary_pending.insert(col);
+                    self.next_ticket += 1;
+                    self.store.load(col, SUMMARY_TICKET | self.next_ticket);
+                    return;
+                }
+                Lookup::Generate => None,
+            },
+        };
+        match chunks {
+            Some(chunks) => {
+                self.summary_pending.insert(col);
+                self.extra_jobs.push((
+                    Job::Summary {
+                        col,
+                        epoch: world.epoch(),
+                        chunks,
+                    },
+                    Lane::Bulk,
+                ));
+            }
+            None => {
+                self.summary_failed.insert(col);
+            }
+        }
+    }
+
+    /// Whether every modified column tile `key` samples has a current
+    /// summary (requesting the missing ones), and if so its overrides.
+    fn tile_overrides(&mut self, key: LodKey, world: &World) -> Option<Overrides> {
+        let mut out = Vec::new();
+        let mut wait = false;
+        for col in sampled_columns(key) {
+            if self.summary_failed.contains(&col) {
+                continue;
+            }
+            let loaded = self.columns.get(&col).filter(|c| c.is_loaded());
+            let modified_loaded =
+                loaded.is_some_and(|c| c.modified || world.last_edit_epoch(col) > 0);
+            let stored = self.store.contains(col);
+            if !modified_loaded && !stored {
+                continue;
+            }
+            // A drawn column hides LOD there anyway: no need to wait for it.
+            let drawn = loaded.is_some_and(|c| c.drawn);
+            match self.summaries.get(&col) {
+                Some((e, sum)) if *e >= world.last_edit_epoch(col) || loaded.is_none() => {
+                    out.push((col, sum.clone()))
+                }
+                Some((_, sum)) if drawn => out.push((col, sum.clone())),
+                _ if drawn => {}
+                _ => {
+                    wait = true;
+                    self.request_summary(col, world);
+                }
+            }
+        }
+        (!wait).then(|| out.into())
+    }
+
+    /// Requests missing wanted LOD tiles (after full detail).
+    fn schedule_lod(
+        &mut self,
+        world: &World,
+        view: &StreamView,
+        sink: &mut impl MeshSink,
+        jobs: &mut Vec<(Job, Lane)>,
+    ) {
+        if self.lod.levels() == 0 {
+            return;
+        }
+        let cams = Self::lod_cams(view);
+        let near = (self.cfg.radius as i32 + 2) * CHUNK_SIZE;
+        // Overrides are computed while scanning (it may request summaries).
+        let mut overrides: FxHashMap<LodKey, Overrides> = FxHashMap::default();
+        let mut lod = std::mem::replace(&mut self.lod, LodRings::empty(self.cfg.radius, 1));
+        let requests = lod.schedule(
+            &cams,
+            near,
+            &mut |key| match self.tile_overrides(key, world) {
+                Some(o) => {
+                    overrides.insert(key, o);
+                    true
+                }
+                None => false,
+            },
+            sink,
+        );
+        self.lod = lod;
+        let opts = MeshOpts {
+            fancy_leaves: false,
+            ..world.mesh_opts()
+        };
+        for r in requests {
+            let lane = if r.urgent {
+                Lane::Interactive
+            } else {
+                Lane::Bulk
+            };
+            jobs.push((
+                Job::Lod(LodJob {
+                    ticket: r.ticket,
+                    key: r.key,
+                    source: self.source.clone(),
+                    overrides: overrides
+                        .remove(&r.key)
+                        .unwrap_or_else(|| Vec::new().into()),
+                    opts,
+                }),
+                lane,
+            ));
+        }
     }
 
     /// Submits candidate `i` of this frame's scan: captures its job into
@@ -1802,6 +2585,25 @@ impl Streamer {
                 } => {
                     self.load_samples.push(micros);
                     self.store.load_done(col, result.as_ref().map(|_| ()));
+                    if ticket & SUMMARY_TICKET != 0 {
+                        // A read for a LOD summary, not a load.
+                        match result {
+                            Ok(chunks) => self.extra_jobs.push((
+                                Job::Summary {
+                                    col,
+                                    epoch: 0,
+                                    chunks,
+                                },
+                                Lane::Bulk,
+                            )),
+                            Err(_) => {
+                                self.summary_pending.remove(&col);
+                                self.summary_failed.insert(col);
+                            }
+                        }
+                        self.idle = false;
+                        continue;
+                    }
                     let current = self
                         .columns
                         .get(&col)
@@ -1916,6 +2718,11 @@ impl Streamer {
             self.unload(col, world, sink);
         }
         self.pool.retain_queued(|_| false);
+        self.lod.clear(sink);
+        self.retiring.clear();
+        self.summary_pending.clear();
+        self.summary_jobs = 0;
+        self.extra_jobs.clear();
         self.ready_columns.clear();
         self.ready_meshes.clear();
         self.ready_lights.clear();
@@ -1939,15 +2746,20 @@ impl Streamer {
 
     fn update_stats(&mut self, world: &World) {
         let s = &mut self.stats;
-        s.loaded_columns = self.columns.values().filter(|c| c.is_loaded()).count();
-        s.lit_columns = self.columns.values().filter(|c| has_light(c.light)).count();
-        s.light_jobs = self
-            .columns
-            .values()
-            .filter(|c| matches!(c.light, LightState::InFlight | LightState::StaleInFlight))
-            .count();
+        // One pass over the columns (this runs every frame).
+        let (mut loaded, mut lit, mut light_jobs, mut dense) = (0, 0, 0, 0);
+        for c in self.columns.values() {
+            loaded += c.is_loaded() as usize;
+            lit += has_light(c.light) as usize;
+            light_jobs +=
+                matches!(c.light, LightState::InFlight | LightState::StaleInFlight) as usize;
+            dense += c.dense as usize;
+        }
+        s.loaded_columns = loaded;
+        s.lit_columns = lit;
+        s.light_jobs = light_jobs;
         s.loaded_chunks = s.loaded_columns * COLUMN_CHUNKS;
-        s.dense_chunks = self.columns.values().map(|c| c.dense as usize).sum();
+        s.dense_chunks = dense;
         s.in_flight = self.pool.in_flight();
         s.ready = self.ready_columns.len() + self.ready_meshes.len() + self.ready_lights.len();
         s.busy_ns = self.pool.busy_ns_total();
@@ -2051,12 +2863,55 @@ mod tests {
         }
     }
 
-    /// Records meshes with the same epoch rule as `ChunkStore`.
+    /// [`TestGen`] with a LOD sampler: flat cells at the column's base
+    /// height (enough for the ring and ownership logic).
+    struct LodTestGen;
+    impl ColumnSource for LodTestGen {
+        fn generate_column(&self, col: ColumnPos, s: &mut GenScratch) -> GeneratedColumn {
+            TestGen.generate_column(col, s)
+        }
+        fn has_lod(&self) -> bool {
+            true
+        }
+        fn lod_grid(
+            &self,
+            key: LodKey,
+            overrides: &Overrides,
+        ) -> Option<crate::lod::sample::LodGrid> {
+            let _ = overrides;
+            let side = crate::lod::sample::SIDE;
+            let samples = (0..side * side)
+                .map(|k| {
+                    let (i, j) = ((k % side) as i32 - 1, (k / side) as i32 - 1);
+                    let p = key.origin() + IVec2::new(i, j) * key.cell();
+                    let col = ColumnPos::of_block(p.x, p.y);
+                    let h = 36 + (col.0.x * 3 + col.0.y * 5).rem_euclid(7);
+                    crate::lod::sample::LodSample {
+                        h: h as u8,
+                        soil: [Block::Stone; 4],
+                        body: Block::Stone,
+                        canopy: None,
+                        trunk: None,
+                        water_top: 0,
+                    }
+                })
+                .collect();
+            Some(crate::lod::sample::LodGrid { key, samples })
+        }
+    }
+
+    /// Records meshes with the same epoch rule as `ChunkStore`, and LOD
+    /// tiles with their tickets and owner masks.
     #[derive(Default)]
     struct Sink {
         meshes: FxHashMap<ChunkPos, ChunkMesh>,
         epochs: FxHashMap<ChunkPos, u64>,
         upserts: u64,
+        /// (ticket, owner mask) per resident tile, and fade codes.
+        tiles: FxHashMap<LodKey, (u64, u8)>,
+        fades: FxHashMap<LodKey, [u8; 4]>,
+        /// Columns not plainly shown.
+        columns: FxHashMap<ColumnPos, ColumnDraw>,
     }
     impl MeshSink for Sink {
         fn upsert(&mut self, m: &ChunkMesh) -> Upsert {
@@ -2077,6 +2932,251 @@ mod tests {
             self.meshes.remove(&pos);
             self.epochs.remove(&pos);
         }
+        fn upsert_lod(&mut self, m: &LodMesh) -> Upsert {
+            if self.tiles.get(&m.key).is_some_and(|t| m.ticket < t.0) {
+                return Upsert::Stale;
+            }
+            self.tiles.insert(m.key, (m.ticket, 0));
+            Upsert::Applied
+        }
+        fn remove_lod(&mut self, key: LodKey) {
+            assert!(self.tiles.remove(&key).is_some(), "removing absent {key:?}");
+            self.fades.remove(&key);
+        }
+        fn set_lod_draw(&mut self, key: LodKey, state: DrawState) {
+            assert_eq!(state.packed_fades() == 0, state.fades == [0; 4]);
+            self.tiles.get_mut(&key).expect("resident").1 = state.owned;
+            self.fades.insert(key, state.fades);
+        }
+        fn set_column_draw(&mut self, col: ColumnPos, state: ColumnDraw) {
+            if state == ColumnDraw::SHOWN {
+                self.columns.remove(&col);
+            } else {
+                self.columns.insert(col, state);
+            }
+        }
+    }
+
+    fn lod_streamer(r: u32, workers: usize, levels: u8, sink: &mut Sink) -> Streamer {
+        let mut s = Streamer::new(StreamConfig::new(r, workers), Arc::new(LodTestGen), workers);
+        s.set_lod_levels(levels, sink);
+        s
+    }
+
+    /// The column's chunks are all shown (or empty) in the sink.
+    fn shown_column(s: &Streamer, col: ColumnPos) -> bool {
+        s.columns.get(&col).is_some_and(|c| c.drawn)
+    }
+
+    /// After a settle with LOD: every wanted tile of every level is resident,
+    /// owner masks follow the coverage rule, no ground within the LOD fog
+    /// end is uncovered, and full-detail columns beyond R handed over.
+    fn assert_lod_settled(s: &Streamer, sink: &Sink, view: &StreamView) {
+        assert!(s.is_settled());
+        let levels = s.lod_levels();
+        let r = crate::lod::ring_tiles(s.cfg.radius);
+        let cams = camera_tiles(view.cam_block.x, view.cam_block.z);
+        for level in 1..=levels {
+            let c = cams[level as usize - 1];
+            for d in crate::lod::ring_offsets(r) {
+                if crate::lod::wanted(level, d.length_squared(), r) {
+                    let k = LodKey::new(level, c.x + d.x, c.z + d.y);
+                    assert!(sink.tiles.contains_key(&k), "missing {k:?}");
+                }
+            }
+        }
+        struct In<'a>(&'a Streamer, &'a Sink);
+        impl crate::lod::coverage::CoverageInput for In<'_> {
+            fn drawn(&self, col: ColumnPos) -> bool {
+                shown_column(self.0, col)
+            }
+            fn ready(&self, key: LodKey) -> bool {
+                self.1.tiles.contains_key(&key)
+            }
+        }
+        for (&k, &(_, mask)) in &sink.tiles {
+            assert_eq!(
+                mask,
+                crate::lod::coverage::owner_mask(&In(s, sink), k),
+                "{k:?}"
+            );
+        }
+        let end = crate::lod::lod_fog_end(s.cfg.radius, levels);
+        if let Some(d) = s.nearest_hole_all_around(view) {
+            assert!(d >= end, "hole at {d} inside the fog end {end}");
+        }
+        // Settled: no fade anywhere; hidden columns are exactly the loaded,
+        // not drawn ones under a ready level-1 tile.
+        assert!(sink.fades.values().all(|f| *f == [0; 4]));
+        for (col, st) in &sink.columns {
+            assert_eq!(st.fade, 0, "{col:?} still fading");
+            assert!(!st.shown);
+            assert!(!shown_column(s, *col), "{col:?} drawn but hidden");
+        }
+        // Columns beyond R show no chunk meshes (LOD has them).
+        let r2 = (s.cfg.radius * s.cfg.radius) as i32;
+        for pos in sink.meshes.keys() {
+            let col = ColumnPos::of_chunk(*pos);
+            assert!(
+                (col.0 - view.column().0).length_squared() <= r2,
+                "{pos:?} beyond R"
+            );
+        }
+    }
+
+    #[test]
+    fn lod_rings_settle_and_cover() {
+        let mut sink = Sink::default();
+        let mut s = lod_streamer(4, 3, 2, &mut sink);
+        let mut w = World::streamed();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        assert_lod_settled(&s, &sink, &view);
+        assert_consistent(&s, &w, &sink, &view);
+        // Full-detail columns own their ground: their level-1 quadrants
+        // are not drawn.
+        let k = LodKey::containing(1, 16, 16);
+        assert_eq!(
+            sink.tiles[&k].1, 0,
+            "the camera's L1 tile is under full detail"
+        );
+        // Lowering drops the coarser level at once; raising brings it back.
+        s.set_lod_levels(1, &mut sink);
+        assert!(sink.tiles.keys().all(|k| k.level == 1));
+        s.set_lod_levels(2, &mut sink);
+        s.settle(&mut w, &view, &mut sink);
+        assert_lod_settled(&s, &sink, &view);
+        // Off: no tiles, the Phase 5b disc.
+        s.set_lod_levels(0, &mut sink);
+        s.settle(&mut w, &view, &mut sink);
+        assert!(sink.tiles.is_empty());
+        assert_eq!(s.nearest_hole_all_around(&view), None);
+    }
+
+    /// Moving hands columns beyond R to LOD (their meshes go only once the
+    /// level-1 tile is there) and retires tiles past `keep`; a teleport
+    /// never leaves the streamer waiting for tiles nothing wants.
+    #[test]
+    fn lod_follows_the_camera_and_teleports() {
+        let mut sink = Sink::default();
+        let mut s = lod_streamer(4, 3, 2, &mut sink);
+        let mut w = World::streamed();
+        let mut x = 16.0;
+        s.settle(&mut w, &view_at(x, 16.0, 0.0), &mut sink);
+        for _ in 0..12 {
+            x += 48.0;
+            let view = view_at(x, 16.0, 0.0);
+            for _ in 0..3 {
+                s.tick(&mut w, &view, &mut sink);
+            }
+            // Never a hole near the camera while moving: anything uncovered
+            // is beyond the full-detail disc.
+            if let Some(d) = s.nearest_hole_all_around(&view) {
+                assert!(d > 32.0, "hole {d} blocks away at x {x}");
+            }
+        }
+        let view = view_at(x, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        assert_lod_settled(&s, &sink, &view);
+        let far = view_at(x + 50_000.0, -30_000.0, 1.0);
+        s.settle(&mut w, &far, &mut sink);
+        assert_lod_settled(&s, &sink, &far);
+    }
+
+    /// A fade-in and a fade-out of the same age keep complementary pixel
+    /// sets over an 8×8 tile of the shader's noise (mirrored here), and
+    /// fades start nearly invisible and end nearly complete.
+    #[test]
+    fn fades_complementary() {
+        let ign = |x: f32, y: f32| {
+            let v = 52.982_918_f32 * (0.067_110_56_f32 * x + 0.005_837_15_f32 * y).fract();
+            v.fract()
+        };
+        let kept = |code: u8, n: f32| {
+            if code == 0 {
+                true
+            } else if code < 128 {
+                n < code as f32 / 128.0
+            } else {
+                n >= (code - 128) as f32 / 128.0
+            }
+        };
+        for step in 0..=20 {
+            let age = FADE_SECONDS * step as f32 / 20.0;
+            let (i, o) = (fade_code(true, age), fade_code(false, age));
+            let mut n_in = 0;
+            for y in 0..8 {
+                for x in 0..8 {
+                    let n = ign(x as f32 + 0.5, y as f32 + 0.5);
+                    assert_ne!(kept(i, n), kept(o, n), "age {age} pixel {x},{y}");
+                    n_in += kept(i, n) as u32;
+                }
+            }
+            if step == 0 {
+                assert!(n_in <= 2);
+            }
+            if step == 20 {
+                assert!(n_in >= 62);
+            }
+        }
+        // The shader's noise and test are the ones mirrored above.
+        let src = include_str!("shader.wgsl");
+        assert!(
+            src.contains(
+                "return fract(52.9829189 * fract(dot(xy, vec2(0.06711056, 0.00583715))));"
+            )
+        );
+        assert!(src.contains("return n >= f32(code) / 128.0;"));
+        assert!(src.contains("return n < f32(code - 128u) / 128.0;"));
+    }
+
+    /// Fades run on wall time between ticks and complete in a settle; a
+    /// column completing under a ready level-1 tile fades in while the
+    /// quadrant fades out.
+    #[test]
+    fn handovers_cross_fade_and_settle_completes_them() {
+        let mut sink = Sink::default();
+        let mut s = lod_streamer(4, 2, 1, &mut sink);
+        let mut w = World::streamed();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        // Fly a few columns: new disc columns complete under ready tiles.
+        let next = view_at(16.0 + 32.0 * 3.0, 16.0, 0.0);
+        let mut seen_fade = false;
+        for _ in 0..200 {
+            s.tick(&mut w, &next, &mut sink);
+            seen_fade |= sink.columns.values().any(|c| c.fade != 0)
+                || sink.fades.values().any(|f| *f != [0; 4]);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(seen_fade, "no cross-fade while moving");
+        s.settle(&mut w, &next, &mut sink);
+        assert_lod_settled(&s, &sink, &next);
+    }
+
+    /// An edit keeps its column drawn (LOD never takes over a remeshing
+    /// column), and an edited column handed to LOD gets a summary.
+    #[test]
+    fn edits_keep_drawn_and_summarise() {
+        let mut sink = Sink::default();
+        let mut s = lod_streamer(4, 2, 1, &mut sink);
+        let mut w = World::streamed();
+        let view = view_at(16.0, 16.0, 0.0);
+        s.settle(&mut w, &view, &mut sink);
+        let p = IVec3::new(20, 45, 20);
+        let d = w.set_block(p, Block::Stone).unwrap();
+        s.apply_edit(&mut w, &[rec(p, &d)], d.as_slice(), &mut sink);
+        let col = ColumnPos::of_block(20, 20);
+        assert!(shown_column(&s, col));
+        // Walk away: the edited column leaves R and is summarised before
+        // its level-1 tile takes over.
+        let away = view_at(16.0 + 32.0 * 7.0, 16.0, 0.0);
+        s.settle(&mut w, &away, &mut sink);
+        assert_lod_settled(&s, &sink, &away);
+        assert!(
+            s.summaries.contains_key(&col),
+            "summary of the edited column"
+        );
     }
 
     fn view_at(x: f64, z: f64, yaw: f32) -> StreamView {
@@ -2124,6 +3224,18 @@ mod tests {
             columns_within(26) as u64 * QUADS_PER_COLUMN_EST
         );
         assert!(columns_within(26) < columns_within(24 + UNLOAD_MARGIN));
+    }
+
+    /// The LOD share covers the wanted tiles plus half the keep band
+    /// (R 12, 3 levels: 441 / 396 / 396 wanted, 613 / 604 / 604 kept).
+    #[test]
+    fn lod_quad_reservation() {
+        assert_eq!(reserve_quads_with_lod(12, 0), reserve_quads_for(12));
+        let lod = reserve_quads_with_lod(12, 3) - reserve_quads_for(12);
+        let e = LOD_QUADS_PER_TILE_EST;
+        assert_eq!(lod, 527 * e[0] + 500 * e[1] + 500 * e[2]);
+        // Above the 3.94 M LOD quads a 200 b/s fly-through held.
+        assert!(lod > 4_200_000, "{lod}");
     }
 
     #[test]
@@ -2719,7 +3831,7 @@ mod tests {
             &mut w,
             MeshOpts {
                 fancy_leaves: false,
-                ao: true,
+                ..MeshOpts::default()
             },
         );
         s.settle(&mut w, &view, &mut sink);
@@ -2759,6 +3871,42 @@ mod tests {
         // Consistent right away, without another tick.
         assert_consistent(&s, &w, &sink, &view);
         assert_eq!(s.stats().last_edit_chunks, n);
+    }
+
+    /// The parallel edit mesher upserts the same meshes, in the same order,
+    /// as serial meshing (`VOXEN_SYNC_MESH=0`).
+    #[test]
+    fn apply_edit_parallel_matches_serial() {
+        let run = |helpers: usize| {
+            let (mut s, mut w, mut sink, _) = settled(2);
+            s.set_sync_mesher(SyncMesher::new(helpers));
+            let mut log = Vec::new();
+            for (i, p) in [
+                IVec3::new(31, 40, 32),
+                IVec3::new(0, 41, 31),
+                IVec3::new(64, 39, 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let b = if i % 2 == 0 {
+                    Block::Glowstone
+                } else {
+                    Block::Air
+                };
+                let dirty = w.set_block(p, b).unwrap();
+                s.apply_edit(&mut w, &[rec(p, &dirty)], dirty.as_slice(), &mut sink);
+                let mut shown: Vec<_> = sink
+                    .meshes
+                    .iter()
+                    .map(|(p, m)| (*p, m.quads.clone()))
+                    .collect();
+                shown.sort_unstable_by_key(|(p, _)| *p);
+                log.push((sink.upserts, shown));
+            }
+            log
+        };
+        assert!(run(0) == run(4));
     }
 
     /// A background result in flight for an edited chunk loses to the

@@ -17,7 +17,7 @@ use crate::chunk::{CHUNK_SIZE, CHUNK_VOLUME, local_index};
 use crate::noise::{Layer, hash32};
 
 /// Candidate cell size in blocks.
-const CELL: i32 = 5;
+pub(crate) const CELL: i32 = 5;
 /// Leaves reach this far from the trunk horizontally.
 pub const REACH: i32 = 2;
 
@@ -50,6 +50,13 @@ pub fn grows(g: &Generator, cand: &Candidate, c: &ColumnInfo) -> bool {
         && c.h > SEA_LEVEL
         && c.slope <= 2
         && !cave_at(g, cand.trunk.x, c.h, cand.trunk.y, c)
+}
+
+/// [`grows`] without the cave test: the far-terrain LOD's tree rule (a cave
+/// opening right under a trunk is invisible at that distance, and the test
+/// needs 3D noise).
+pub fn grows_on_surface(cand: &Candidate, c: &ColumnInfo) -> bool {
+    cand.roll < c.tree_prob as u32 && c.h > SEA_LEVEL && c.slope <= 2
 }
 
 /// Every voxel of a tree whose trunk column has surface `h`, in placement

@@ -72,6 +72,29 @@ pub struct DebugInfo {
     pub display: (u32, u32),
     pub hz: f64,
     pub ui_scale: u32,
+    /// Phase 6a: visible faces and quads of the chunks in view (merge
+    /// ratio), LOD levels, resident tiles per level and their quads, the
+    /// fog end, and the draw path with its draw or meshlet count.
+    pub view_faces: u64,
+    pub view_quads: u64,
+    pub lod_levels: u8,
+    pub lod_tiles: [u32; 4],
+    pub lod_quads: u64,
+    pub fog_end: f32,
+    pub draw_path: &'static str,
+    pub draws: u32,
+    pub meshlets: u32,
+}
+
+/// `1234567` → "1.2M", `61234` → "61k".
+fn short(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 10_000 {
+        format!("{}k", n / 1000)
+    } else {
+        n.to_string()
+    }
 }
 
 /// What the HUD shows this frame.
@@ -317,7 +340,7 @@ impl Hud {
         }
 
         let r = &mut self.right;
-        r.resize(4, String::new());
+        r.resize(7, String::new());
         for s in r.iter_mut() {
             s.clear();
         }
@@ -337,6 +360,34 @@ impl Hud {
             "Streaming: lit {} / loaded {}, light jobs {}",
             d.lit_columns, d.columns, d.light_jobs
         );
+        let ratio = d.view_faces as f64 / d.view_quads.max(1) as f64;
+        let _ = write!(
+            r[4],
+            "Mesh: {ratio:.2}x merged ({} quads in view)",
+            short(d.view_quads)
+        );
+        if d.lod_levels == 0 {
+            let _ = write!(r[5], "LOD: off, fog {:.0}", d.fog_end);
+        } else {
+            // Short enough to clear the frame graph at 4:3 and 16:9.
+            let _ = write!(
+                r[5],
+                "LOD: {} lv, {} tiles, {} quads, fog {:.0}",
+                d.lod_levels,
+                d.lod_tiles.iter().sum::<u32>(),
+                short(d.lod_quads),
+                d.fog_end
+            );
+        }
+        if d.draw_path == "gpu" {
+            let _ = write!(
+                r[6],
+                "Draw: gpu, 1 opaque draw, {} meshlets",
+                short(d.meshlets as u64)
+            );
+        } else {
+            let _ = write!(r[6], "Draw: {}, {} draws", d.draw_path, d.draws);
+        }
         self.left_w.clear();
         self.left_w
             .extend(self.left[..n].iter().map(|s| panel_width(s)));

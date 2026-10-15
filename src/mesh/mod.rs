@@ -9,14 +9,27 @@
 //! 0fps vertex ambient occlusion, with the quad diagonal flipped toward the
 //! brighter corners, and a cutout range for fancy leaves
 //! (`docs/design/phase5a-lighting.md` §8).
+//!
+//! Phase 6a meshes with row bitmasks and merges coplanar faces whose packed
+//! attributes (texture, flags, per-corner AO, light and water depth) are
+//! identical and uniform along the merge direction, so merged output shades
+//! exactly like per-face output ([`greedy`],
+//! `docs/design/phase6a-performance.md` §3).
+
+pub mod greedy;
+#[cfg(test)]
+pub mod reference;
 
 use std::time::{Duration, Instant};
 
 use glam::UVec3;
 
+use greedy::{FLAG_U, FLAG_V, Masks, SliceGrid, merge_slice, transpose32};
+
 use crate::block::{Block, Face, RenderLayer};
 use crate::chunk::{CHUNK_SIZE, CHUNK_VOLUME, ChunkPos};
 use crate::light::MAX_LEVEL;
+use crate::meshlet::{FACE_ANY, MeshletClass, MeshletLocal, MeshletRange, build_meshlets};
 use crate::parallel::par_map;
 use crate::settings::MeshOpts;
 use crate::texture::Tex;
@@ -124,20 +137,16 @@ pub const AO_NONE: u8 = 3;
 pub const SKY_FULL: u8 = 4 * MAX_LEVEL;
 
 impl Quad {
+    /// Packs a quad. `pos.y` may reach 255 (LOD tiles: bits 5-7 go to word
+    /// 0 bits 29-31); chunk quads stay below 32.
     pub fn pack(d: &QuadDesc) -> Quad {
-        debug_assert!(d.pos.max_element() < 32);
+        debug_assert!(d.pos.x < 32 && d.pos.z < 32 && d.pos.y < 256);
         debug_assert!((1..=32).contains(&d.w) && (1..=32).contains(&d.h));
         debug_assert!(d.layer < 1 << 16);
         debug_assert!(d.ao.iter().all(|&a| a < 4));
         debug_assert!(d.sky.iter().chain(&d.block).all(|&l| l <= SKY_FULL));
         debug_assert!(d.depth.iter().all(|&v| v <= MAX_WATER_DEPTH));
-        let w0 = d.pos.x
-            | d.pos.y << 5
-            | d.pos.z << 10
-            | (d.w - 1) << 15
-            | (d.h - 1) << 20
-            | (d.face as u32) << 25
-            | (d.flip as u32) << 28;
+        let w0 = pack_w0(d.pos, d.w, d.h, d.face, d.flip);
         let mut w2 = 0;
         let mut w3 = 0;
         for k in 0..4 {
@@ -161,7 +170,11 @@ impl Quad {
         let bits = |v: u32, shift: u32, n: u32| (v >> shift) & ((1 << n) - 1);
         let level = |hi: u32, frac: u32| (bits(w3, hi, 4) * 4 + bits(w2, frac, 2)) as u8;
         QuadDesc {
-            pos: UVec3::new(bits(w0, 0, 5), bits(w0, 5, 5), bits(w0, 10, 5)),
+            pos: UVec3::new(
+                bits(w0, 0, 5),
+                bits(w0, 5, 5) | bits(w0, 29, 3) << 5,
+                bits(w0, 10, 5),
+            ),
             w: bits(w0, 15, 5) + 1,
             h: bits(w0, 20, 5) + 1,
             face: Face::from_index(bits(w0, 25, 3) as usize),
@@ -182,21 +195,54 @@ impl Quad {
     }
 }
 
-/// What a Phase 6 greedy mesher must compare before merging two faces:
-/// texture, water lowering, emission, every corner's AO and light (with
-/// fractions) and water depth (so merged water keeps its shore gradient). The flip follows from these, so it isn't part of the key.
-/// With AO off (`MeshOpts::ao`) every corner is [`AO_NONE`], so AO never
-/// splits a merge.
-#[allow(dead_code, reason = "Phase 6 greedy meshing hook; pinned by a test")]
-pub fn merge_key(d: &QuadDesc) -> u128 {
-    let mut k = d.layer as u128 | (d.lowered as u128) << 16 | (d.emissive as u128) << 73;
-    for c in 0..4 {
-        k |= (d.ao[c] as u128) << (17 + 2 * c);
-        k |= (d.sky[c] as u128) << (25 + 6 * c);
-        k |= (d.block[c] as u128) << (49 + 6 * c);
-        k |= (d.depth[c] as u128) << (74 + 3 * c);
-    }
-    k
+/// Word 0 of a quad: position (y bits 5-7 in bits 29-31), extent, face,
+/// flip. Words 1-3 are the attributes ([`attr_key`]).
+#[inline]
+pub fn pack_w0(pos: UVec3, w: u32, h: u32, face: Face, flip: bool) -> u32 {
+    debug_assert!((1..=32).contains(&w) && (1..=32).contains(&h));
+    (pos.x & 31)
+        | (pos.y & 31) << 5
+        | (pos.z & 31) << 10
+        | (w - 1) << 15
+        | (h - 1) << 20
+        | (face as u32) << 25
+        | (flip as u32) << 28
+        | (pos.y >> 5) << 29
+}
+
+/// What two faces must share to merge: the packed words 1-3 of the unit
+/// quad (texture layer, lowered/emissive flags, the 4 corners' water depth,
+/// AO and light with fractions). Equal words ⇔ equal shading inputs; the
+/// flip follows from them. With AO off every corner is [`AO_NONE`], so AO
+/// never splits a merge.
+#[inline]
+pub fn attr_key(q: Quad) -> [u32; 3] {
+    [q.0[1], q.0[2], q.0[3]]
+}
+
+/// Merge permissions of a unit face ([`greedy::FLAG_U`],
+/// [`greedy::FLAG_V`]): every channel (AO, sky, block, depth) is constant
+/// along u (c0 = c1, c3 = c2), and along v (c0 = c3, c1 = c2).
+pub fn uniformity_flags(d: &QuadDesc) -> u8 {
+    let chans = [d.ao, d.sky, d.block, d.depth];
+    let u = chans.iter().all(|c| c[0] == c[1] && c[3] == c[2]);
+    let v = chans.iter().all(|c| c[0] == c[3] && c[1] == c[2]);
+    ((u as u8) * FLAG_U) | ((v as u8) * FLAG_V)
+}
+
+/// Mesher flag bits beside [`greedy::FLAG_U`]/[`greedy::FLAG_V`]: the
+/// output list (0 opaque, 1 cutout, 2 translucent) and the unit face's flip.
+const DEST_SHIFT: u8 = 2;
+const DEST_CUTOUT: u8 = 1;
+const DEST_TRANSLUCENT: u8 = 2;
+const FLAG_FLIP: u8 = 1 << 4;
+
+/// A quad with no light at any corner (sky = block = 0 at all four; word 3
+/// holds the integer levels, word 2 bits 8-23 the fractions): the share of
+/// such quads sizes cave/occlusion culling (`dark_share` in the bench).
+#[inline]
+pub fn is_dark(q: Quad) -> bool {
+    q.0[3] == 0 && (q.0[2] >> 8) & 0xFFFF == 0
 }
 
 /// Upper bound on quads per chunk; sizes the shared index buffer.
@@ -233,6 +279,14 @@ pub struct ChunkMesh {
     /// for f in 0..6; cutout quads are `face_ranges[6]..face_ranges[7]`,
     /// translucent ones `face_ranges[7]..face_ranges[8]`.
     pub face_ranges: [u32; 9],
+    /// Visible faces before merging, per output (opaque, cutout,
+    /// translucent): the merge ratio without a second mesh.
+    pub unit_faces: [u32; 3],
+    /// Opaque quads with no light at any corner ([`is_dark`]).
+    pub dark_quads: u32,
+    /// The opaque face ranges and the cutout range cut into meshlets
+    /// (GPU-driven culling).
+    pub meshlets: Vec<MeshletLocal>,
 }
 
 impl ChunkMesh {
@@ -243,7 +297,15 @@ impl ChunkMesh {
             epoch,
             quads: Vec::new(),
             face_ranges: [0; 9],
+            unit_faces: [0; 3],
+            dark_quads: 0,
+            meshlets: Vec::new(),
         }
+    }
+
+    /// Opaque quads (all six face ranges).
+    pub fn opaque_quads(&self) -> u32 {
+        self.face_ranges[CUTOUT]
     }
 
     pub fn cutout_quads(&self) -> u32 {
@@ -257,11 +319,28 @@ impl ChunkMesh {
 
 /// Output buffers reused between `mesh_chunk` calls to avoid reallocating on
 /// every remesh.
-#[derive(Default)]
 pub struct MeshScratch {
     per_face: [Vec<Quad>; 6],
     cutout: Vec<Quad>,
     translucent: Vec<Quad>,
+    masks: Masks,
+    /// Visible-face rows per face: `[f · 1024 + y · 32 + z]` holds x bits;
+    /// ±X rows are transposed to `[f · 1024 + y · 32 + x]` holding z bits.
+    vis: Box<[u32]>,
+    grid: Box<SliceGrid>,
+}
+
+impl Default for MeshScratch {
+    fn default() -> Self {
+        Self {
+            per_face: Default::default(),
+            cutout: Vec::new(),
+            translucent: Vec::new(),
+            masks: Masks::default(),
+            vis: vec![0; 6 * 1024].into_boxed_slice(),
+            grid: Box::default(),
+        }
+    }
 }
 
 /// Whether a face of `block` touching `neighbour` should be drawn. The single
@@ -309,7 +388,7 @@ const FACE_DELTA: [isize; 6] = {
 };
 
 /// The face's u (BL→BR) and v (BL→TL) axes as unit block vectors.
-const fn face_uv(f: Face) -> ([i32; 3], [i32; 3]) {
+pub(crate) const fn face_uv(f: Face) -> ([i32; 3], [i32; 3]) {
     let c = f.corners();
     let mut u = [0; 3];
     let mut v = [0; 3];
@@ -323,7 +402,7 @@ const fn face_uv(f: Face) -> ([i32; 3], [i32; 3]) {
 }
 
 /// Signs of (u, v) toward corner k of `Face::corners()`: BL, BR, TR, TL.
-const CORNER_SIGNS: [(i32, i32); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
+pub(crate) const CORNER_SIGNS: [(i32, i32); 4] = [(-1, -1), (1, -1), (1, 1), (-1, 1)];
 
 /// Per face and corner: padded deltas from the face's outer cell C to the
 /// corner's side1 (along u), side2 (along v) and diagonal samples. Built
@@ -424,18 +503,35 @@ fn corner_light(
         if with_ao {
             ao[k] = vertex_ao(AO_OCCLUDER[b1], AO_OCCLUDER[b2], AO_OCCLUDER[bc]);
         }
-        let (o1, o2) = (LIGHT_OPAQUE[b1], LIGHT_OPAQUE[b2]);
-        let l1 = if o1 { lc } else { light[j1] };
-        let l2 = if o2 { lc } else { light[j2] };
-        let ld = if (o1 && o2) || LIGHT_OPAQUE[bc] {
-            lc
-        } else {
-            light[jc]
-        };
-        sky[k] = (lc >> 4) + (l1 >> 4) + (l2 >> 4) + (ld >> 4);
-        block[k] = (lc & 15) + (l1 & 15) + (l2 & 15) + (ld & 15);
+        let sample = |o: bool, j: usize| (!o).then(|| light[j]);
+        (sky[k], block[k]) = smooth_corner(
+            lc,
+            sample(LIGHT_OPAQUE[b1], j1),
+            sample(LIGHT_OPAQUE[b2], j2),
+            sample(LIGHT_OPAQUE[bc], jc),
+        );
     }
     (ao, sky, block)
+}
+
+/// Minecraft's smooth light at one corner from the outer cell C (`lc`) and
+/// the three cells sharing the vertex (sides along u and v, diagonal), as
+/// `sky << 4 | block` levels, `None` = light-opaque. An opaque sample takes
+/// C's light, and so does the diagonal when both sides are opaque (light
+/// can't leak around a corner). Returns the (sky, block) sums in quarter
+/// levels. Shared by chunks and LOD tiles.
+#[inline]
+pub fn smooth_corner(lc: u8, s1: Option<u8>, s2: Option<u8>, d: Option<u8>) -> (u8, u8) {
+    let l1 = s1.unwrap_or(lc);
+    let l2 = s2.unwrap_or(lc);
+    let ld = match (s1, s2, d) {
+        (None, None, _) | (_, _, None) => lc,
+        (_, _, Some(l)) => l,
+    };
+    (
+        (lc >> 4) + (l1 >> 4) + (l2 >> 4) + (ld >> 4),
+        (lc & 15) + (l1 & 15) + (l2 & 15) + (ld & 15),
+    )
 }
 
 /// Water depth of padded cell `i`: consecutive water cells from it straight
@@ -476,106 +572,199 @@ fn corner_depths(blocks: &[Block; PADDED_VOLUME], i: usize) -> [u8; 4] {
     })
 }
 
-/// Builds a chunk's mesh with per-face hidden-surface culling (no merging),
-/// smooth light and AO. Because the input is padded, faces and corners on
-/// chunk borders read the real neighbouring blocks and light.
-pub fn mesh_chunk(input: &MeshInput, scratch: &mut MeshScratch) -> ChunkMesh {
-    for v in &mut scratch.per_face {
-        v.clear();
+/// Chunk coordinates of grid cell (u, v) of slice `s` for face `f`: ±X
+/// slices are x with u = z, v = y; ±Y are y with u = x, v = z; ±Z are z
+/// with u = x, v = y (the quad's u/v axes, so w runs along u, h along v).
+#[inline]
+const fn slice_xyz(f: usize, s: usize, u: usize, v: usize) -> (usize, usize, usize) {
+    match f {
+        0 | 1 => (s, v, u),
+        2 | 3 => (u, s, v),
+        _ => (u, v, s),
     }
-    scratch.cutout.clear();
-    scratch.translucent.clear();
-    let up = FACE_DELTA[Face::PosY.index()];
+}
+
+/// The unit quad of face `face` of the block at padded index `i`, with its
+/// merge flags (uniformity, output list, flip), or `None` for a face with no
+/// texture. The per-face part of meshing (Phase 5b's loop body).
+#[inline]
+fn unit_face(input: &MeshInput, i: usize, face: Face) -> Option<(Quad, u8)> {
     let blocks = &*input.blocks;
     let opts = input.opts;
-    let n = CHUNK_SIZE as u32;
-    for y in 0..n {
-        for z in 0..n {
-            let row = padded_index(1, y as usize + 1, z as usize + 1);
-            for x in 0..n {
-                let i = row + x as usize;
-                let b = blocks[i];
-                if b == Block::Air {
-                    continue;
-                }
-                let layer = b.layer();
-                let water = layer == RenderLayer::Translucent;
-                let cutout = layer == RenderLayer::Cutout && opts.fancy_leaves;
-                // Water with no water above is a surface: lower its top.
-                let lowered = water && blocks[i.wrapping_add_signed(up)] != b;
-                let emission = b.emission();
-                for face in Face::ALL {
-                    let f = face.index();
-                    let neighbour = blocks[i.wrapping_add_signed(FACE_DELTA[f])];
-                    if !face_visible(b, neighbour, opts) {
-                        continue;
-                    }
-                    let Some(mut tex) = b.texture(face) else {
-                        continue;
-                    };
-                    if cutout {
-                        tex = Tex::LeavesCutout;
-                    }
-                    // No AO on liquids, nor when it's switched off: the
-                    // flip then follows the light alone.
-                    let (ao, sky, mut block) = corner_light(input, i, f, !water && opts.ao);
-                    // Shore depth on the surface; other water faces read as
-                    // deep, and other blocks carry none.
-                    let depth = match (water, face) {
-                        (true, Face::PosY) => corner_depths(blocks, i),
-                        (true, _) => [MAX_WATER_DEPTH; 4],
-                        _ => [0; 4],
-                    };
-                    if emission > 0 {
-                        // An emitter's faces are at least as bright as it.
-                        for l in &mut block {
-                            *l = (*l).max(4 * emission);
-                        }
-                    }
-                    let quad = Quad::pack(&QuadDesc {
-                        pos: UVec3::new(x, y, z),
-                        w: 1,
-                        h: 1,
-                        face,
-                        flip: flip_diagonal(ao, sky, block),
-                        layer: tex as u32,
-                        ao,
-                        sky,
-                        block,
-                        lowered,
-                        emissive: emission > 0,
-                        depth,
-                    });
-                    if water {
-                        scratch.translucent.push(quad);
-                    } else if cutout {
-                        scratch.cutout.push(quad);
-                    } else {
-                        scratch.per_face[f].push(quad);
-                    }
-                }
+    let b = blocks[i];
+    let layer = b.layer();
+    let water = layer == RenderLayer::Translucent;
+    let cutout = layer == RenderLayer::Cutout && opts.fancy_leaves;
+    let mut tex = b.texture(face)?;
+    if cutout {
+        tex = Tex::LeavesCutout;
+    }
+    // Water with no water above is a surface: lower its top.
+    let up = FACE_DELTA[Face::PosY.index()];
+    let lowered = water && blocks[i.wrapping_add_signed(up)] != b;
+    let emission = b.emission();
+    // No AO on liquids, nor when it's switched off: the flip then follows
+    // the light alone.
+    let (ao, sky, mut block) = corner_light(input, i, face.index(), !water && opts.ao);
+    // Shore depth on the surface; other water faces read as deep, and
+    // other blocks carry none.
+    let depth = match (water, face) {
+        (true, Face::PosY) => corner_depths(blocks, i),
+        (true, _) => [MAX_WATER_DEPTH; 4],
+        _ => [0; 4],
+    };
+    if emission > 0 {
+        // An emitter's faces are at least as bright as it.
+        for l in &mut block {
+            *l = (*l).max(4 * emission);
+        }
+    }
+    let d = QuadDesc {
+        pos: UVec3::ZERO,
+        w: 1,
+        h: 1,
+        face,
+        flip: flip_diagonal(ao, sky, block),
+        layer: tex as u32,
+        ao,
+        sky,
+        block,
+        lowered,
+        emissive: emission > 0,
+        depth,
+    };
+    let dest = if water {
+        DEST_TRANSLUCENT
+    } else if cutout {
+        DEST_CUTOUT
+    } else {
+        0
+    };
+    // Water never merges in chunks: merged quads leave T-junctions, and the
+    // epsilon that closes their cracks would blend water twice (dark
+    // specks of seabed showed through). Water is ~2% of the quads.
+    let merge = if water { 0 } else { uniformity_flags(&d) };
+    let flags = merge | dest << DEST_SHIFT | if d.flip { FLAG_FLIP } else { 0 };
+    Some((Quad::pack(&d), flags))
+}
+
+/// Builds a chunk's mesh: visible faces from row bitmasks (the
+/// `face_visible` rule, see [`greedy::Masks::visible_row`]), smooth light
+/// and AO per face, then greedy merging of identically shaded faces per
+/// slice (`opts.greedy`; off, every face is its own quad, exactly the
+/// Phase 5b output). Because the input is padded, faces and corners on
+/// chunk borders read the real neighbouring blocks and light. Output order
+/// is fixed: face, slice, then v and u of each quad's first cell.
+pub fn mesh_chunk(input: &MeshInput, scratch: &mut MeshScratch) -> ChunkMesh {
+    let MeshScratch {
+        per_face,
+        cutout,
+        translucent,
+        masks,
+        vis,
+        grid,
+    } = scratch;
+    for v in per_face.iter_mut() {
+        v.clear();
+    }
+    cutout.clear();
+    translucent.clear();
+    let opts = input.opts;
+    let n = CHUNK_SIZE as usize;
+    masks.build(&input.blocks);
+    for f in 0..6 {
+        let rows = &mut vis[f * 1024..(f + 1) * 1024];
+        for y in 0..n {
+            for z in 0..n {
+                rows[y * n + z] = masks.visible_row(opts.fancy_leaves, f, y, z);
+            }
+            if f < 2 {
+                let a: &mut [u32; 32] = (&mut rows[y * n..y * n + n]).try_into().expect("32 rows");
+                transpose32(a);
             }
         }
     }
+    let mut unit_faces = [0u32; 3];
+    for (f, face) in Face::ALL.into_iter().enumerate() {
+        let rows = &vis[f * 1024..(f + 1) * 1024];
+        for s in 0..n {
+            let mut any = 0;
+            for v in 0..n {
+                let r = match f {
+                    2 | 3 => rows[s * n + v],
+                    _ => rows[v * n + s],
+                };
+                grid.rows[v] = r;
+                any |= r;
+            }
+            if any == 0 {
+                continue;
+            }
+            for v in 0..n {
+                let mut bits = grid.rows[v];
+                while bits != 0 {
+                    let u = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let (x, y, z) = slice_xyz(f, s, u, v);
+                    match unit_face(input, padded_index(x + 1, y + 1, z + 1), face) {
+                        Some((q, flags)) => {
+                            grid.keys[v][u] = attr_key(q);
+                            grid.flags[v][u] = flags;
+                            unit_faces[(flags >> DEST_SHIFT & 3) as usize] += 1;
+                        }
+                        None => grid.rows[v] &= !(1 << u),
+                    }
+                }
+            }
+            merge_slice(grid, n, opts.greedy, 0, 0, &mut |u, v, w, h, key, flags| {
+                let (x, y, z) = slice_xyz(f, s, u as usize, v as usize);
+                let flip = flags & FLAG_FLIP != 0;
+                debug_assert!(!flip || (w == 1 && h == 1), "a flipped face never merges");
+                let w0 = pack_w0(UVec3::new(x as u32, y as u32, z as u32), w, h, face, flip);
+                let q = Quad([w0, key[0], key[1], key[2]]);
+                match flags >> DEST_SHIFT & 3 {
+                    DEST_TRANSLUCENT => translucent.push(q),
+                    DEST_CUTOUT => cutout.push(q),
+                    _ => per_face[f].push(q),
+                }
+            });
+        }
+    }
 
-    let total = scratch.per_face.iter().map(Vec::len).sum::<usize>()
-        + scratch.cutout.len()
-        + scratch.translucent.len();
+    let total = per_face.iter().map(Vec::len).sum::<usize>() + cutout.len() + translucent.len();
     let mut quads = Vec::with_capacity(total);
     let mut face_ranges = [0u32; 9];
-    for (f, v) in scratch.per_face.iter().enumerate() {
+    let mut dark_quads = 0;
+    for (f, v) in per_face.iter().enumerate() {
+        dark_quads += v.iter().filter(|q| is_dark(**q)).count() as u32;
         quads.extend_from_slice(v);
         face_ranges[f + 1] = quads.len() as u32;
     }
-    quads.extend_from_slice(&scratch.cutout);
+    quads.extend_from_slice(cutout);
     face_ranges[CUTOUT + 1] = quads.len() as u32;
-    quads.extend_from_slice(&scratch.translucent);
+    quads.extend_from_slice(translucent);
     face_ranges[TRANSLUCENT + 1] = quads.len() as u32;
+    // The opaque face ranges, then the cutout leaves (mixed faces: no
+    // face test). Water stays on the CPU's sorted, blended list.
+    let ranges: [MeshletRange; 7] = std::array::from_fn(|f| MeshletRange {
+        quads: face_ranges[f]..face_ranges[f + 1],
+        face: if f < 6 { f as u8 } else { FACE_ANY },
+        quadrant: 0,
+        class: if f < 6 {
+            MeshletClass::Opaque
+        } else {
+            MeshletClass::Cutout
+        },
+    });
+    let meshlets = build_meshlets(&quads, &ranges);
     ChunkMesh {
         pos: input.pos,
         epoch: input.epoch,
         quads,
         face_ranges,
+        unit_faces,
+        dark_quads,
+        meshlets,
     }
 }
 
@@ -593,6 +782,12 @@ pub struct MeshStats {
     pub cutout_quads: u64,
     /// Of `quads`, those in the translucent (water) ranges.
     pub translucent_quads: u64,
+    /// Visible faces before merging, per output (opaque, cutout,
+    /// translucent), and the quads of each output.
+    pub unit_faces: [u64; 3],
+    pub quads_by_output: [u64; 3],
+    /// Opaque quads with no light at any corner.
+    pub dark_quads: u64,
 }
 
 /// Snapshots and meshes every chunk of `world` in parallel. Chunks that
@@ -600,10 +795,13 @@ pub struct MeshStats {
 pub fn build_meshes(world: &World) -> (Vec<ChunkMesh>, MeshStats) {
     let start = Instant::now();
     let positions = world.sorted_positions();
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<MeshScratch> = Default::default();
+    }
     let results = par_map(&positions, |&pos| {
         let t = Instant::now();
         let input = world.mesh_input(pos)?;
-        let mesh = mesh_chunk(&input, &mut MeshScratch::default());
+        let mesh = SCRATCH.with_borrow_mut(|s| mesh_chunk(&input, s));
         Some((mesh, t.elapsed()))
     });
     let mut stats = MeshStats {
@@ -617,6 +815,16 @@ pub fn build_meshes(world: &World) -> (Vec<ChunkMesh>, MeshStats) {
             stats.quads += mesh.quads.len() as u64;
             stats.cutout_quads += mesh.cutout_quads() as u64;
             stats.translucent_quads += mesh.translucent_quads() as u64;
+            let by = [
+                mesh.opaque_quads(),
+                mesh.cutout_quads(),
+                mesh.translucent_quads(),
+            ];
+            for (k, n) in by.into_iter().enumerate() {
+                stats.unit_faces[k] += mesh.unit_faces[k] as u64;
+                stats.quads_by_output[k] += n as u64;
+            }
+            stats.dark_quads += mesh.dark_quads as u64;
             meshes.push(mesh);
         }
     }
@@ -639,18 +847,25 @@ mod tests {
     use super::*;
     use crate::chunk::Chunk;
     use glam::IVec3;
+    use rustc_hash::FxHashMap;
 
     const FANCY: MeshOpts = MeshOpts {
         fancy_leaves: true,
         ao: true,
+        greedy: true,
     };
     const FAST: MeshOpts = MeshOpts {
         fancy_leaves: false,
         ao: true,
+        greedy: true,
     };
 
+    /// The per-face (unmerged) mesh: the Phase 5b tests below check face
+    /// rules, light and AO on unit faces; the greedy tests check that merging
+    /// preserves them.
     fn mesh_of(world: &World, pos: ChunkPos) -> ChunkMesh {
-        let input = world.mesh_input(pos).expect("meshable");
+        let mut input = world.mesh_input(pos).expect("meshable");
+        input.opts.greedy = false;
         mesh_chunk(&input, &mut MeshScratch::default())
     }
 
@@ -708,9 +923,10 @@ mod tests {
         assert_eq!((q.0[2] >> 14) & 3, 3, "corner 1 block fraction");
     }
 
-    /// The merge key separates any difference a greedy mesher must respect.
+    /// The attribute key separates any difference a greedy mesher must
+    /// respect, and ignores position, size and flip.
     #[test]
-    fn merge_key_distinguishes_light_fractions() {
+    fn attr_key_distinguishes_light_fractions() {
         let base = QuadDesc {
             pos: UVec3::ZERO,
             w: 1,
@@ -725,8 +941,9 @@ mod tests {
             emissive: false,
             depth: [0; 4],
         };
-        let mut keys = vec![merge_key(&base)];
-        for change in 0..8 {
+        let key = |d: &QuadDesc| attr_key(Quad::pack(d));
+        let mut keys = vec![key(&base)];
+        for change in 0..9 {
             let mut d = base;
             match change {
                 0 => d.sky[2] = 59,
@@ -736,9 +953,10 @@ mod tests {
                 4 => d.lowered = true,
                 5 => d.depth[3] = 7,
                 6 => d.depth[0] = 1,
+                7 => d.emissive = true,
                 _ => d.block[0] = 60,
             }
-            keys.push(merge_key(&d));
+            keys.push(key(&d));
         }
         let mut uniq = keys.clone();
         uniq.sort_unstable();
@@ -746,8 +964,10 @@ mod tests {
         assert_eq!(uniq.len(), keys.len());
         let mut moved = base;
         moved.pos = UVec3::new(3, 4, 5);
+        moved.w = 7;
+        moved.h = 2;
         moved.flip = true;
-        assert_eq!(merge_key(&moved), keys[0], "position and flip don't matter");
+        assert_eq!(key(&moved), keys[0], "position, size and flip don't matter");
     }
 
     /// Shore depth: a 1-deep strip of water on sand reaches 0 at the sand
@@ -1009,7 +1229,7 @@ mod tests {
             }
         }
         // The shader decodes the same bit.
-        let src = include_str!("shader.wgsl");
+        let src = include_str!("../shader.wgsl");
         assert!(src.contains("extractBits(q.y, 16u, 1u)"));
     }
 
@@ -1127,7 +1347,7 @@ mod tests {
     /// parse them out of the WGSL source and compare.
     #[test]
     fn shader_tables_match_face_data() {
-        let src = include_str!("shader.wgsl");
+        let src = include_str!("../shader.wgsl");
         let numbers = |name: &str| -> Vec<f32> {
             let start = src.find(&format!("const {name} =")).expect(name);
             let body = &src[start..];
@@ -1146,28 +1366,24 @@ mod tests {
         assert_eq!(numbers("SHADE"), shade);
     }
 
-    /// `vs_main` and the water pass's `vertex()` have the same body (kept
-    /// inline in `vs_main` for bit-identical terrain).
+    /// The shader's linearised AO table is (0.4 + 0.2 ao)^2.2.
     #[test]
-    fn vertex_bodies_match() {
-        let src = include_str!("shader.wgsl");
-        let body = |sig: &str| {
-            let i = src.find(sig).expect(sig) + sig.len();
-            &src[i..i + src[i..].find("\n}\n").unwrap()]
-        };
-        assert_eq!(
-            body(
-                "fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> VertexOut {"
-            ),
-            body("fn vertex(vi: u32, slot: u32) -> VertexOut {")
-        );
+    fn ao_table_matches_the_curve() {
+        let src = include_str!("../shader.wgsl");
+        let start = src.find("const AO_LINEAR = array<f32, 4>(").unwrap() + 32;
+        let body = &src[start..start + src[start..].find(')').unwrap()];
+        let vals: Vec<f64> = body.split(',').map(|v| v.trim().parse().unwrap()).collect();
+        for (ao, v) in vals.iter().enumerate() {
+            let want = (0.4 + 0.2 * ao as f64).powf(2.2);
+            assert!((v - want).abs() < 1e-7, "ao {ao}: {v} vs {want}");
+        }
     }
 
     /// `vs_water` decodes the corner depth and the top flag like this
     /// mirror of the WGSL; it must agree with `Quad::pack`.
     #[test]
     fn vs_water_decode_matches_pack() {
-        let src = include_str!("shader.wgsl");
+        let src = include_str!("../shader.wgsl");
         assert_eq!(DEPTH_SHIFT, 18);
         assert!(src.contains("out.depth = f32(extractBits(q.y, 18u + 3u * corner, 3u));"));
         assert!(src.contains("out.top = select(0u, 1u, extractBits(q.x, 25u, 3u) == 2u);"));
@@ -1412,12 +1628,12 @@ mod tests {
             assert!(d.block.iter().all(|&b| b >= 60), "{d:?}");
             assert!(d.emissive, "marked for bloom");
             assert_ne!(
-                merge_key(&d),
-                merge_key(&QuadDesc {
+                attr_key(Quad::pack(&d)),
+                attr_key(Quad::pack(&QuadDesc {
                     emissive: false,
                     depth: [0; 4],
                     ..d
-                })
+                }))
             );
         }
         // A neighbour lit to the same level is not emissive.
@@ -1499,5 +1715,386 @@ mod tests {
         assert!(corners.contains(&UVec3::new(4, 1, 2)));
         assert!(corners.contains(&UVec3::new(0, 1, 0)));
         assert!(corners.iter().all(|c| c.y == 1));
+    }
+
+    // ---- Phase 6a: greedy merging ----
+
+    /// A lit world of `n × n` generated columns around seed `seed`'s spawn
+    /// (forest, shore, hills: AO, light gradients, water and leaves).
+    fn generated_region(seed: u64, n: i32) -> World {
+        use crate::worldgen::{GenScratch, Generator, generate_column_with, spawn_column};
+        let g = Generator::new(seed);
+        let c = spawn_column(&g);
+        let centre = crate::chunk::ColumnPos::of_block(c.x, c.y);
+        let mut w = World::new();
+        for dz in 0..n {
+            for dx in 0..n {
+                let col =
+                    crate::chunk::ColumnPos(centre.0 + glam::IVec2::new(dx - n / 2, dz - n / 2));
+                let gc = generate_column_with(&g, col, &mut GenScratch::default());
+                for (cy, chunk) in gc.chunks.into_iter().enumerate() {
+                    w.insert_chunk_arc(col.chunk(cy as i32), chunk);
+                }
+            }
+        }
+        crate::light::column::light_static(&mut w);
+        w
+    }
+
+    /// Hand-made cases: an AO wall base, a stair, a shore gradient, an
+    /// emitter at a chunk corner, leaves, a checkerboard, chunk borders.
+    fn synthetic_world() -> World {
+        let mut w = World::new();
+        let o = IVec3::new(0, 32, 0);
+        for x in -4..40 {
+            for z in -4..40 {
+                w.set_block_or_load(o + IVec3::new(x, 0, z), Block::Stone);
+            }
+        }
+        // A wall: AO along its base on the floor.
+        for y in 1..5 {
+            for z in 2..20 {
+                w.set_block_or_load(o + IVec3::new(10, y, z), Block::Stone);
+            }
+        }
+        // A stair.
+        for k in 0..6 {
+            for z in 22..28 {
+                for y in 1..=k + 1 {
+                    w.set_block_or_load(o + IVec3::new(14 + k, y, z), Block::Dirt);
+                }
+            }
+        }
+        // A shore: water 1..4 deep against sand.
+        for x in 20..36 {
+            for z in 2..12 {
+                let depth = (36 - x) / 4;
+                for y in 1..=depth {
+                    w.set_block_or_load(o + IVec3::new(x, y, z), Block::Water);
+                }
+                if depth == 0 {
+                    w.set_block_or_load(o + IVec3::new(x, 1, z), Block::Sand);
+                }
+            }
+        }
+        // Glowstone at a chunk corner, lamp nearby, leaves, checkerboard.
+        w.set_block_or_load(IVec3::new(31, 33, 31), Block::Glowstone);
+        w.set_block_or_load(IVec3::new(4, 33, 30), Block::Lamp);
+        for x in 2..7 {
+            for y in 6..9 {
+                for z in 30..35 {
+                    w.set_block_or_load(o + IVec3::new(x, y, z), Block::Leaves);
+                }
+            }
+        }
+        for x in 24..30 {
+            for z in 24..30 {
+                if (x + z) % 2 == 0 {
+                    w.set_block_or_load(o + IVec3::new(x, 1, z), Block::Snow);
+                }
+            }
+        }
+        crate::light::column::light_static(&mut w);
+        w
+    }
+
+    const ALL_OPTS: [MeshOpts; 4] = [
+        FANCY,
+        FAST,
+        MeshOpts { ao: false, ..FANCY },
+        MeshOpts { ao: false, ..FAST },
+    ];
+
+    fn mesh_with(w: &World, pos: ChunkPos, opts: MeshOpts) -> Option<ChunkMesh> {
+        let mut input = w.mesh_input(pos)?;
+        input.opts = opts;
+        Some(mesh_chunk(&input, &mut MeshScratch::default()))
+    }
+
+    /// Sorted quads of each range, for multiset comparison.
+    fn ranges_sorted(m: &ChunkMesh) -> Vec<Vec<[u32; 4]>> {
+        (0..8)
+            .map(|r| {
+                let a = m.face_ranges[r] as usize..m.face_ranges[r + 1] as usize;
+                let mut v: Vec<[u32; 4]> = m.quads[a].iter().map(|q| q.0).collect();
+                v.sort_unstable();
+                v
+            })
+            .collect()
+    }
+
+    /// Greedy off is the Phase 5b mesher, quad for quad (as a multiset per
+    /// range): the bitmask culling equals `face_visible` at scale.
+    #[test]
+    fn greedy_off_equals_reference() {
+        let worlds = [
+            generated_region(crate::worldgen::DEFAULT_SEED, 3),
+            synthetic_world(),
+        ];
+        let mut chunks = 0;
+        for w in &worlds {
+            for pos in w.sorted_positions() {
+                for opts in ALL_OPTS {
+                    let opts = MeshOpts {
+                        greedy: false,
+                        ..opts
+                    };
+                    let Some(m) = mesh_with(w, pos, opts) else {
+                        continue;
+                    };
+                    let mut input = w.mesh_input(pos).unwrap();
+                    input.opts = opts;
+                    let r = reference::mesh_chunk_reference(&input);
+                    assert_eq!(m.face_ranges, r.face_ranges, "{pos:?} {opts:?}");
+                    assert_eq!(ranges_sorted(&m), ranges_sorted(&r), "{pos:?} {opts:?}");
+                    assert_eq!(m.unit_faces.iter().sum::<u32>() as usize, m.quads.len());
+                    chunks += 1;
+                }
+            }
+        }
+        assert!(chunks > 100, "only {chunks} chunk meshes compared");
+    }
+
+    /// The (a, b) parameters of world point `x` on a quad: a along BL→BR,
+    /// b along BL→TL, each in [0, 1] over the quad.
+    fn quad_params(d: &QuadDesc, x: glam::Vec3) -> (f32, f32) {
+        let size = match d.face {
+            Face::PosX | Face::NegX => glam::Vec3::new(1.0, d.h as f32, d.w as f32),
+            Face::PosY | Face::NegY => glam::Vec3::new(d.w as f32, 1.0, d.h as f32),
+            Face::PosZ | Face::NegZ => glam::Vec3::new(d.w as f32, d.h as f32, 1.0),
+        };
+        let c = d
+            .face
+            .corners()
+            .map(|k| d.pos.as_vec3() + glam::Vec3::from(k) * size);
+        let (u, v) = (c[1] - c[0], c[3] - c[0]);
+        (
+            (x - c[0]).dot(u) / u.length_squared(),
+            (x - c[0]).dot(v) / v.length_squared(),
+        )
+    }
+
+    /// What the rasteriser interpolates at (a, b) from per-corner values
+    /// `c` (BL, BR, TR, TL), with the quad's triangle split: diagonal BL-TR,
+    /// or BR-TL when flipped.
+    fn raster(c: [f32; 4], flip: bool, a: f32, b: f32) -> f32 {
+        if !flip {
+            if b <= a {
+                c[0] + a * (c[1] - c[0]) + b * (c[2] - c[1])
+            } else {
+                c[0] + a * (c[2] - c[3]) + b * (c[3] - c[0])
+            }
+        } else if a + b <= 1.0 {
+            c[0] + a * (c[1] - c[0]) + b * (c[3] - c[0])
+        } else {
+            c[2] + (1.0 - a) * (c[3] - c[2]) + (1.0 - b) * (c[1] - c[2])
+        }
+    }
+
+    fn channels(d: &QuadDesc) -> [[f32; 4]; 4] {
+        [d.ao, d.sky, d.block, d.depth].map(|c| c.map(|v| v as f32))
+    }
+
+    /// The u and v axes of a face as positive block steps (where `pos + j·U`
+    /// is the j-th block of a merged quad).
+    fn uv_steps(face: Face) -> (UVec3, UVec3) {
+        match face {
+            Face::PosX | Face::NegX => (UVec3::Z, UVec3::Y),
+            Face::PosY | Face::NegY => (UVec3::X, UVec3::Z),
+            Face::PosZ | Face::NegZ => (UVec3::X, UVec3::Y),
+        }
+    }
+
+    /// Merged output is visually equivalent to unmerged output: merged
+    /// quads partition the unit faces exactly (same range, no overlap, no
+    /// gap), and at a 6×6 grid of points (corners included) of every block
+    /// they cover, the interpolated AO, sky, block light and water depth of
+    /// the merged quad equal the unit face's, with the same texture, flags
+    /// and wrapped texture coordinate.
+    #[test]
+    fn merged_equals_unmerged_raster() {
+        let mut worlds = vec![synthetic_world()];
+        for seed in [crate::worldgen::DEFAULT_SEED, 1, 2] {
+            worlds.push(generated_region(seed, 3));
+        }
+        let ps = [0.0, 0.125, 0.375, 0.625, 0.875, 1.0];
+        let (mut merged_quads, mut unit_total) = (0usize, 0usize);
+        for w in &worlds {
+            for pos in w.sorted_positions() {
+                for opts in ALL_OPTS {
+                    let Some(m) = mesh_with(w, pos, opts) else {
+                        continue;
+                    };
+                    let u = mesh_with(
+                        w,
+                        pos,
+                        MeshOpts {
+                            greedy: false,
+                            ..opts
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(m.unit_faces, u.unit_faces);
+                    for r in 0..8 {
+                        let range = |m: &ChunkMesh| {
+                            m.face_ranges[r] as usize..m.face_ranges[r + 1] as usize
+                        };
+                        let mut units: FxHashMap<(UVec3, u8), QuadDesc> = u.quads[range(&u)]
+                            .iter()
+                            .map(|q| {
+                                let d = q.unpack();
+                                ((d.pos, d.face as u8), d)
+                            })
+                            .collect();
+                        unit_total += units.len();
+                        for q in &m.quads[range(&m)] {
+                            let md = q.unpack();
+                            merged_quads += 1;
+                            let (su, sv) = uv_steps(md.face);
+                            for jv in 0..md.h {
+                                for ju in 0..md.w {
+                                    let p = md.pos + su * ju + sv * jv;
+                                    let ud =
+                                        units.remove(&(p, md.face as u8)).unwrap_or_else(|| {
+                                            panic!("{pos:?} {r}: no unit face at {p} under {md:?}")
+                                        });
+                                    assert_eq!(
+                                        (ud.layer, ud.lowered, ud.emissive),
+                                        (md.layer, md.lowered, md.emissive)
+                                    );
+                                    let unit_c = ud.face.corners().map(glam::Vec3::from);
+                                    let base = ud.pos.as_vec3() + unit_c[0];
+                                    let (du, dv) = (unit_c[1] - unit_c[0], unit_c[3] - unit_c[0]);
+                                    for &pu in &ps {
+                                        for &pv in &ps {
+                                            let x = base + du * pu + dv * pv;
+                                            let (a, b) = quad_params(&md, x);
+                                            for (cm, cu) in
+                                                channels(&md).into_iter().zip(channels(&ud))
+                                            {
+                                                let vm = raster(cm, md.flip, a, b);
+                                                let vu = raster(cu, ud.flip, pu, pv);
+                                                assert!(
+                                                    (vm - vu).abs() <= 1e-4,
+                                                    "{pos:?} {opts:?}: {vm} vs {vu} at {x} in {md:?} / {ud:?}"
+                                                );
+                                            }
+                                            // uv = (a·w, (1 − b)·h) wraps to the unit face's (pu, 1 − pv).
+                                            let wrap = |t: f32| t - t.floor();
+                                            let (um, vm) =
+                                                (a * md.w as f32, (1.0 - b) * md.h as f32);
+                                            let close = |p: f32, q: f32| {
+                                                let d = (wrap(p) - wrap(q)).abs();
+                                                d.min(1.0 - d) < 1e-4
+                                            };
+                                            assert!(
+                                                close(um, pu) && close(vm, 1.0 - pv),
+                                                "uv at {x}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            units.is_empty(),
+                            "{pos:?} {r}: faces not covered {:?}",
+                            units.keys().take(3).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            (unit_total as f64) / (merged_quads as f64) > 1.3,
+            "merging did something: {unit_total} faces in {merged_quads} quads"
+        );
+    }
+
+    /// A merged quad never flips (the uniformity rule makes k0 + k2 = k1 + k3).
+    #[test]
+    fn merged_flip_is_false() {
+        let w = generated_region(crate::worldgen::DEFAULT_SEED, 3);
+        let mut merged = 0;
+        for pos in w.sorted_positions() {
+            let Some(m) = mesh_with(&w, pos, FANCY) else {
+                continue;
+            };
+            for d in m.quads.iter().map(|q| q.unpack()) {
+                if d.w > 1 || d.h > 1 {
+                    merged += 1;
+                    assert!(!d.flip, "{d:?}");
+                    assert!(!flip_diagonal(d.ao, d.sky, d.block));
+                }
+            }
+        }
+        assert!(merged > 1000);
+    }
+
+    /// Merging cuts the static terrain's quads substantially (the release
+    /// bench measures the full 16×16 region: `mesh.merge_ratio`).
+    #[test]
+    fn merge_ratio_small_region() {
+        let w = generated_region(crate::worldgen::DEFAULT_SEED, 4);
+        let (mut faces, mut quads) = (0u64, 0u64);
+        for pos in w.sorted_positions() {
+            if let Some(m) = mesh_with(&w, pos, FANCY) {
+                faces += m.unit_faces.iter().sum::<u32>() as u64;
+                quads += m.quads.len() as u64;
+            }
+        }
+        let ratio = faces as f64 / quads as f64;
+        assert!(
+            ratio >= 1.5,
+            "merge ratio {ratio:.2} ({faces} faces, {quads} quads)"
+        );
+    }
+
+    /// Word 0 bits 29-31 carry y bits 5-7 (LOD tiles); chunk quads never
+    /// set them.
+    #[test]
+    fn quad_y_high_bits_roundtrip() {
+        for y in [0u32, 31, 32, 63, 64, 200, 255] {
+            let d = QuadDesc {
+                pos: UVec3::new(31, y, 5),
+                w: 3,
+                h: 32,
+                face: Face::NegZ,
+                flip: false,
+                layer: 9,
+                ao: [3; 4],
+                sky: [60; 4],
+                block: [0; 4],
+                lowered: false,
+                emissive: false,
+                depth: [0; 4],
+            };
+            let q = Quad::pack(&d);
+            assert_eq!(q.unpack(), d);
+            assert_eq!(q.0[0] >> 29, y >> 5);
+        }
+        let w = generated_region(crate::worldgen::DEFAULT_SEED, 2);
+        for pos in w.sorted_positions() {
+            if let Some(m) = mesh_with(&w, pos, FANCY) {
+                assert!(m.quads.iter().all(|q| q.0[0] >> 29 == 0), "{pos:?}");
+            }
+        }
+    }
+
+    /// `dark_quads` counts opaque quads with no light at any corner.
+    #[test]
+    fn dark_quads_counts_unlit() {
+        let mut w = World::new();
+        let p = IVec3::new(5, 37, 5);
+        w.set_block_or_load(p, Block::Stone);
+        light_chunk(&mut w, ChunkPos::new(0, 1, 0), |_| (0, 0));
+        assert_eq!(mesh_of(&w, ChunkPos::new(0, 1, 0)).dark_quads, 6);
+        light_chunk(&mut w, ChunkPos::new(0, 1, 0), |_| (0, 1));
+        assert_eq!(mesh_of(&w, ChunkPos::new(0, 1, 0)).dark_quads, 0);
+        light_chunk(&mut w, ChunkPos::new(0, 1, 0), |l| {
+            (if l.x > 5 { 15 } else { 0 }, 0)
+        });
+        let m = mesh_of(&w, ChunkPos::new(0, 1, 0));
+        assert!(m.dark_quads < 6 && m.dark_quads > 0, "{}", m.dark_quads);
     }
 }

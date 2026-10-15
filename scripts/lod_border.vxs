@@ -1,0 +1,11 @@
+# The full-detail/LOD border (Phase 6a): looking out over the edge of the
+# full-detail disc (384 blocks at R 12) from a hill and over the sea. No
+# hole within the fog end, and no crack at the border in the shots.
+spawn
+mode fly
+tp 0.5 150 0.5 0 -20
+expect covered
+shot shots/lod_border_land.png
+look 135 -12
+expect covered
+shot shots/lod_border_sea.png

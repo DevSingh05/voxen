@@ -40,6 +40,8 @@ pub mod keys {
     pub const TOGGLE_LEAVES: KeyCode = KeyCode::F9;
     /// Brightness 0 → 0.5 → 1.
     pub const BRIGHTNESS: KeyCode = KeyCode::F10;
+    /// Far-terrain LOD levels 3 → 4 → 0 → 1 → 2 → 3 (Phase 6a).
+    pub const CYCLE_LOD: KeyCode = KeyCode::F4;
     pub const SLOTS: [KeyCode; 9] = [
         KeyCode::Digit1,
         KeyCode::Digit2,

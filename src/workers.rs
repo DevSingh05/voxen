@@ -24,9 +24,14 @@ use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::chunk::{ChunkPos, ColumnPos};
+use crate::chunk::{Chunk, ChunkPos, ColumnPos};
 use crate::light::column::{ColumnLight, LightJob, LightScratch, light_column};
+use crate::lod::LodKey;
+use crate::lod::mesh::{LodMesh, LodScratch, mesh_tile};
+use crate::lod::sample::{ColumnSummary, Overrides};
 use crate::mesh::{ChunkMesh, MeshScratch, mesh_chunk};
+use crate::settings::MeshOpts;
+use crate::world::COLUMN_CHUNKS;
 use crate::world::Neighbourhood;
 use crate::worldgen::{ColumnSource, GenScratch, GeneratedColumn};
 
@@ -48,6 +53,24 @@ pub enum Job {
     Light(LightJob),
     /// Mesh one chunk from its captured neighbourhood.
     Mesh(Neighbourhood),
+    /// Sample and mesh one far-terrain LOD tile (Phase 6a).
+    Lod(LodJob),
+    /// Summarise a modified column's surface for LOD tiles.
+    Summary {
+        col: ColumnPos,
+        epoch: u64,
+        chunks: [Arc<Chunk>; COLUMN_CHUNKS],
+    },
+}
+
+/// A LOD tile request: `ticket` identifies it (a newer request for the same
+/// tile replaces it).
+pub struct LodJob {
+    pub ticket: u64,
+    pub key: LodKey,
+    pub source: Arc<dyn ColumnSource>,
+    pub overrides: Overrides,
+    pub opts: MeshOpts,
 }
 
 impl Job {
@@ -66,6 +89,14 @@ impl Job {
                 pos: nb.pos,
                 epoch: nb.epoch,
             },
+            Job::Lod(j) => JobTarget::Lod {
+                key: j.key,
+                ticket: j.ticket,
+            },
+            Job::Summary { col, epoch, .. } => JobTarget::Summary {
+                col: *col,
+                epoch: *epoch,
+            },
         }
     }
 }
@@ -78,6 +109,20 @@ pub enum Output {
     },
     Light(ColumnLight),
     Mesh(ChunkMesh),
+    /// `None`: the source has no LOD sampler.
+    Lod {
+        key: LodKey,
+        ticket: u64,
+        mesh: Option<LodMesh>,
+        /// Sampling and meshing time.
+        sample: Duration,
+        meshing: Duration,
+    },
+    Summary {
+        col: ColumnPos,
+        epoch: u64,
+        summary: ColumnSummary,
+    },
 }
 
 /// The subject of a job, kept so a panicking job can be traced back.
@@ -86,6 +131,8 @@ pub enum JobTarget {
     Column { ticket: u64, col: ColumnPos },
     Light { col: ColumnPos, epoch: u64 },
     Chunk { pos: ChunkPos, epoch: u64 },
+    Lod { key: LodKey, ticket: u64 },
+    Summary { col: ColumnPos, epoch: u64 },
 }
 
 /// A job panicked (a bug). The worker survives and keeps serving jobs.
@@ -332,6 +379,7 @@ fn worker_loop(shared: &Shared) {
     let mut mesh_scratch = MeshScratch::default();
     let mut gen_scratch = GenScratch::default();
     let mut light_scratch = LightScratch::default();
+    let mut lod_scratch = LodScratch::default();
     loop {
         let (job, job_lane) = {
             let mut board = shared.board.lock().unwrap();
@@ -364,6 +412,24 @@ fn worker_loop(shared: &Shared) {
             },
             Job::Light(j) => Output::Light(light_column(&j, &mut light_scratch)),
             Job::Mesh(nb) => Output::Mesh(mesh_chunk(&nb.to_mesh_input(), &mut mesh_scratch)),
+            Job::Lod(j) => {
+                let t = Instant::now();
+                let grid = j.source.lod_grid(j.key, &j.overrides);
+                let sample = t.elapsed();
+                let mesh = grid.map(|g| mesh_tile(&g, j.opts, j.ticket, &mut lod_scratch));
+                Output::Lod {
+                    key: j.key,
+                    ticket: j.ticket,
+                    mesh,
+                    sample,
+                    meshing: t.elapsed() - sample,
+                }
+            }
+            Job::Summary { col, epoch, chunks } => Output::Summary {
+                col,
+                epoch,
+                summary: ColumnSummary::from_chunks(&chunks),
+            },
         }));
         let busy = start.elapsed();
         shared
@@ -374,6 +440,7 @@ fn worker_loop(shared: &Shared) {
             mesh_scratch = MeshScratch::default();
             gen_scratch = GenScratch::default();
             light_scratch = LightScratch::default();
+            lod_scratch = LodScratch::default();
             let what = payload
                 .downcast_ref::<&str>()
                 .map(|s| s.to_string())
@@ -394,8 +461,6 @@ fn worker_loop(shared: &Shared) {
 mod tests {
     use super::*;
     use crate::block::Block;
-    use crate::chunk::Chunk;
-    use crate::world::COLUMN_CHUNKS;
 
     /// Columns of air; panics on column x == 13; sleeps on x == 99.
     struct Fake;

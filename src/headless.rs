@@ -10,6 +10,7 @@ use crate::atmosphere::fog_range;
 use crate::camera::{CamPose, Camera};
 use crate::cli::{SaveOpts, Scene, WorldOpts};
 use crate::frame_log::FrameRing;
+use crate::gpu_cull::DrawPath;
 use crate::mesh::{MeshStats, build_meshes};
 use crate::renderer::{
     Environment, FrameInfo, Renderer, RendererSink, WorldOverlay, device_descriptor,
@@ -18,7 +19,7 @@ use crate::script::{Actions, Expect, Line, SourceKind, Step, TimeCmd, parse_scri
 use crate::session::{FrameReport, SAVE_FLUSH_TIMEOUT, SaveState, Session, Spawn};
 use crate::sim::Command;
 use crate::sim::time::{DAY_TICKS, DayClock, HEADLESS_START};
-use crate::stream::{StreamConfig, StreamView, Streamer, reserve_quads_for};
+use crate::stream::{StreamConfig, StreamView, Streamer, reserve_quads_with_lod};
 use crate::ui::UiBatch;
 use crate::ui::hud::{Hud, HudInput};
 use crate::ui_pass::UiRenderer;
@@ -164,6 +165,16 @@ pub fn headless_environment(opts: &WorldOpts) -> Environment {
     }
 }
 
+/// The opaque draw path headless tools use: `--draw-path` resolved with
+/// `Auto` = the direct reference (deterministic, sorted).
+pub fn headless_draw_path(gpu: &Gpu, opts: &WorldOpts) -> crate::gpu_cull::DrawPath {
+    crate::gpu_cull::resolve(
+        opts.gfx.draw_path,
+        crate::gpu_cull::gpu_path_supported(&gpu.adapter),
+        false,
+    )
+}
+
 /// The camera a scene starts with when none is given.
 pub fn default_pose(scene: Scene, g: &Generator) -> CamPose {
     match scene {
@@ -231,10 +242,16 @@ impl StreamSession {
         }
         let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
         renderer.set_atmosphere(fog_range(opts.radius));
-        renderer.reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(opts.radius));
+        renderer.reserve_quads(
+            &gpu.device,
+            &gpu.queue,
+            reserve_quads_with_lod(opts.radius, opts.gfx.lod_levels),
+        );
         renderer.set_environment(&headless_environment(&opts));
+        renderer.set_draw_path(headless_draw_path(gpu, &opts));
         let mut world = World::streamed();
         world.set_mesh_opts(opts.gfx.mesh_opts());
+        streamer.request_lod_levels(opts.gfx.lod_levels);
         Self {
             world,
             streamer,
@@ -260,8 +277,21 @@ impl StreamSession {
     /// fog, which the caller drives).
     pub fn set_radius(&mut self, gpu: &Gpu, radius: u32) {
         self.streamer.set_radius(radius);
+        self.renderer.reserve_quads(
+            &gpu.device,
+            &gpu.queue,
+            reserve_quads_with_lod(radius, self.streamer.wanted_lod_levels()),
+        );
+    }
+
+    /// The fog for a settled view: out to the LOD horizon (or the
+    /// full-detail end without LOD), distant water opaque from the
+    /// full-detail fog start.
+    pub fn apply_view_fog(&mut self) {
+        let r = self.streamer.config().radius;
         self.renderer
-            .reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(radius));
+            .set_atmosphere(crate::atmosphere::view_fog(r, self.streamer.lod_levels()));
+        self.renderer.set_full_detail_fog(Some(fog_range(r)));
     }
 
     /// Blocks until everything around `view` is meshed and uploaded.
@@ -327,12 +357,25 @@ pub fn screenshot(
                 st.chunks_meshed,
                 st.empty_meshes,
             );
+            let lod = session.streamer.lod_stats();
+            if lod.levels > 0 {
+                log::info!(
+                    "LOD: {} levels, tiles {:?}, {} quads, {} summaries",
+                    lod.levels,
+                    lod.tiles,
+                    lod.quads,
+                    session.streamer.summary_count()
+                );
+            }
             if st.rejected > 0 {
                 log::warn!(
                     "{} meshes refused by the GPU store: terrain is missing",
                     st.rejected
                 );
             }
+            // Settled: every LOD ring is drawn, so the fog may end at the
+            // horizon.
+            session.apply_view_fog();
             overlay.underwater = eye_overlay(&session.world, &camera, env, &mut session.renderer);
             &mut session.renderer
         }
@@ -340,6 +383,7 @@ pub fn screenshot(
             static_renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, WIDTH, HEIGHT);
             static_renderer.set_atmosphere(static_fog(scene));
             static_renderer.set_environment(&headless_environment(&opts));
+            static_renderer.set_draw_path(headless_draw_path(&gpu, &opts));
             let mut world = build_scene(scene, &generator);
             world.set_mesh_opts(opts.gfx.mesh_opts());
             upload_world(&mut static_renderer, &gpu.device, &gpu.queue, &world);
@@ -349,8 +393,13 @@ pub fn screenshot(
     };
 
     let target = OffscreenTarget::new(&gpu.device, WIDTH, HEIGHT);
-    let info = render_once(&gpu, renderer, &target, &camera, &overlay);
-    let pixels = target.read_pixels(&gpu.device, &gpu.queue)?;
+    let mut info = None;
+    let (pixels, frames) = until_stable(|| {
+        info = Some(render_once(&gpu, renderer, &target, &camera, &overlay));
+        target.read_pixels(&gpu.device, &gpu.queue)
+    })?;
+    let info = info.expect("rendered at least once");
+    log::debug!("screenshot output stable after {frames} frames");
     image::save_buffer(path, &pixels, WIDTH, HEIGHT, image::ColorType::Rgba8)?;
     log::info!(
         "saved screenshot to {path} ({} of {} chunks, {} draws, {} quads, {} water quads)",
@@ -378,6 +427,44 @@ fn eye_overlay(world: &World, camera: &Camera, mut env: Environment, r: &mut Ren
         r.set_environment(&env);
     }
     under
+}
+
+/// Repeats needed before a shot is taken: the frame's pixels must come out
+/// the same this many times in a row.
+const STABLE_REPEATS: usize = 3;
+/// Frames rendered at most while waiting for that (then the last is used,
+/// with a warning).
+const STABLE_MAX_FRAMES: usize = 16;
+
+/// Renders `frame` (which records, submits and reads back one frame of an
+/// unchanged scene) until its pixels repeat [`STABLE_REPEATS`] times in a
+/// row, and returns them with the frames rendered.
+///
+/// Why: on Metal (Apple M5 Pro, measured 2026-10-15) identical inputs (the
+/// same draw lists, uniforms and buffer contents, checked by readback) gave
+/// 1-11 pixels off by one level in the first 2-4 frames of a process, then a
+/// fixed image; which early variant a run got varied, so single-frame
+/// screenshots weren't byte-identical across runs (most often with LOD,
+/// whose larger scenes hit more edge pixels). The settled image is the same
+/// in every run.
+pub fn until_stable(
+    mut frame: impl FnMut() -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<(Vec<u8>, usize)> {
+    let mut last = frame()?;
+    let (mut same, mut frames) = (1, 1);
+    while same < STABLE_REPEATS {
+        if frames == STABLE_MAX_FRAMES {
+            log::warn!(
+                "frame output still changing after {frames} identical frames; using the last"
+            );
+            break;
+        }
+        let next = frame()?;
+        frames += 1;
+        same = if next == last { same + 1 } else { 1 };
+        last = next;
+    }
+    Ok((last, frames))
 }
 
 /// Records and submits one frame into `target`.
@@ -497,6 +584,42 @@ fn script_start(session: &mut Session, aspect: f32, sink: &mut RendererSink) {
     run_ticks(session, &Actions::default(), 2, aspect, sink);
 }
 
+/// `expect paths_match`: per-channel tolerance (levels) and the share of
+/// pixels allowed beyond it (draw order differs on the GPU path: depth
+/// ties at shared edges, sub-pixel differences at T-junctions).
+const PATHS_MATCH_LEVELS: u8 = 2;
+const PATHS_MATCH_SHARE: f64 = 0.0005;
+
+/// Pixels (RGBA8) whose RGB differ by more than `levels` in any channel,
+/// and the pixel count.
+fn pixels_off(a: &[u8], b: &[u8], levels: u8) -> (usize, usize) {
+    let off = a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .filter(|(p, q)| (0..3).any(|c| p[c].abs_diff(q[c]) > levels))
+        .count();
+    (off, a.len() / 4)
+}
+
+/// A script shot's renderer state: the session's time and settings, the
+/// settled fog (out to the LOD horizon), and the overlay to draw.
+fn prepare_shot(renderer: &mut Renderer, session: &Session) -> WorldOverlay {
+    renderer.set_environment(&session.environment(1.0));
+    // Settled every tick: the fog may end at the LOD horizon.
+    let r = session.streamer.config().radius;
+    renderer.set_atmosphere(crate::atmosphere::view_fog(
+        r,
+        session.streamer.lod_levels(),
+    ));
+    renderer.set_full_detail_fog(Some(fog_range(r)));
+    WorldOverlay {
+        outline: session.target.map(|h| h.pos),
+        underwater: session.eye_in_water,
+    }
+}
+
 pub fn run_script(
     path: &str,
     opts: WorldOpts,
@@ -511,7 +634,12 @@ pub fn run_script(
     let mut session = script_session(&opts, save)?;
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue, FORMAT, width, height);
     renderer.set_atmosphere(fog_range(opts.radius));
-    renderer.reserve_quads(&gpu.device, &gpu.queue, reserve_quads_for(opts.radius));
+    renderer.reserve_quads(
+        &gpu.device,
+        &gpu.queue,
+        reserve_quads_with_lod(opts.radius, opts.gfx.lod_levels),
+    );
+    renderer.set_draw_path(headless_draw_path(&gpu, &opts));
     let mut ui = UiRenderer::new(&gpu.device, &gpu.queue, GAMMA_FORMAT, &renderer);
     let (mut show_hud, mut show_f3) = (true, false);
     let mut batch = UiBatch::default();
@@ -623,14 +751,22 @@ pub fn run_script(
                 }
             },
             Step::Brightness(b) => session.gfx.brightness = b,
-            // Both are baked into meshes: remesh (settled like any step).
-            Step::Ao(_) | Step::Leaves(_) => {
+            // Baked into meshes (or the LOD rings): remesh, settled like
+            // any step.
+            Step::Ao(_) | Step::Leaves(_) | Step::Greedy(_) | Step::Lod(_) => {
                 let mut gfx = session.gfx;
                 match step {
                     Step::Ao(on) => gfx.ao = on,
                     Step::Leaves(fancy) => gfx.fancy_leaves = fancy,
+                    Step::Greedy(on) => gfx.greedy = on,
+                    Step::Lod(n) => gfx.lod_levels = n,
                     _ => unreachable!(),
                 }
+                renderer.reserve_quads(
+                    &gpu.device,
+                    &gpu.queue,
+                    reserve_quads_with_lod(session.streamer.config().radius, gfx.lod_levels),
+                );
                 session.set_graphics(gfx);
                 session.update_view(1.0, a, sink!(), &mut FrameReport::default());
             }
@@ -639,51 +775,56 @@ pub fn run_script(
                     target = Some(OffscreenTarget::new(&gpu.device, width, height));
                 }
                 let t = target.as_ref().expect("created above");
-                renderer.set_environment(&session.environment(1.0));
-                let overlay = WorldOverlay {
-                    outline: session.target.map(|h| h.pos),
-                    underwater: session.eye_in_water,
-                };
-                let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                let frame = renderer.render(
-                    &gpu.queue,
-                    &mut encoder,
-                    &t.view,
-                    &session.camera,
-                    &overlay,
-                    None,
-                );
-                let scale = crate::ui::effective_ui_scale(ui_scale, width, height);
-                batch.begin(width, height, scale);
-                let mut dbg = session.debug_info(frame.visible_chunks);
-                let (fps, avg, max) = ring.last_second();
-                dbg.fps = fps;
-                dbg.avg_ms = avg;
-                dbg.max_ms = max;
-                dbg.period_ms = 1000.0 / 60.0;
-                dbg.gpu = info.name.clone();
-                dbg.backend = format!("{:?}", info.backend);
-                dbg.present = "offscreen";
-                dbg.latency = 1;
-                dbg.display = (width, height);
-                dbg.hz = 60.0;
-                dbg.ui_scale = scale;
-                hud.build(
-                    &mut batch,
-                    &HudInput {
-                        hotbar: &session.sim.hotbar,
-                        held_name_alpha: session.held_name_alpha(),
-                        show_hud,
-                        underwater: session.eye_in_water,
-                        can_invert: ui.can_invert(),
-                        debug: show_f3.then_some((&dbg, &ring)),
-                    },
-                );
-                let (quads, runs) = batch.finish();
-                ui.prepare(&gpu.device, &gpu.queue, quads, runs, width, height);
-                ui.draw(&mut encoder, &t.gamma_view, None);
-                gpu.queue.submit([encoder.finish()]);
-                let pixels = t.read_pixels(&gpu.device, &gpu.queue)?;
+                let overlay = prepare_shot(&mut renderer, &session);
+                // World and UI together, repeated until the output holds
+                // still (`until_stable`).
+                let (pixels, _) = until_stable(|| {
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                    let frame = renderer.render(
+                        &gpu.queue,
+                        &mut encoder,
+                        &t.view,
+                        &session.camera,
+                        &overlay,
+                        None,
+                    );
+                    let scale = crate::ui::effective_ui_scale(ui_scale, width, height);
+                    batch.begin(width, height, scale);
+                    let mut dbg = session.debug_info(frame.visible_chunks);
+                    let (fps, avg, max) = ring.last_second();
+                    dbg.fps = fps;
+                    dbg.avg_ms = avg;
+                    dbg.max_ms = max;
+                    dbg.period_ms = 1000.0 / 60.0;
+                    dbg.gpu = info.name.clone();
+                    dbg.backend = format!("{:?}", info.backend);
+                    dbg.present = "offscreen";
+                    dbg.latency = 1;
+                    dbg.display = (width, height);
+                    dbg.hz = 60.0;
+                    dbg.ui_scale = scale;
+                    frame.fill_debug(&mut dbg);
+                    dbg.fog_end = crate::lod::lod_fog_end(
+                        session.streamer.config().radius,
+                        session.streamer.lod_levels(),
+                    );
+                    hud.build(
+                        &mut batch,
+                        &HudInput {
+                            hotbar: &session.sim.hotbar,
+                            held_name_alpha: session.held_name_alpha(),
+                            show_hud,
+                            underwater: session.eye_in_water,
+                            can_invert: ui.can_invert(),
+                            debug: show_f3.then_some((&dbg, &ring)),
+                        },
+                    );
+                    let (quads, runs) = batch.finish();
+                    ui.prepare(&gpu.device, &gpu.queue, quads, runs, width, height);
+                    ui.draw(&mut encoder, &t.gamma_view, None);
+                    gpu.queue.submit([encoder.finish()]);
+                    t.read_pixels(&gpu.device, &gpu.queue)
+                })?;
                 if let Some(dir) = std::path::Path::new(&path).parent()
                     && !dir.as_os_str().is_empty()
                 {
@@ -695,6 +836,58 @@ pub fn run_script(
                     session.sim.player.feet,
                     session.target.map(|h| h.pos)
                 );
+            }
+            Step::DrawPath(choice) => {
+                let supported = crate::gpu_cull::gpu_path_supported(&gpu.adapter);
+                renderer.set_draw_path(crate::gpu_cull::resolve(choice, supported, false));
+            }
+            Step::Expect(Expect::PathsMatch) => {
+                if !crate::gpu_cull::gpu_path_supported(&gpu.adapter) {
+                    log::warn!("script line {line}: no GPU-driven path here; paths_match skipped");
+                    continue;
+                }
+                if target.as_ref().is_none_or(|t| t.size() != (width, height)) {
+                    target = Some(OffscreenTarget::new(&gpu.device, width, height));
+                }
+                let t = target.as_ref().expect("created above");
+                let overlay = prepare_shot(&mut renderer, &session);
+                let before = renderer.draw_path();
+                let mut world_pixels = |path| -> anyhow::Result<Vec<u8>> {
+                    renderer.set_draw_path(path);
+                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                    renderer.render(
+                        &gpu.queue,
+                        &mut encoder,
+                        &t.view,
+                        &session.camera,
+                        &overlay,
+                        None,
+                    );
+                    gpu.queue.submit([encoder.finish()]);
+                    t.read_pixels(&gpu.device, &gpu.queue)
+                };
+                let mut world_pixels = |path| until_stable(|| world_pixels(path)).map(|(p, _)| p);
+                let direct = world_pixels(DrawPath::Direct)?;
+                let indirect = world_pixels(DrawPath::Gpu)?;
+                renderer.set_draw_path(before);
+                let (off, total) = pixels_off(&direct, &indirect, PATHS_MATCH_LEVELS);
+                log::info!(
+                    "script line {line}: GPU path vs direct: {off} of {total} pixels off by more than {PATHS_MATCH_LEVELS} levels"
+                );
+                if off as f64 > total as f64 * PATHS_MATCH_SHARE {
+                    bail!(
+                        "script line {line}: expect failed: the GPU path differs from the direct path in {off} of {total} pixels (> {PATHS_MATCH_LEVELS} levels)"
+                    );
+                }
+            }
+            Step::Expect(Expect::QuadsBelow(n)) => {
+                let store = renderer.chunk_store();
+                let q = store.quad_count() - store.lod_quad_count();
+                if q >= n {
+                    bail!(
+                        "script line {line}: expect failed: {q} full-detail quads, expected < {n}"
+                    );
+                }
             }
             Step::Expect(e) => {
                 check(&session, &e).with_context(|| format!("script line {line}: expect failed"))?
@@ -811,6 +1004,17 @@ fn check(s: &Session, e: &Expect) -> anyhow::Result<()> {
                 );
             }
         }
+        Expect::Covered => {
+            let view = StreamView::new(&s.camera, 16.0 / 9.0);
+            let r = s.streamer.config().radius;
+            let end = crate::lod::lod_fog_end(r, s.streamer.lod_levels());
+            if let Some(d) = s.streamer.nearest_hole_all_around(&view)
+                && d < end
+            {
+                bail!("uncovered ground {d:.0} blocks away, inside the fog end {end:.0}");
+            }
+        }
+        Expect::QuadsBelow(_) | Expect::PathsMatch => unreachable!("checked with the renderer"),
         Expect::Time(t) => {
             let now = s.sim.day.time_of_day();
             let d = (now - t).rem_euclid(DAY_TICKS);
@@ -820,4 +1024,35 @@ fn check(s: &Session, e: &Expect) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds `until_stable` a scripted sequence of frames.
+    fn stable_of(seq: &[u8]) -> (Vec<u8>, usize) {
+        let mut it = seq.iter();
+        until_stable(|| Ok(vec![*it.next().expect("ran past the script")])).unwrap()
+    }
+
+    #[test]
+    fn until_stable_waits_for_repeats() {
+        // Already stable: three frames.
+        assert_eq!(stable_of(&[7, 7, 7]), (vec![7], 3));
+        // Early variants (also flipping back) are skipped.
+        assert_eq!(stable_of(&[1, 2, 2, 1, 2, 2, 2]), (vec![2], 7));
+        // Never settles: stops at the cap with the last frame.
+        let flip: Vec<u8> = (0..STABLE_MAX_FRAMES as u8).map(|i| i % 2).collect();
+        assert_eq!(stable_of(&flip), (vec![1], STABLE_MAX_FRAMES));
+    }
+
+    #[test]
+    fn pixels_off_counts_beyond_tolerance() {
+        let a = [10, 20, 30, 255, 0, 0, 0, 255, 200, 200, 200, 255];
+        let b = [12, 20, 30, 0, 3, 0, 0, 255, 200, 200, 197, 255];
+        // Alpha is ignored; 2 levels pass, 3 don't.
+        assert_eq!(pixels_off(&a, &b, 2), (2, 3));
+        assert_eq!(pixels_off(&a, &b, 3), (0, 3));
+    }
 }

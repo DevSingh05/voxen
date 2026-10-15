@@ -1,0 +1,12 @@
+# Builds stored on disk show at LOD distance (Phase 6a). Run with a fresh
+# --world dir: a 9×9 stone tower, `save`, `reload` (nothing of it left in
+# memory), then the camera 30 columns away: the LOD tiles read the tower's
+# column from disk on the I/O thread and summarise it.
+spawn
+mode fly
+fill -4 67 -4 4 200 4 Stone
+save
+reload
+tp 960.5 170 0.5 180 -2
+expect covered
+shot shots/lod_edit_far_disk.png

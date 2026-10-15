@@ -2135,6 +2135,7 @@ dependencies = [
  "image",
  "log",
  "lz4_flex",
+ "naga",
  "pollster",
  "rustc-hash 2.1.3",
  "wgpu",

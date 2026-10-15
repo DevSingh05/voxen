@@ -20,7 +20,7 @@ use crate::input::{Input, keys};
 use crate::renderer::{FrameInfo, Renderer, RendererSink, WorldOverlay, device_descriptor};
 use crate::session::{FrameReport, SaveState, Session, Spawn};
 use crate::sim::Command;
-use crate::stream::{MAX_RADIUS, MIN_RADIUS, StreamConfig, Streamer, reserve_quads_for};
+use crate::stream::{MAX_RADIUS, MIN_RADIUS, StreamConfig, Streamer, reserve_quads_with_lod};
 use crate::ui::hud::{Hud, HudInput};
 use crate::ui::{UiBatch, effective_ui_scale};
 use crate::ui_pass::UiRenderer;
@@ -357,7 +357,16 @@ impl State {
         let radius = streamer.config().radius;
         let fog = fog_range(radius);
         renderer.set_atmosphere(fog);
-        renderer.reserve_quads(&device, &queue, reserve_quads_for(radius));
+        renderer.set_draw_path(crate::gpu_cull::resolve(
+            opts.gfx.draw_path,
+            crate::gpu_cull::gpu_path_supported(&adapter),
+            true,
+        ));
+        renderer.reserve_quads(
+            &device,
+            &queue,
+            reserve_quads_with_lod(radius, opts.gfx.lod_levels),
+        );
         let spawn = Spawn {
             feet,
             surface: surface_h,
@@ -477,8 +486,11 @@ impl State {
             return;
         }
         streamer.set_radius(r);
-        self.renderer
-            .reserve_quads(&self.device, &self.queue, reserve_quads_for(r));
+        self.renderer.reserve_quads(
+            &self.device,
+            &self.queue,
+            reserve_quads_with_lod(r, self.session.streamer.wanted_lod_levels()),
+        );
         log::info!("render distance {r} chunks ({} blocks)", r * 32);
     }
 
@@ -572,7 +584,9 @@ impl State {
     }
 
     fn follow_fog(&mut self) {
-        let target = fog_range(self.session.streamer.config().radius).1;
+        let r = self.session.streamer.config().radius;
+        let target = crate::lod::lod_fog_end(r, self.session.streamer.wanted_lod_levels());
+        self.renderer.set_full_detail_fog(Some(fog_range(r)));
         if self.fog_end != target {
             let view = crate::stream::StreamView::new(&self.session.camera, self.renderer.aspect());
             let hole = (target > self.fog_end)
@@ -705,8 +719,12 @@ impl State {
         } else {
             self.saving_since = None;
         }
+        let lod = match self.session.streamer.lod_levels() {
+            0 => String::new(),
+            n => format!(" lod {n}"),
+        };
         self.window.set_title(&format!(
-            "voxen | {fps:.0} fps ({avg:.2} ms) | {mode} | rd {} | chunks {} drawn / {} loaded | jobs {} running, {} pending{rejected} | {:.1} {:.1} {:.1}",
+            "voxen | {fps:.0} fps ({avg:.2} ms) | {mode} | rd {}{lod} | chunks {} drawn / {} loaded | jobs {} running, {} pending{rejected} | {:.1} {:.1} {:.1}",
             self.session.streamer.config().radius,
             thousands(self.last_info.visible_chunks as usize),
             thousands(st.loaded_chunks),
@@ -780,6 +798,8 @@ impl State {
             d.display = (w, h);
             d.hz = 1000.0 / self.period_ms;
             d.ui_scale = scale;
+            self.last_info.fill_debug(&mut d);
+            d.fog_end = self.fog_end;
             d
         });
         self.hud.build(
@@ -960,12 +980,27 @@ impl ApplicationHandler for App {
                             let day = &mut state.session.sim.day;
                             day.paused = !day.paused;
                         }
-                        keys::TOGGLE_AO | keys::TOGGLE_LEAVES | keys::BRIGHTNESS => {
+                        keys::TOGGLE_AO
+                        | keys::TOGGLE_LEAVES
+                        | keys::BRIGHTNESS
+                        | keys::CYCLE_LOD => {
                             let mut g = state.session.gfx;
                             match code {
                                 keys::TOGGLE_AO => g.ao = !g.ao,
                                 keys::TOGGLE_LEAVES => g.fancy_leaves = !g.fancy_leaves,
+                                keys::CYCLE_LOD => g.cycle_lod(),
                                 _ => g.cycle_brightness(),
+                            }
+                            if g.lod_levels != state.session.gfx.lod_levels {
+                                // Room for the new rings before they stream in.
+                                state.renderer.reserve_quads(
+                                    &state.device,
+                                    &state.queue,
+                                    reserve_quads_with_lod(
+                                        state.session.streamer.config().radius,
+                                        g.lod_levels,
+                                    ),
+                                );
                             }
                             state.session.set_graphics(g);
                             log::info!("graphics: {g:?}");

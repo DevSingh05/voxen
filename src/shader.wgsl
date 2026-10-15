@@ -37,14 +37,33 @@ struct Camera {
     // rgb = the sky seen through the water surface from below (Snell's
     // window, linear), w = the texture layer of this frame's water.
     water: vec4<f32>,
+    // x = distance where distant water turns opaque (the full-detail fog
+    // start, so LOD water keeps the Phase 5b look), y = T-junction epsilon
+    // in pixels (× misc.y, the pixel angle: perspective), z = haze scale
+    // (blocks, 0 = no haze; `atmosphere::haze`), w = T-junction epsilon in
+    // blocks (constant: an orthographic view's).
+    lod: vec4<f32>,
 };
 
+// Group 0 is the view (`gpu_cull::CullView`): its camera and the GPU
+// path's visible meshlet lists (`meshlet::DrawList` order). Group 1 is the
+// geometry every view shares (`ChunkStore`), group 2 the block textures.
 @group(0) @binding(0) var<uniform> camera: Camera;
-@group(0) @binding(1) var<storage, read> quads: array<vec4<u32>>;
-// Per chunk slot: xyz = chunk origin in blocks, w = first quad in `quads`.
-@group(0) @binding(2) var<storage, read> chunks: array<vec4<i32>>;
-@group(1) @binding(0) var block_textures: texture_2d_array<f32>;
-@group(1) @binding(1) var block_sampler: sampler;
+@group(0) @binding(1) var<storage, read> visible_opaque: array<u32>;
+@group(0) @binding(2) var<storage, read> visible_fade: array<u32>;
+@group(0) @binding(3) var<storage, read> visible_cutout: array<u32>;
+@group(0) @binding(4) var<storage, read> visible_water: array<u32>;
+@group(1) @binding(0) var<storage, read> quads: array<vec4<u32>>;
+// Per chunk slot: xyz = chunk origin in blocks (LOD tiles: y = -level),
+// w = first quad in `quads`.
+@group(1) @binding(1) var<storage, read> chunks: array<vec4<i32>>;
+// Per slot: x = drawn quadrants (owner mask), y = 4 fade codes, quadrant q
+// in bits 8q..8q+7 (`stream::fade_code`; chunks use byte 0).
+@group(1) @binding(2) var<storage, read> slot_info: array<vec2<u32>>;
+// The meshlet table (cull.wgsl), read by `vs_meshlet*` only.
+@group(1) @binding(3) var<storage, read> meshlets: array<Meshlet>;
+@group(2) @binding(0) var block_textures: texture_2d_array<f32>;
+@group(2) @binding(1) var block_sampler: sampler;
 
 // `Face::corners()` for faces +X -X +Y -Y +Z -Z, each BL, BR, TR, TL.
 // A unit test in mesh.rs mirrors this decode on the CPU.
@@ -58,6 +77,10 @@ const CORNERS = array<vec3<f32>, 24>(
 );
 // Texture coordinates per corner; v points down the texture.
 const UVS = array<vec2<f32>, 4>(vec2(0., 1.), vec2(1., 1.), vec2(1., 0.), vec2(0., 0.));
+// Minecraft's AO steps (1, 0.8, 0.6, 0.4) act on gamma-space colour;
+// linearised so they read the same on our linear albedo: (0.4 + 0.2 ao)^2.2
+// for ao 0..=3 (a table: no pow per vertex; a test checks the values).
+const AO_LINEAR = array<f32, 4>(0.13320851, 0.32503696, 0.6120656, 1.0);
 // Fixed per-face brightness (`Face::shade`), Minecraft-style.
 const SHADE = array<f32, 6>(0.6, 0.6, 1.0, 0.5, 0.8, 0.8);
 // Texture layers of the sky bodies (`Tex::Sun`, `Tex::Moon`; a test checks).
@@ -78,6 +101,8 @@ struct VertexOut {
     // x = sky level, y = block level (0..15, fractional), z = AO factor ×
     // the face's fixed shade (one varying for both).
     @location(3) light: vec3<f32>,
+    // The cross-fade code of this quad's slot and quadrant (0 = none).
+    @location(4) @interpolate(flat) fade: u32,
 };
 
 // The water pass's vertex output: the shared one plus the corner's water
@@ -90,55 +115,84 @@ struct WaterOut {
     @location(3) light: vec3<f32>,
     @location(4) depth: f32,
     @location(5) @interpolate(flat) top: u32,
+    @location(6) @interpolate(flat) fade: u32,
 };
 
+// Opaque and cutout terrain: corner `vi & 3` of quad `vi >> 2` of chunk (or
+// LOD tile) slot `slot`, pushed out by the T-junction epsilon.
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> VertexOut {
-    let c = chunks[slot];
-    let q = quads[u32(c.w) + (vi >> 2u)];
+    return vertex(u32(chunks[slot].w) + (vi >> 2u), vi & 3u, slot, true);
+}
 
-    let p = vec3<u32>(extractBits(q.x, 0u, 5u), extractBits(q.x, 5u, 5u), extractBits(q.x, 10u, 5u));
-    let w = f32(extractBits(q.x, 15u, 5u) + 1u);
-    let h = f32(extractBits(q.x, 20u, 5u) + 1u);
-    let face = extractBits(q.x, 25u, 3u);
-    let flip = extractBits(q.x, 28u, 1u);
-    // Rotating the corner order keeps CCW winding but moves the diagonal.
-    let corner = ((vi & 3u) + flip) & 3u;
+// Must match `GpuMeshlet` in meshlet.rs and cull.wgsl (a test checks).
+struct Meshlet {
+    slot: u32,
+    first: u32,
+    info: u32,
+    pad0: u32,
+    lo: u32,
+    hi: u32,
+    pad1: u32,
+    pad2: u32,
+};
 
-    // Extent of the (possibly merged) quad's box: u axis gets w, v axis gets h.
-    let size = select(select(vec3(w, h, 1.), vec3(w, 1., h), face < 4u), vec3(1., h, w), face < 2u);
-    let unit = CORNERS[face * 4u + corner];
-    var local = vec3<f32>(p) + unit * size;
-    // Water surface (flag bit 16): drop the quad's top corners by 2/16.
-    // Mirrored by `decode_corner_f` in mesh.rs.
-    let lowered = extractBits(q.y, 16u, 1u);
-    local.y -= f32(lowered) * (2.0 / 16.0) * unit.y;
-    let rel = vec3<f32>(c.xyz - camera.cam_block.xyz) + local;
+// The GPU-driven path: one instance per visible meshlet of a list, 768
+// indices (quads 0..128 of the shared index pattern); quads past the
+// meshlet's count collapse to a point. `m` is a meshlet table index.
+fn meshlet_vertex(m: u32, vi: u32) -> VertexOut {
+    let ml = meshlets[m];
+    let q = vi >> 2u;
+    if q > extractBits(ml.info, 0u, 7u) {
+        var out: VertexOut;
+        out.clip = vec4(0.0, 0.0, 0.0, 1.0);
+        return out;
+    }
+    return vertex(ml.first + q, vi & 3u, ml.slot, true);
+}
 
-    var out: VertexOut;
-    out.clip = camera.view_proj * vec4<f32>(rel, 1.0);
-    out.view = rel - camera.eye_frac.xyz;
-    out.uv = UVS[corner] * vec2(w, h); // the sampler repeats
-    out.layer = extractBits(q.y, 0u, 16u);
-    // Per corner: 2-bit AO, and light as integer level (word 3) plus two
-    // fraction bits (word 2), i.e. the 4-sample smooth-light sum / 4.
-    let ao = extractBits(q.z, corner * 2u, 2u);
-    let sky = extractBits(q.w, corner * 8u + 4u, 4u) * 4u + extractBits(q.z, 8u + corner * 4u, 2u);
-    let blk = extractBits(q.w, corner * 8u, 4u) * 4u + extractBits(q.z, 10u + corner * 4u, 2u);
-    // Minecraft's AO steps (1, 0.8, 0.6, 0.4) act on gamma-space colour;
-    // linearised here so they read the same on our linear albedo.
-    let ao_f = pow(0.4 + 0.2 * f32(ao), 2.2);
-    out.light = vec3(f32(sky) / 4.0, f32(blk) / 4.0, ao_f * SHADE[face]);
-    return out;
+@vertex
+fn vs_meshlet(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VertexOut {
+    return meshlet_vertex(visible_opaque[inst], vi);
+}
+
+@vertex
+fn vs_meshlet_fade(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VertexOut {
+    return meshlet_vertex(visible_fade[inst], vi);
+}
+
+@vertex
+fn vs_meshlet_cutout(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VertexOut {
+    return meshlet_vertex(visible_cutout[inst], vi);
+}
+
+// LOD water meshlets (drawn opaque, with the water shading).
+@vertex
+fn vs_meshlet_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> WaterOut {
+    let ml = meshlets[visible_water[inst]];
+    let q = vi >> 2u;
+    if q > extractBits(ml.info, 0u, 7u) {
+        var out: WaterOut;
+        out.clip = vec4(0.0, 0.0, 0.0, 1.0);
+        return out;
+    }
+    return water_vertex(ml.first + q, vi & 3u, ml.slot, true);
 }
 
 // Water: the shared vertex, the animated layer, and the corner's depth
 // (quad word 1 bits 18 + 3k, mirrored by `Quad::pack`; a test checks).
+// Chunk water isn't merged and gets no epsilon (a doubly blended sliver
+// would show); LOD water is merged, so it gets the epsilon (it is drawn
+// opaque).
 @vertex
 fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) -> WaterOut {
-    let v = vertex(vi, slot);
-    let q = quads[u32(chunks[slot].w) + (vi >> 2u)];
-    let corner = ((vi & 3u) + extractBits(q.x, 28u, 1u)) & 3u;
+    return water_vertex(u32(chunks[slot].w) + (vi >> 2u), vi & 3u, slot, chunks[slot].y < 0);
+}
+
+fn water_vertex(qi: u32, vi: u32, slot: u32, expand: bool) -> WaterOut {
+    let v = vertex(qi, vi, slot, expand);
+    let q = quads[qi];
+    let corner = (vi + extractBits(q.x, 28u, 1u)) & 3u;
     var out: WaterOut;
     out.clip = v.clip;
     out.uv = v.uv;
@@ -146,51 +200,87 @@ fn vs_water(@builtin(vertex_index) vi: u32, @builtin(instance_index) slot: u32) 
     out.view = v.view;
     out.light = v.light;
     out.depth = f32(extractBits(q.y, 18u + 3u * corner, 3u));
+    out.fade = v.fade;
     out.top = select(0u, 1u, extractBits(q.x, 25u, 3u) == 2u);
     return out;
 }
 
-// Expands corner `vi & 3` of quad `vi >> 2` of chunk slot `slot`: the
-// water pass's copy of `vs_main`'s body. `vs_main` keeps its own inline
-// copy: calling this from it changed ~70 terrain pixels by 1-2 levels on
-// Metal (different instruction scheduling), and day frames must stay
-// bit-identical. A test keeps the two bodies equal.
-fn vertex(vi: u32, slot: u32) -> VertexOut {
-    let c = chunks[slot];
-    let q = quads[u32(c.w) + (vi >> 2u)];
+// Signs of (u, v) toward each corner (BL, BR, TR, TL): the T-junction push.
+const CORNER_SIGN = array<vec2<f32>, 4>(vec2(-1., -1.), vec2(1., -1.), vec2(1., 1.), vec2(-1., 1.));
 
-    let p = vec3<u32>(extractBits(q.x, 0u, 5u), extractBits(q.x, 5u, 5u), extractBits(q.x, 10u, 5u));
+// Expands corner `vi` (0..3, before the flip rotation) of quad `qi` drawn
+// with slot `slot`. One decode for chunk quads and LOD tile quads: a slot
+// with origin.y < 0 is a LOD tile of level L = -origin.y, whose cells are
+// 2^L blocks wide horizontally (positions and texture coordinates scale;
+// y and the lowered water top stay in blocks). Quad word 0 bits 29-31 hold
+// y bits 5-7 (LOD tiles reach y 255). Mirrored by `decode_corner_f` in
+// mesh.rs and the LOD decode test.
+//
+// `expand`: merged quads leave vertices on other quads' long edges
+// (T-junctions), which rasterise with sub-pixel cracks showing the sky; the
+// corner moves outward along the quad's u and v axes by `camera.lod.y`
+// pixels at its distance (1/64 px: invisible, but over the rasteriser's
+// snapping). The texture coordinates move with it, staying world-anchored.
+fn vertex(qi: u32, vi: u32, slot: u32, expand: bool) -> VertexOut {
+    let c = chunks[slot];
+    let level = u32(max(-c.y, 0));
+    let s = f32(1u << level);
+    let q = quads[qi];
+
+    let p = vec3<u32>(
+        extractBits(q.x, 0u, 5u),
+        extractBits(q.x, 5u, 5u) | (extractBits(q.x, 29u, 3u) << 5u),
+        extractBits(q.x, 10u, 5u),
+    );
     let w = f32(extractBits(q.x, 15u, 5u) + 1u);
     let h = f32(extractBits(q.x, 20u, 5u) + 1u);
     let face = extractBits(q.x, 25u, 3u);
     let flip = extractBits(q.x, 28u, 1u);
     // Rotating the corner order keeps CCW winding but moves the diagonal.
-    let corner = ((vi & 3u) + flip) & 3u;
+    let corner = (vi + flip) & 3u;
 
     // Extent of the (possibly merged) quad's box: u axis gets w, v axis gets h.
     let size = select(select(vec3(w, h, 1.), vec3(w, 1., h), face < 4u), vec3(1., h, w), face < 2u);
     let unit = CORNERS[face * 4u + corner];
-    var local = vec3<f32>(p) + unit * size;
+    var local = (vec3<f32>(p) + unit * size) * vec3(s, 1.0, s);
     // Water surface (flag bit 16): drop the quad's top corners by 2/16.
-    // Mirrored by `decode_corner_f` in mesh.rs.
     let lowered = extractBits(q.y, 16u, 1u);
     local.y -= f32(lowered) * (2.0 / 16.0) * unit.y;
-    let rel = vec3<f32>(c.xyz - camera.cam_block.xyz) + local;
+    let origin = vec3<i32>(c.x, max(c.y, 0), c.z);
+    var rel = vec3<f32>(origin - camera.cam_block.xyz) + local;
+    // Block-wrapped texture: the u/v world axes of this face, scaled (the
+    // sampler repeats; continuous uv keeps mip selection seamless).
+    let uv_scale = vec2(s, select(1.0, s, face == 2u || face == 3u));
+    var uv = UVS[corner] * vec2(w, h) * uv_scale;
+    if expand {
+        let du = CORNERS[face * 4u + 1u] - CORNERS[face * 4u];
+        let dv = CORNERS[face * 4u + 3u] - CORNERS[face * 4u];
+        let sg = CORNER_SIGN[corner];
+        // Pixels at the corner's distance (perspective), plus a constant
+        // in blocks (`lod.w`: an orthographic view's share).
+        let eps = camera.lod.y * camera.misc.y * max(length(rel - camera.eye_frac.xyz), 1.0) + camera.lod.w;
+        rel += (du * sg.x + dv * sg.y) * eps;
+        // The texture moves with the corner (u grows along du, v against
+        // dv; one texture repeat per block), so it stays anchored to the
+        // world and only coverage grows: no texel shifts against the
+        // unexpanded image.
+        uv += vec2(sg.x, -sg.y) * eps;
+    }
 
     var out: VertexOut;
     out.clip = camera.view_proj * vec4<f32>(rel, 1.0);
     out.view = rel - camera.eye_frac.xyz;
-    out.uv = UVS[corner] * vec2(w, h); // the sampler repeats
+    out.uv = uv;
     out.layer = extractBits(q.y, 0u, 16u);
     // Per corner: 2-bit AO, and light as integer level (word 3) plus two
     // fraction bits (word 2), i.e. the 4-sample smooth-light sum / 4.
     let ao = extractBits(q.z, corner * 2u, 2u);
     let sky = extractBits(q.w, corner * 8u + 4u, 4u) * 4u + extractBits(q.z, 8u + corner * 4u, 2u);
     let blk = extractBits(q.w, corner * 8u, 4u) * 4u + extractBits(q.z, 10u + corner * 4u, 2u);
-    // Minecraft's AO steps (1, 0.8, 0.6, 0.4) act on gamma-space colour;
-    // linearised here so they read the same on our linear albedo.
-    let ao_f = pow(0.4 + 0.2 * f32(ao), 2.2);
-    out.light = vec3(f32(sky) / 4.0, f32(blk) / 4.0, ao_f * SHADE[face]);
+    out.light = vec3(f32(sky) / 4.0, f32(blk) / 4.0, AO_LINEAR[ao] * SHADE[face]);
+    // LOD tiles: quadrant (x ≥ 16, z ≥ 16 cells); chunks: byte 0.
+    let quadrant = select(0u, u32(p.x >= 16u) | (u32(p.z >= 16u) << 1u), level > 0u);
+    out.fade = extractBits(slot_info[slot].y, 8u * quadrant, 8u);
     return out;
 }
 
@@ -302,22 +392,48 @@ fn sky_base(dir: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
+// Strongest aerial-perspective haze (`atmosphere::HAZE_MAX`; a test checks).
+const HAZE_MAX: f32 = 0.5;
+
 // Cylindrical distance fog toward the sky colour along the same ray, so a
 // fully fogged block is exactly the sky behind it. Horizontal distance
 // matches how chunks are loaded (columns), see `atmosphere::fog_range`.
 // Underwater (`fog.w = 1`) the fog is spherical, short and exponential
 // (scale fog.y / 4 = 6 blocks: 0.49 at 4 blocks, 0.98 at 24), toward the
 // water colour the renderer puts in both sky colours.
+//
+// With LOD the fog ends 8× farther, so a gentle exponential haze (aerial
+// perspective, `atmosphere::haze`) starts at the full-detail fog start
+// (`lod.x`) with scale `lod.z` (0 = off): distant ranges fade into the sky
+// instead of meeting it at full contrast. Nearer pixels are unchanged.
 fn apply_fog(c: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
     let under = camera.fog.w > 0.5;
     let d = select(length(view.xz), length(view), under);
-    let f = select(smoothstep(camera.fog.x, camera.fog.y, d), 1.0 - exp(-d * 4.0 / camera.fog.y), under);
+    var f = select(smoothstep(camera.fog.x, camera.fog.y, d), 1.0 - exp(-d * 4.0 / camera.fog.y), under);
+    if camera.lod.z > 0.0 {
+        f = max(f, HAZE_MAX * (1.0 - exp(-max(d - camera.lod.x, 0.0) / camera.lod.z)));
+    }
     // Most fragments are nearer than the fog start: skip the sky colour (a
     // coherent branch, by distance).
     if f <= 0.0 {
         return c;
     }
     return mix(c, sky_base(normalize(view)), f);
+}
+
+// The cross-fade dither (`stream::fade_code`): fade-in codes 1..=127 keep
+// a pixel while its noise is below code/128, fade-out codes 129..=255 once
+// it is at least (code - 128)/128, so a fade-in and a fade-out of the same
+// age keep complementary pixels. A test mirrors this on the CPU.
+fn faded_out(code: u32, xy: vec2<f32>) -> bool {
+    if code == 0u {
+        return false;
+    }
+    let n = ign(xy);
+    if code < 128u {
+        return n >= f32(code) / 128.0;
+    }
+    return n < f32(code - 128u) / 128.0;
 }
 
 // Opaque pass. Never `discard` here: on tile-based GPUs it disables hidden
@@ -328,12 +444,23 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(apply_fog(lit(color.rgb, in.light), in.view), 1.0);
 }
 
+// Cross-fading opaque ranges (their own pipeline, so `fs_main` never
+// discards).
+@fragment
+fn fs_fade(in: VertexOut) -> @location(0) vec4<f32> {
+    let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
+    if faded_out(in.fade, in.clip.xy) {
+        discard;
+    }
+    return vec4<f32>(apply_fog(lit(color.rgb, in.light), in.view), 1.0);
+}
+
 // Cutout pass (fancy leaves): alpha-tested, depth-written, after the opaque
 // pass. The sample comes before the discard (uniform control flow).
 @fragment
 fn fs_cutout(in: VertexOut) -> @location(0) vec4<f32> {
     let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
-    if color.a < 0.5 {
+    if color.a < 0.5 || faded_out(in.fade, in.clip.xy) {
         discard;
     }
     return vec4<f32>(apply_fog(lit(color.rgb, in.light), in.view), 1.0);
@@ -365,6 +492,9 @@ const WATER_GLOW: f32 = 0.45;
 @fragment
 fn fs_water(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let color = textureSample(block_textures, block_sampler, in.uv, in.layer);
+    if faded_out(in.fade, in.clip.xy) {
+        discard;
+    }
     if camera.fog.w > 0.5 && !front && in.top == 1u {
         let c_up = normalize(in.view).y;
         let window = smoothstep(0.64, 0.69, c_up);
@@ -396,7 +526,7 @@ fn fs_water(in: WaterOut, @builtin(front_facing) front: bool) -> @location(0) ve
         c = mix(c, sky_base(vec3(vn.x, -vn.y, vn.z)), r);
         alpha = mix(alpha, 1.0, r);
     }
-    let far = smoothstep(0.5 * camera.fog.x, camera.fog.x, length(in.view.xz)) * (1.0 - camera.fog.w);
+    let far = smoothstep(0.5 * camera.lod.x, camera.lod.x, length(in.view.xz)) * (1.0 - camera.fog.w);
     return vec4<f32>(apply_fog(c, in.view), mix(alpha, 1.0, far));
 }
 

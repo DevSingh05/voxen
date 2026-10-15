@@ -1,0 +1,14 @@
+# Changing the LOD levels (Phase 6a): off, the default 3, then 1; the fog
+# follows and the ground stays covered after each change.
+spawn
+mode fly
+tp 0.5 120 0.5 45 -8
+lod 0
+expect covered
+shot shots/lod_toggle_0.png
+lod 3
+expect covered
+shot shots/lod_toggle_3.png
+lod 1
+expect covered
+shot shots/lod_toggle_1.png
